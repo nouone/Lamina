@@ -560,6 +560,23 @@ sides padded to whole patches, up to 4,096 tokens (the section's `max_tokens`; o
 a 2,560 x 1,440 screenshot is 2,304 tokens, encoded in 0.5-0.6 s on an RTX 3090 (0.9 GB of VRAM while it works: the
 projector's F32 matrices are FP16 on the card).
 
+## Checking a re-uploaded model file
+
+Community copies of a model (a re-upload, an abliterated or MTP-patched file) are GGUF files like any other, and the
+part that runs as code in some programs, the chat template, travels inside them. `tools/gguf_audit.py` compares such a
+file with the one it says it comes from and passes it only when it is what its author states:
+
+```
+python tools/gguf_audit.py ORIGINAL.gguf COPY.gguf --layers 8-33 --allow-mtp
+```
+
+It reads both files' headers, then hashes every tensor of both (a minute or two for 15 GB on an SSD; `--budget S`
+splits the hashing over runs, resuming where it stopped). It passes when every metadata key is the original's (the
+file's naming aside), the chat template is byte-identical, the tensors' names, shapes and types match, and the tensors
+whose bytes differ all lie in the layers `--layers` names (plus the MTP block with `--allow-mtp`). The verdict goes to
+`COPY.gguf.audit.json`, with the changed tensors by layer and kind, and a pass writes `COPY.gguf.audit-ok`. A pass shows
+that the file changes only what its author claims; it says nothing of how those changes behave.
+
 ## Updating
 
 `git pull` and the build again update a clone's programs; the configs and the model files stay where they are. With

@@ -97,7 +97,7 @@ def main() -> int:
             cpath = Path(tempfile.gettempdir()) / f"ab_{name}.json"
             cpath.write_text(json.dumps(cfg, indent=1))
             penv = dict(os.environ, **e)
-            proc = subprocess.Popen([server, "--config", str(cpath), "--port", str(a.port)], cwd=str(ROOT), env=penv,
+            proc = subprocess.Popen([server, "serve", "--config", str(cpath), "--port", str(a.port)], cwd=str(ROOT), env=penv,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             try:
                 t0 = time.time()
