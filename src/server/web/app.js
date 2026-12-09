@@ -292,11 +292,18 @@ function renderModelSummary(live, eng, last, totals, now, misses, requests) {
   const model = String(eng.model || health.model || "Model");
   // Lamina model IDs can carry a weight quantization suffix. File names and KV types
   // do not establish the execution precision of the model's kernels.
-  const quant = model.match(/[-_](?<quant>(?:UD[-_])?I?Q[1-8](?:[-_](?:K|KS|KL|XS|XXS|XL|S|M|L|NL|0|1))*)(?:[-_](?:BF16|FP16|FP32|F16|F32))?$/i);
+  // The pill takes the quant with its family (UD-, GSQ-RCO-) and any variant words after it (-abliterated), so the
+  // title keeps the model's own name: qwen4-35b-a3b-gsq-rco-iq3_xxs-abliterated is Qwen4-35B-A3B and
+  // GSQ-RCO-IQ3_XXS · abliterated.
+  const quant = model.match(/[-_](?<pre>(?:UD|GSQ[-_]RCO)[-_])?(?<quant>I?Q[1-8](?:[-_](?:K|KS|KL|XS|XXS|XL|S|M|L|NL|0|1))*)(?:[-_](?:BF16|FP16|FP32|F16|F32))?(?<tag>(?:[-_][a-z][a-z0-9]*)*)$/i);
   $("monitor-model").textContent = quant ? model.slice(0, quant.index).split(/([ .-])/).map((word) =>
     /^[a-z0-9]{1,4}$/i.test(word) ? word.toUpperCase() : word.charAt(0).toUpperCase() + word.slice(1)
   ).join("") : model;
-  $("monitor-quant").textContent = quant ? quant.groups.quant.toUpperCase().replace(/[-_]/g, "_").replace(/^UD_/, "UD-") : "";
+  $("monitor-quant").textContent = quant
+    ? (quant.groups.pre ? quant.groups.pre.slice(0, -1).toUpperCase().replace(/_/g, "-") + "-" : "") +
+      quant.groups.quant.toUpperCase().replace(/[-_]/g, "_") +
+      (quant.groups.tag ? " \u00b7 " + quant.groups.tag.slice(1).toLowerCase().replace(/[-_]/g, " ") : "")
+    : "";
   $("monitor-quant").hidden = !quant;
   // context size and KV type: two facts, value in ink, label muted (they define how the model runs)
   $("monitor-model-info").innerHTML = [
