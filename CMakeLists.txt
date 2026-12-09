@@ -423,6 +423,9 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME prompt_cache_spread_test COMMAND prompt_cache_spread_test)
     add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
     add_test(NAME prompt_cache_pinned_test COMMAND prompt_cache_pinned_test)
+  # Inkling 2's trailing-effort-turn marks (the checkpoint rule of --effort-position end): header-only logic
+  add_executable(effort_end_marks_test tests/inkling2/effort_end_marks_test.cpp)
+  target_include_directories(effort_end_marks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     set_tests_properties(prompt_cache_pinned_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME disk_tier_test COMMAND disk_tier_test)
     add_test(NAME prefill_budget_test COMMAND prefill_budget_test)
@@ -443,6 +446,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME deterministic_adapt_help COMMAND lamina-engine --deterministic-adapt --help-all)
     set_tests_properties(deterministic_adapt_help PROPERTIES
                          PASS_REGULAR_EXPRESSION "--deterministic-adapt")
+    add_test(NAME effort_end_marks_test COMMAND effort_end_marks_test)
   endif()
 
   # A kernel test: a program calling the CUDA runtime, linked with lamina_kernels (and LIBS), and the ctest test
@@ -1058,6 +1062,18 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
   # the Python-compatible layer against Python's jsonschema over the JSON-Schema-Test-Suite (tests/server/
   # jsonschema_suite.jsonl: tools/jsonschema_suite.py) (CPU only)
   add_test(NAME jsonschema_suite COMMAND lamina-check expect
+  # the fixed Flash-Next template: an effort change must not rewrite the cached history (CPU only)
+  add_executable(chat_template_effort_test tests/server/chat_template_effort_test.cpp)
+  target_link_libraries(chat_template_effort_test PRIVATE lamina_text)
+  target_compile_definitions(chat_template_effort_test PRIVATE
+                             LAMINA_CHAT_TEMPLATE="${CMAKE_CURRENT_SOURCE_DIR}/data/chat-template-froggeric-v22.5.jinja")
+  add_test(NAME chat_template_effort_test COMMAND chat_template_effort_test)
+  # Inkling 2's native template with effort_position "end": the head is byte-identical across efforts (CPU only)
+  add_executable(effort_position_end_test tests/server/effort_position_end_test.cpp)
+  target_link_libraries(effort_position_end_test PRIVATE lamina_text)
+  target_compile_definitions(effort_position_end_test PRIVATE
+                             LAMINA_INKLING2_TEMPLATE="${CMAKE_CURRENT_SOURCE_DIR}/data/inkling2-indexed.jinja")
+  add_test(NAME effort_position_end_test COMMAND effort_position_end_test)
            ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/jsonschema_suite.jsonl)
   # the pre-tokenizers and the code point tables against llama.cpp's src/unicode.cpp, this test's alone (CPU only)
   add_library(llama_unicode_ref STATIC ${_lamina_llama_root}/src/unicode.cpp ${_lamina_llama_root}/src/unicode-data.cpp)
@@ -1124,6 +1140,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(fifo_gate_test tests/server/fifo_gate_test.cpp)
     target_link_libraries(fifo_gate_test PRIVATE lamina_server_core)
     add_test(NAME fifo_gate_test COMMAND fifo_gate_test)
+    # the config's effort_position reaching the engine, on a synthetic vocabulary (CPU only)
+    add_executable(effort_end_config_test tests/server/effort_end_config_test.cpp)
+    target_link_libraries(effort_end_config_test PRIVATE lamina_server_core)
+    add_test(NAME effort_end_config_test COMMAND effort_end_config_test)
     # the batch path's wait for the control lines while the engine starts again: kept, beating, asleep (CPU only)
     add_executable(queue_restart_test tests/server/queue_restart_test.cpp)
     target_link_libraries(queue_restart_test PRIVATE lamina_server_core)
@@ -1208,14 +1228,14 @@ endif()
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
- qwen_form_test output_parser_test jsonschema_suite pool_stress pool_placement expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
+ qwen_form_test effort_position_end_test chat_template_effort_test output_parser_test jsonschema_suite pool_stress pool_placement expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test transfer_policy_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
              ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test http_fresh_test
-             engine_peer_test prometheus_test
-             cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test)
+             engine_peer_test prometheus_test effort_end_config_test
+             cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test effort_end_marks_test)
     if(TEST ${_t})
       set_tests_properties(${_t} PROPERTIES LABELS cpu)
     endif()

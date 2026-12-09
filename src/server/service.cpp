@@ -1403,7 +1403,8 @@ bool Service::short_opening(const json& messages) const {
 
 std::string Service::render_prompt(const json& messages, const json& tools, const json& request_kwargs) {
     const json kwargs = tok.form.kwargs(request_kwargs);                       // the template's own effort levels
-    if (!tok.form.qwen()) return tpl->render(messages, tools, true, kwargs);   // no workarounds
+    if (tok.form.blocks()) return tpl->render(messages, tools, true, effort_position_kwargs(kwargs));
+    if (!tok.form.qwen()) return tpl->render(messages, tools, true, kwargs);   // Hy4-flash's: no workarounds
     // #458: with effort_end, a request with a non-default effort is rendered as a default one up to the answer (the
     // same prompt start, so the conversation cache keeps it) and its effort follows in a short system turn
     const json& effort = jget(kwargs, "reasoning_effort");
@@ -1418,6 +1419,17 @@ std::string Service::render_prompt(const json& messages, const json& tools, cons
     }
     if (!opt.effort_end || top) return tpl->render(messages, tools, true, kwargs);
     json base = json::object();
+json Service::effort_position_kwargs(const json& kwargs) const {
+    // Inkling 2's native template takes the position of its reasoning-effort turn as a kwarg (the Qwen-form and
+    // Hy4-flash templates place it in the template itself); "start" is the templates' own default, so a config
+    // without effort_position "end" gets the request's kwargs unchanged.  Another form's kwargs are left alone:
+    // adding a variable its template never reads would change what that render is handed.
+    if (!opt.effort_end || !tok.form.blocks()) return kwargs;
+    json out = kwargs;
+    out["effort_position"] = "end";
+    return out;
+}
+
     for (auto it = kwargs.begin(); it != kwargs.end(); ++it)
         if (it.key() != "reasoning_effort" && it.key() != "enable_thinking") base[it.key()] = it.value();
     const std::string history_text = tpl->render(messages, tools, false, base);
@@ -1434,6 +1446,13 @@ std::string Service::render_prompt(const json& messages, const json& tools, cons
                                                                     : kEffortText.at("medium")) +
                                        "<|im_end|>\n";
     return history_text + tail + full.substr(mine.size());
+    // A template that reads reasoning_effort itself already places the effort sentence where its model was trained
+    // to take it - the fixed Flash-Next template in the trailing turn only, never inside the cached history.  The
+    // surgery below would then inject a second effort turn (the C++/template mismatch that re-rooted the cache on
+    // every switch), so such a request is rendered as asked.  This sits after the short-opening workaround and the
+    // start-mode return above, which is where Qwen4 and every other Qwen-form template still ends: at default
+    // "start" their render is the one the baseline gave them.
+    if (truthy(jget(tpl->caps(), "supports_reasoning_effort"))) return tpl->render(messages, tools, true, kwargs);
 }
 
 std::vector<int32_t> Service::encode_prompt(const json& messages, const json& tools, const json& kwargs, bool store,

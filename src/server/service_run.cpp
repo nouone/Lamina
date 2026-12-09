@@ -447,7 +447,7 @@ json Service::resolve_prefix(const json& spec, const json& messages, const json&
         for (auto it = kwargs.begin(); it != kwargs.end(); ++it)
             if (!strip_effort || (it.key() != "reasoning_effort" && it.key() != "enable_thinking"))
                 kw[it.key()] = it.value();
-        std::string text = tpl->render(m.messages, m.tools, false, tok.form.kwargs(kw));
+        std::string text = tpl->render(m.messages, m.tools, false, effort_position_kwargs(tok.form.kwargs(kw)));
         const size_t cut = text.find(kPrefixEnd);
         if (cut != std::string::npos) text = text.substr(0, cut);
         if (m.changed) {

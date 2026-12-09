@@ -68,6 +68,8 @@ struct CacheOptions {
     int64_t spill_mib = -1;           ///< --conversation-spill-mib: its files' MiB at most (-1: its default; 0: none)
     /// `a` with its value from next(), where it is one of these flags (--tail-role-token only with `tail`): true
     bool parse(const std::string& a, const std::function<std::string()>& next, bool tail = true);
+    bool effort_end = false;          ///< --effort-position end (Inkling 2's path): the reasoning effort is a trailing
+                                      ///< system turn, so the turn's checkpoint is its start (inkling2/effort_end.hpp)
 };
 
 class SequenceCache {

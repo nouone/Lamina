@@ -283,6 +283,10 @@ public:
     json resolve_prefix(const json& spec, const json& messages, const json& tools, const json& kwargs,
                         const std::vector<int32_t>& ids, bool has_images);
     json choose(const json& req, Cancel& cancel);
+    /// the template kwargs with its reasoning-effort position set, where the config asks for it at the end and the
+    /// template is a block form's (Inkling 2's native one reads `effort_position` itself); every other form and
+    /// "start" (the templates' own default) get the request's kwargs unchanged
+    json effort_position_kwargs(const json& kwargs) const;
     /// a request's video ({"type": "video", "source", "video_start"?, "video_end"?}, as parts_of gives it) planned as a
     /// request plans it, in an `earlier` turn or its last (POST /v1/media/check: the last); std::invalid_argument with
     /// why it is not read (MediaUnreadable: the file its source names is not one this server reads; MediaNotHeld)

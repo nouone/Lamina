@@ -959,3 +959,4 @@ std::string SequenceCache::summary() const {
 }
 
 }   // namespace lamina::core
+    else if (a == "--effort-position") effort_end = next() == "end";   // (the value is the config's own: start or end)

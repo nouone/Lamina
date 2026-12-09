@@ -166,9 +166,6 @@
 {%- set _msgs = messages[head.count:] %}
 {%- if _has_tools %}
     {{- '<|im_start|>system\n' }}
-    {%- if reasoning_instructions %}
-        {{- reasoning_instructions + '\n\n' }}
-    {%- endif %}
     {{- '# Tools\n\nYou have access to the following functions:\n\n<tools>' }}
     {%- for tool in tools %}
         {{- '\n' }}
@@ -214,9 +211,7 @@
     {{- '<|im_end|>\n' }}
 {%- else %}
     {%- if _sc %}
-        {{- '<|im_start|>system\n' + (reasoning_instructions + '\n\n' if reasoning_instructions else '') + _sc + '<|im_end|>\n' }}
-    {%- elif reasoning_instructions %}
-        {{- '<|im_start|>system\n' + reasoning_instructions + '<|im_end|>\n' }}
+        {{- '<|im_start|>system\n' + _sc + '<|im_end|>\n' }}
     {%- endif %}
 {%- endif %}
 {%- set _last_idx = _msgs | length - 1 %}
@@ -451,6 +446,9 @@
     {%- set ns2.prev_role = message.role %}
 {%- endfor %}
 {%- if add_generation_prompt %}
+    {%- if reasoning_instructions %}
+        {{- '<|im_start|>system\n' + reasoning_instructions + '<|im_end|>\n' }}
+    {%- endif %}
     {{- '<|im_start|>assistant\n' }}
     {%- if not ns_state.thinking %}
         {{- '<think>\n\n</think>\n\n' }}

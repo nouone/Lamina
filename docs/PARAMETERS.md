@@ -92,7 +92,7 @@ concise command reference, and return here for defaults and trade-offs.
 | `--expert-profile-save FILE` | `expert_profile_save` | with `-m`: `<model>-learned.bin` beside the program | Save learned expert usage so later starts place experts better. On the development PC this improved repeated code workloads by 9-14%, with little change elsewhere. |
 | `--expert-profile-save-every MIN` | `expert_profile_save_every` | 1 with `-m`; else Flash-Next 10, the others 1 | Minutes between those saves (0: at exit only). |
 | `--engine-silence-s S` | `engine_silence_s` | 300 | A request ends when the engine says nothing for S seconds, and the engine starts again (0: no limit). |
-| `--effort-position start\|end` | `effort_position` | `start` | `end` places a changed reasoning effort near the answer so the cached conversation remains reusable. |
+| `--effort-position start\|end` | `effort_position` | `start` | `end` places a changed reasoning effort near the answer so the cached conversation remains reusable: a trailing system turn for Qwen-form templates (Flash-Next's fixed template, Qwen4), and Inkling 2's native template's own trailing effort turn, with the checkpoint at its start. A template that writes the effort itself is rendered as it is. |
 | `--log FILE` (`--log-file`) | `log` | `<model>.log` beside the config file, or beside the program with `-m` alone | The engine's log. |
 | `--cwd DIR` | `cwd` | the config file's folder (without a config file: the folder the server starts in) | The engine's folder, where the config's relative paths start; a relative one starts from the config file's folder. |
 | `--env NAME=VALUE` | `env` | | A variable of the engine's environment (again for more). |

@@ -86,6 +86,16 @@ To enable, add this key to the model's config or use `--chat-template-file` on t
 "chat_template_file": "data/chat-template-froggeric-v22.5.jinja"
 ```
 
+## Cache-preserving reasoning-effort switching
+
+`"effort_position": "end"` in the model's config (or `--effort-position end`) places the request's reasoning-effort
+instruction right before the answer instead of in the first system turn, so changing the thinking level leaves the
+conversation's cached prefix intact: the read resumes at that turn's start and re-prefills only the turn. Both forms
+are supported, each in its own way: a Qwen-form template (Flash-Next's, Qwen4's) takes a trailing system turn built
+by the server, and Inkling 2's native template writes its own trailing `Thinking effort level` turn and gets a
+checkpoint at its start (`--effort-position end` to the engine). The template decides which; `"start"` (the default)
+keeps the placement the model file has, for native-template compatibility.
+
 ## Documentation
 
 - [docs/SETUP.md](docs/SETUP.md): the build, a model file, the release binaries, the configs, choosing the GPUs,

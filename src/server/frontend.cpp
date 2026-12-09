@@ -103,6 +103,10 @@ ChatTemplate::ChatTemplate(std::string source, ChatForm form) : source_(std::mov
                 text.compare(at + open.size(), 27, "Reasoning effort is set to ") == 0)
                 effort_sentences_[level] = text.substr(at + open.size(), end - at - open.size());
         }
+    // the template takes a reasoning_effort kwarg when at least one level above the default renders (the probe
+    // above filled effort_sentences_ only where a level did).  The client trusts this flag blindly and turns on
+    // its thinking-effort selector, so it is set only when the template actually accepts the parameter.
+    if (!effort_sentences_.empty()) caps_["supports_reasoning_effort"] = true;
 }
 
 ChatTemplate::~ChatTemplate() = default;
@@ -176,9 +180,10 @@ std::string ChatTemplate::render(const json& messages, const json& tools, bool a
 }
 
 json ChatTemplate::detect_caps() const {
-    auto render_probe = [&](const json& messages, const json& tools = nullptr) -> std::string {
+    auto render_probe = [&](const json& messages, const json& tools = nullptr, const json& kwargs = json::object())
+        -> std::string {
         try {
-            return form_.qwen_text(render(messages, tools));
+            return form_.qwen_text(render(messages, tools, true, kwargs));
         } catch (const std::exception&) {   // a hint only: a template that rejects a feature has it off
             return "";
         }
@@ -274,7 +279,13 @@ json ChatTemplate::detect_caps() const {
              has(render_probe(json::array({{{"role", "system"}, {"content", "lamina_caps_system"}}, user})),
                  "lamina_caps_system")},
             {"supports_parallel_tool_calls", calls_supported(2)},
-            {"supports_preserve_reasoning", has(render_probe(history), "lamina_caps_reasoning")}};
+            {"supports_preserve_reasoning", has(render_probe(history), "lamina_caps_reasoning")},
+            // Whether the template reads reasoning_effort itself.  One that does renders the effort sentence where
+            // it puts it (the fixed template: the trailing turn only, outside the cached history); Service's
+            // render_prompt must then not move the kwarg around on its own, or the sentence lands twice - the
+            // C++/template inconsistency that re-rooted the conversation cache on every switch.
+            {"supports_reasoning_effort",
+             render_probe(history, nullptr, {{"reasoning_effort", "low"}}) != render_probe(history)}};
 }
 
 // ---------------------------------------------------------------------------------------------- requests

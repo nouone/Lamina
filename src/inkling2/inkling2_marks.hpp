@@ -30,7 +30,11 @@ struct MessageTokens {
 /// leaves the one before up to kNearStart cells into its last message (a sibling's: the role, the words the two
 /// share) is taken at that message's start, which serves both.
 /// `mt`: the model's message tokens; `prev_prompt`: the request before's prompt, this one's after the call.
+/// `effort_end` (--effort-position end, the server's "effort_position": "end"): the prompt ends with a trailing
+/// effort turn, so the checkpoint moves to that turn's start and no mark falls inside it (effort_end.hpp): a request
+/// that only changes the thinking level re-reads the turn and keeps the conversation's cached head.
 std::vector<int64_t> checkpoint_marks(const MessageTokens& mt, std::vector<int32_t>& prev_prompt,
-                                      const std::vector<int32_t>& ids, int64_t reuse, int64_t& optional);
+                                      const std::vector<int32_t>& ids, int64_t reuse, bool effort_end,
+                                      int64_t& optional);
 
 }   // namespace lamina::inkling2

@@ -1222,6 +1222,19 @@ const func_builtins & value_object_t::get_builtins() const {
             const value key = args.get_pos(1);
             return obj->at(key, default_val);
         }},
+        // Python dict.update(mapping): mutate the receiver, return None.
+        {"update", [](const func_args & args) -> value {
+            args.ensure_count(2);
+            args.ensure_vals<value_object, value_object>();
+            const value target = args.get_pos(0);
+            const value source = args.get_pos(1);
+            if (target != source) {
+                for (const auto & pair : source->as_ordered_object()) {
+                    target->insert(pair.first, pair.second);
+                }
+            }
+            return mk_val<value_none>();
+        }},
         {"keys", [](const func_args & args) -> value {
             args.ensure_vals<value_object>();
             const auto & obj = args.get_pos(0)->as_ordered_object();

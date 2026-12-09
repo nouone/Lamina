@@ -837,6 +837,16 @@ std::vector<int> engine_gpus(const json& cfg, const std::vector<GpuInfo>& gpus, 
 
 std::optional<std::vector<std::string>> effort_end_args(const json& cfg, const Tokenizer& tok) {
     if (jget(cfg, "effort_position") != "end") return std::nullopt;
+    if (tok.form.blocks()) {
+        // Inkling 2's native format (dialect.hpp): its template writes the reasoning effort as a trailing system
+        // turn when the render asks for effort_position "end" (Service::effort_position_kwargs), and the turn's own
+        // opener is one of the message-start tokens the engine already knows.  No role token to look up here: the
+        // path's checkpoint_marks takes the turn's start as the mark (lamina/inkling2/effort_end.hpp).
+        log_line(
+            "effort_position end: a request's reasoning effort is Inkling 2's trailing system turn, so changing it "
+            "keeps the cached conversation and re-reads only that turn");
+        return std::vector<std::string>{"--effort-position", "end"};
+    }
     const std::vector<int32_t> role = tok.encode("system", true);
     if (role.size() != 1) {
         log_line("effort_position \"end\" needs the role \"system\" to be one token: the reasoning effort stays at the "

@@ -204,7 +204,8 @@ const char* run_windows(Engine& E, Drafts& dr, std::vector<int32_t>& seq, std::v
 /// --serve's prompt cache (lamina/core/prompt_cache.hpp, the other paths' options): a request continues from the
 /// longest start of its prompt the engine holds - the conversation's end, one of its checkpoints, or a conversation
 /// another request replaced, parked in RAM with the full visits' cells.
-using CacheOpts = lamina::core::CacheOptions;   // (its tail_role unused: no turn checkpoint here)
+using CacheOpts = lamina::core::CacheOptions;   // (tail_role unused here: this path's marks are checkpoint_marks';
+                                               //  its effort_end is that function's trailing-effort-turn rule)
 
 /// The engine's state behind the cache's policy
 struct Cache final : lamina::core::SequenceCache {
@@ -486,7 +487,7 @@ struct Serve {
         // into the cache in order as the read passes them.
         int64_t optional = 0;
         std::vector<int64_t> marks, part_marks;
-        if (cache) marks = checkpoint_marks(*E.m, prev_prompt, ids, (int64_t) r.reuse, optional);
+        if (cache) marks = checkpoint_marks(*E.m, prev_prompt, ids, (int64_t) r.reuse, copt.effort_end, optional);
         if (E.stage_log) {
             std::string at;
             for (const int64_t mk : marks) at += " " + std::to_string(mk) + (mk == optional ? "?" : "");
