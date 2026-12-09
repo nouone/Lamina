@@ -1,6 +1,7 @@
 // src/core/prompt_cache.cpp - the --serve prompt cache (see include/lamina/core/prompt_cache.hpp).
 #include "lamina/core/prompt_cache.hpp"
 
+#include "lamina/cache/provider.hpp"
 #include "lamina/kernels/qsa.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/spill.hpp"
@@ -13,6 +14,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <new>
 #include <numeric>
 
@@ -24,6 +27,17 @@ using Clock = std::chrono::steady_clock;
 
 double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
 double mib(uint64_t b) { return (double) b / kMiB; }
+
+cache::StorageMode storage_mode() {
+    static const auto mode = [] {
+        auto parsed = cache::StorageMode::automatic;
+        const char* value = std::getenv("LAMINA_CONVERSATION_CACHE_STORAGE");
+        if (value && !cache::parse_storage_mode(value, parsed))
+            std::fprintf(stderr, "lamina serve: invalid cache storage mode (use auto, ram, nvme or hybrid)\n");
+        return parsed;
+    }();
+    return mode;
+}
 }   // namespace
 
 // ---- the disk tier (lamina/core/disk_tier.hpp): the files' folder, budget and stage are the tier's; the cache says
@@ -32,6 +46,10 @@ double mib(uint64_t b) { return (double) b / kMiB; }
 void SequenceCache::kv_settle() { (void) cudaDeviceSynchronize(); }
 
 bool SequenceCache::open_disk(const std::string& root, uint64_t budget, std::string& msg) {
+    if (!cache::allows_disk(storage_mode())) {
+        msg = "RAM-only cache storage selected";
+        return false;
+    }
     if (!enabled()) {
         msg = "the prompt cache is off";
         return false;
@@ -47,7 +65,13 @@ bool SequenceCache::open_disk(const std::string& root, uint64_t budget, std::str
 }
 
 void SequenceCache::open_disk(const std::string& dir, int64_t mib) {
-    if (!enabled() || dir.empty() || mib == 0) return;
+    const auto mode = storage_mode();
+    if (!enabled() || !cache::allows_disk(mode)) return;
+    if (dir.empty() || mib == 0) {
+        if (cache::requires_disk(mode))
+            std::fprintf(stderr, "lamina serve: prompt cache: disk storage requires a spill directory and enabled spill budget\n");
+        return;
+    }
     std::string m;
     if (open_disk(dir, mib > 0 ? (uint64_t) mib << 20 : 0, m))
         std::fprintf(stderr, "lamina serve: prompt cache: the conversations the RAM does not hold go to %s\n",
@@ -176,6 +200,26 @@ uint64_t SequenceCache::live_files() const {
 }
 
 void SequenceCache::evict(Seq&& s, const char* why) {
+    // the persistent tier first: the conversation's whole copy as a versioned snapshot (its K/V buffer moves into
+    // it, no second peak), written through the writer's admission; the entry stands for the next start
+    if (spill_.enabled() && s.kv && !s.ckpts.empty()) {
+        if (spill_leave(s)) {
+            // the snapshot copied the checkpoints into its own buffers: these go back to the pool with the Seq
+            // (a spill that steals the K/V but strands the chain's buffers leaks a chain's worth per eviction)
+            for (Ckpt& c : s.ckpts) give_back(c.host);
+            s.ckpts.clear();
+            return;
+        }
+        // the tier declined (cost, RAM, or queue): do NOT fall through to the process's own disk tier with the
+        // same copy - the persistent tier is the record that survives a restart, and a file the process tier
+        // holds dies with it (the conversation then reads from token zero after a stop).  The RAM copy goes;
+        // the next request reads the prompt again.
+        std::fprintf(stderr, "lamina serve: prompt cache: a parked conversation of %zu cells was not spilled "
+                             "(the persistent tier declined it): its RAM copy goes, the next start reads again\n",
+                     s.tokens.size());
+        release(s, -1);
+        return;
+    }
     if (disk_ != nullptr && s.kv) {   // its copy in RAM to the disk tier, then the RAM back
         const auto t0 = Clock::now();
         kv_settle();
@@ -287,7 +331,11 @@ void SequenceCache::park_on_disk(int64_t keep_upto) {
 SequenceCache::SequenceCache(int chain_cap, uint64_t ckpt_bytes, uint64_t park_budget, size_t park_slots,
                              int64_t min_tokens, int sessions)
     : chain_cap_(chain_cap), ckpt_bytes_(ckpt_bytes), ckpt_alloc_(spill_align_up(ckpt_bytes)),
-      lives_((size_t) std::max(1, sessions)), parked_(park_budget, park_slots, min_tokens, ckpt_bytes) {}
+      lives_((size_t) std::max(1, sessions)),
+      parked_(cache::parked_ram_budget(storage_mode(), park_budget), park_slots, min_tokens, ckpt_bytes) {
+    if (const char* provider = std::getenv("LAMINA_CONVERSATION_CACHE_PROVIDER"))
+        take_parked_ = cache::select_parked_take_policy(provider);
+}
 
 PromptCache::PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream,
                          int chain_cap, uint64_t park_budget, size_t park_slots, int64_t min_tokens)
@@ -573,12 +621,16 @@ bool PromptCache::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, 
     return cudaStreamSynchronize(cs) == cudaSuccess || session_copy_failed(stream_);
 }
 
-void SequenceCache::stash_live(int64_t keep_upto) {
+void SequenceCache::stash_live(int64_t keep_upto, bool named) {
     Seq& live_ = live();
     const int64_t L = (int64_t) live_.tokens.size();
     // an empty conversation offers no cell to reuse (choose_start never takes one): parked, it would only hold a
     // checkpoint buffer, a pinned one first
-    if (L == 0) return;
+    if (L == 0 || chat_excluded(live_)) return;
+    // an unnamed stream is never parked: its identity would be the moving content fingerprint (the 2026-12-05
+    // orphan pills - a conversationless request's copy, parked under a hash no conversation owns and no
+    // deletion could name).  The session still serves it; it simply leaves no cache entry behind.
+    if (!named && live().chat_name.empty()) return;
     const bool ram = parked_.wants(L), disk = disk_ != nullptr && L >= parked_.min_tokens();
     if (!ram && !disk) return;
     if (ensure_kv && !ensure_kv(L)) return;
@@ -625,6 +677,15 @@ void SequenceCache::stash_live(int64_t keep_upto) {
     take_record(s, L);
     s.kv_cells = L;
     s.kv_bytes = bytes;
+    // the identity the tier's files and index key on: the conversation's canonical id, stamped onto the session
+    // by begin() from the request's identity (NOT the begin() wrapper's separate conversation_hash argument -
+    // a caller that carries the identity through set_identity alone would park its conversation anonymously,
+    // and the persistent tier holds named conversations only)
+    s.chat = std::to_string(s.snapshot_hash);
+    s.chat_name = live_.chat_name;
+    s.revision = parked_.tick();
+    s.expected_cells = live().expected_cells;
+    parked_.retire_ram_copies(s, [this](Seq& gone) { release(gone, -1); });
     parked_.park(std::move(s));
 }
 
@@ -646,8 +707,20 @@ void SequenceCache::take_record(Seq& s, int64_t L) const {
     const Seq& live_ = live();
     s.tokens = live_.tokens;
     s.tag = live_.tag;
+    s.conversation_hash = live_.conversation_hash;
+    s.chat = live_.chat;
+    s.chat_name = live_.chat_name;
+    s.revision = live_.revision;
+    s.spill_saved = live_.spill_saved;
+    s.expected_cells = live_.expected_cells;
     for (const ImgKey& image : live_.imgs)
         if (image.start < L) s.imgs.push_back(image);
+    s.snapshot_hash = fnv1a(&s.tag, sizeof s.tag);
+    s.snapshot_hash = fnv1a(s.tokens.data(), s.tokens.size() * sizeof(int64_t), s.snapshot_hash);
+    for (const ImgKey& image : s.imgs) {
+        s.snapshot_hash = fnv1a(&image.start, sizeof image.start, s.snapshot_hash);
+        s.snapshot_hash = fnv1a(&image.hash, sizeof image.hash, s.snapshot_hash);
+    }
 }
 
 bool SequenceCache::restore(Seq& seq, int64_t pos, bool prefix, bool parked, bool keep) {
@@ -670,13 +743,15 @@ bool SequenceCache::restore(Seq& seq, int64_t pos, bool prefix, bool parked, boo
 }
 
 int64_t SequenceCache::begin(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag,
-                             uint64_t busy, int* session) {
+                             uint64_t busy, int* session, const std::string& conversation_hash) {
     begun_ = begin_from(ids, imgs, tag, busy, session);
+    if (begun_ >= 0) live().conversation_hash = conversation_hash;
     return begun_;
 }
 
 int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag,
                                   uint64_t busy, int* session) {
+    refresh_exclusions();   // a conversation deleted through the API is dropped here and not re-snapshotted
     drop_prepared();
     trim();
     auto zero = [&]() -> int64_t {
@@ -691,11 +766,58 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
     };
     // (a conversation of another tag holds another state for the same tokens: it is not continued)
     Start st;
-    if (enabled()) st = choose_start(lives_, busy, parked_.entries(), ids, imgs, tag, whole_prompt, free_rewind);
+    if (enabled())
+        st = choose_start(lives_, busy, parked_.entries(), ids, imgs, tag, whole_prompt, free_rewind, take_parked_);
     else st.session = cur_;
     if (st.session < 0) return -1;
     if (session != nullptr) *session = st.session;
     if (!enabled()) return zero();
+    // the identity this request's conversation carries (the engine set it before begin()): it rides the session
+    // that serves the prompt, wherever the start lands - the park's copies and the tier's snapshots read it from
+    // the Seq.  The revision is this request's arrival clock, except for the same conversation asking again
+    // (its stream stands in this session exactly as the prompt renders it): the newest revision stands, so a
+    // fetched conversation's captures are never stamped older than their own fetch.
+    restore_src_ = 0;
+    // the identity lands on the session AFTER the start branch has parked the outgoing conversation: stamping
+    // here would rename the stream stash_live is about to park, so the outgoing chat's copy would carry the
+    // INCOMING request's id - and the shutdown's dedup would then drop it under that id without a report line
+    // (the 2026-12-05 lost growth: a switched-away conversation's 5.6 GiB park copy vanished unreported).  Each
+    // branch calls land_identity() once the outgoing copy is safe and the incoming one is in place.  A
+    // conversationless request (a title's GEN, a utility) lands nothing, takes no parked copy and parks nothing:
+    // its session is not a conversation of its own, and whatever it leaves behind must not become an anonymous
+    // cache entry (the 2026-12-05 orphan pills - the title's GEN copy parked under a content fingerprint no
+    // deletion could name).
+    auto land_identity = [&]() {
+        if (identity_chat_.empty()) return;
+        Seq& seq = live();
+        seq.chat = identity_chat_;
+        seq.chat_name = identity_name_;
+        seq.revision = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::system_clock::now().time_since_epoch()).count();
+        seq.expected_cells = identity_expected_;
+    };
+    const bool named_request = !identity_chat_.empty();
+    // ---- the persistent tier, below the park: its entries match the prompt by the park's own rule; a longer
+    // prefix than anything in RAM reads the conversation back (seconds of NVMe against minutes of prompt
+    // processing), and a file that fails any check falls back to normal processing with the entry dropped
+    Seq dseq;
+    if (spill_.enabled() && named_request && spill_.size() > 0) {
+        const int64_t dbest = spill_.best(ids, imgs);
+        if (dbest > st.cells) {
+            const uint64_t serial = spill_.best_serial(ids, imgs);
+            if (serial != 0 && spill_fetch(serial, dseq)) {
+                const int64_t check = reusable(dseq, ids, imgs, false);
+                if (check >= dbest) {
+                    st.kind = Start::kTake;
+                    st.from = -2;
+                    st.cells = check;
+                    dseq.disk_serial = serial;
+                    dseq.stamp = parked_.tick();
+                }
+            }
+        }
+    }
+    // (after the tier block: a disk restore may have set the start where nothing in RAM or the session held one)
     const int64_t best = st.cells;
     // the session's own conversation gives way to another one: parked whole where the park takes it, then empty
     auto vacate = [&] {
@@ -714,9 +836,10 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
     switch (st.kind) {
         case Start::kFresh: {
             use(st.session);
-            stash_live(0);
+            stash_live(0, named_request);
             const int64_t result = zero();
             live().imgs = imgs;
+            land_identity();
             return result;
         }
         case Start::kContinue: {
@@ -724,9 +847,10 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
             // Another conversation that shares its start and has no other session to take continues in place too, the
             // session's own parked first when the prompt drops more of it than it keeps.
             use(st.session);
+            if (best > 0) restore_src_ = 1;   // continued from the session's own state: RAM
             Seq& c = live();
             const int64_t L = (int64_t) c.tokens.size();
-            if (st.park_rest) stash_live(best);
+            if (st.park_rest) stash_live(best, named_request);
             // (the whole prompt: its end's checkpoint brings the engine's output back, also where the state stands
             // there; a start free_rewind cells or fewer before the live end: the engine cuts its state back to it)
             if (best < L && L - best <= free_rewind && best < (int64_t) ids.size()) {
@@ -738,6 +862,7 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
             cut(c, best);
             c.tokens.resize((size_t) best);
             c.imgs = imgs;
+            land_identity();
             return best;
         }
         case Start::kBorrowSession: {
@@ -746,10 +871,13 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
             Seq& lender = lives_[(size_t) st.from];
             touch(st.from);
             use(st.session);
+            restore_src_ = 1;   // cells copied from a session's live state: RAM
             vacate();
             const Ckpt* const ck = load_ckpt(lender, best) ? lender.find(best) : nullptr;
             if (ck == nullptr || !kv_from(st.from, best) || !state_load(best, ck->host)) return zero();
-            return started(lender);
+            const int64_t r = started(lender);
+            land_identity();
+            return r;
         }
         case Start::kBorrowParked: {
             // Another conversation that shares the parked one's start: it borrows the cells before `best`, and the
@@ -763,39 +891,81 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
             const auto t0 = Clock::now();
             const bool ok = restore(*donor, best, true, true, false);
             donor->pin = -1;
-            if (!ok) return zero();
-            if (donor->on_disk())
+            if (ok && donor->on_disk())
                 std::fprintf(stderr,
                              "lamina serve: prompt cache: the first %lld cells of a conversation on the disk "
                              "lent (%.0f ms)\n",
                              (long long) best, ms_since(t0));
             donor->stamp = parked_.tick();
-            return started(*donor);
+            const int64_t r = ok ? started(*donor) : 0;
+            if (donor->retire_after_borrow) {
+                Seq stale = parked_.take((size_t) (donor - parked_.entries().begin()));
+                release(stale, -1);
+            }
+            if (!ok) return zero();
+            land_identity();
+            return r;
         }
         case Start::kTake: break;
     }
     // The parked conversation continues: the session's own is parked and the chosen one becomes live - from its end,
     // or cut at `best` where its own next request parts from it there (the cells after, and their checkpoints, go).
     // One from the disk tier keeps its file, its other checkpoints there until a request needs one.
-    const bool whole = best >= parked_.entries()[(size_t) st.from].ckpts.back().pos;
-    Seq chosen = parked_.take((size_t) st.from);
+    const bool whole = st.from >= 0 && best >= parked_.entries()[(size_t) st.from].ckpts.back().pos;
+    Seq chosen = st.from == -2 ? std::move(dseq) : parked_.take((size_t) st.from);
+    // a conversationless request (the title's GEN) takes no parked copy of its own: it serves the running
+    // conversation's cells in the session and parks nothing - a taken copy would leave the session holding an
+    // anonymous stream the next switch-away parks under a content fingerprint (an orphan pill)
+    if (!named_request) {
+        started(chosen);
+        release(chosen, -1);
+        land_identity();
+        return best;
+    }
+    // one canonical entry per chat: the incoming copy is live now, so any park entry its stream covers is
+    // redundant beside it - retire it here instead of letting it hold a slot and reappear as another copy on
+    // the next vacate
+    if (st.from >= 0 && !chosen.chat.empty()) {
+        const size_t dup = parked_.covering_by_park(chosen);
+        if (dup != SIZE_MAX) {
+            Seq dropped = parked_.take(dup);
+            release(dropped, -1);
+        }
+    }
     use(st.session);
     vacate();
     if (chosen.kv) kv_take(chosen.kv.get());
+    if (st.from >= 0) restore_src_ = 1;   // a parked conversation comes back: RAM
     const auto t0 = Clock::now();
     if (!restore(chosen, best, !whole, true, true)) {
+        if (st.from == -2) ++spill_refusals_;   // the snapshot remains on disk for a later attempt
+        restore_src_ = 0;                        // the restore failed: nothing was continued
         release(chosen, -1);
         return zero();
     }
     if (chosen.file)
         std::fprintf(stderr, "lamina serve: prompt cache: a conversation of %lld cells back from the disk (%.0f ms)\n",
                      (long long) best, ms_since(t0));
+    if (st.from == -2)
+        std::fprintf(stderr, "lamina serve: conversation cache: restored %lld tokens from disk in %.0f ms\n",
+                     (long long) best, ms_since(t0));
+    if (st.from == -2) {
+        std::fprintf(stderr, "lamina serve: conversation cache: restored %lld tokens from disk in %.0f ms\n",
+                     (long long) best, ms_since(t0));
+        ++disk_hits_;
+        restored_tokens_ += (uint64_t) best;
+        last_restore_pos = best;
+        restore_src_ = 2;
+    }
     started(chosen);
     live().ckpts = std::move(chosen.ckpts);
     live().file = std::move(chosen.file);
+    live().disk_serial = chosen.disk_serial;   // the live conversation keeps its snapshot copy's identity
+    live().spill_saved = chosen.spill_saved;   // ... and what that copy covers: the recapture gate reads it
     release(live(), best);
     cut(live(), best);
     if (disk_) fit_lives();
+    land_identity();
     return best;
 }
 
@@ -848,10 +1018,81 @@ void SequenceCache::checkpoint(int64_t pos, void* filled, bool end) {
     enforce_cap(live_);
 }
 
+void SequenceCache::retire_live_ram_copies() {
+    if (identity_chat_.empty()) return;
+    const Seq& seq = live();
+    if (seq.ckpts.empty() || (int64_t) seq.tokens.size() < seq.expected_cells - 1) return;
+    parked_.retire_ram_copies(seq, [this](Seq& stale) { release(stale, -1); });
+}
+
 void SequenceCache::clear() {
     drop_prepared();
     for (size_t s = 0; s < lives_.size(); ++s) drop((int) s);
     for (Seq& s : parked_.drain()) release(s, -1);
+}
+
+SequenceCache::CacheDelete SequenceCache::delete_chat(const std::string& hash) {
+    CacheDelete out;
+    if (hash.empty()) return out;
+    {
+        std::lock_guard<std::mutex> lock(exclusions_mu_);
+        excluded_chats_.insert(hash);
+    }
+    // This control runs between requests. Drop only the target's live KV and checkpoints.
+    for (size_t i = 0; i < lives_.size(); ++i) {
+        Seq& seq = lives_[i];
+        if (seq.chat != hash && seq.chat_name != hash && seq.conversation_hash != hash) continue;
+        drop((int) i);
+        seq.conversation_hash.clear();
+        seq.chat.clear();
+        seq.chat_name.clear();
+        seq.disk_serial = 0;
+        seq.spill_saved = 0;
+    }
+    // the park, in a reverse sweep so the take()s hold their positions: an entry of this conversation leaves
+    // whole - its K/V copy and chain are given back, its disk file (a copy parked on the process tier) dropped
+    const auto& entries = parked_.entries();
+    for (size_t i = entries.size(); i > 0; --i) {
+        const Seq& entry = entries[i - 1];
+        if (entry.chat_name != hash && entry.chat != hash && entry.conversation_hash != hash) continue;
+        if (entry.on_disk()) {
+            ++out.disk;
+            out.disk_bytes += entry.disk_bytes;
+        } else {
+            ++out.ram;
+            out.ram_bytes += parked_.bytes(entry);
+        }
+        Seq removed = parked_.take(i - 1);
+        release(removed, -1);
+        drop_file_of(removed);
+    }
+    // the persistent snapshot tier, one entry per file: its identity is the 64-hex hash or the client's id
+    if (spill_.enabled()) {
+        for (const SpillEntry& entry : spill_.entries()) {
+            const bool mine = (entry.chat_name.size() == hash.size() && entry.chat_name == hash) ||
+                              (entry.chat.size() == hash.size() && entry.chat == hash);
+            if (!mine) continue;
+            ++out.disk;
+            out.disk_bytes += entry.bytes;
+            spill_.drop(entry.serial);
+        }
+    }
+    // the conversation is deleted: its id joins the exclusions - in memory at once, and on the list file when
+    // the tier has one - so a snapshot the writer is still writing (or one queued behind it) writes no entry
+    // back, the next request's re-read keeps the exclusion, and a restart honours the deletion too
+    if (!spill_dir.empty()) {
+        const auto path = std::filesystem::path(spill_dir) / "cache-exclusions.txt";
+        std::vector<std::string> lines;
+        {
+            std::ifstream in(path);
+            for (std::string l; in >> l;)
+                if (l != hash) lines.push_back(l);
+        }
+        lines.push_back(hash);
+        std::ofstream file(path, std::ios::trunc);
+        for (const std::string& l : lines) file << l << '\n';
+    }
+    return out;
 }
 
 size_t SequenceCache::shed() {
@@ -910,6 +1151,7 @@ bool CacheOptions::parse(const std::string& a, const std::function<std::string()
     else if (a == "--conversation-spill-dir") spill_dir = next();
     else if (a == "--conversation-spill-mib") spill_mib = i64(0);
     else if (tail && a == "--tail-role-token") tail_role = std::atoll(next().c_str());
+    else if (a == "--effort-position") effort_end = next() == "end";   // (the value is the config's own: start or end)
     else return false;
     return true;
 }
@@ -929,14 +1171,61 @@ bool SequenceCache::reserve_ram(int64_t reserve_mib, uint64_t* avail) {
 
 std::string SequenceCache::cache_line(int sessions) const {
     const State cs = state();
-    char b[512];
+    char b[600];
     std::snprintf(b, sizeof b,
                   "CACHE live=%lld checkpoints=%zu parked=%zu parked_bytes=%llu parked_budget=%llu slots=%zu "
-                  "evictions=%zu held=%zu sessions=%d disk=%zu disk_bytes=%llu disk_budget=%llu",
+                  "evictions=%zu held=%zu sessions=%d disk=%zu disk_bytes=%llu disk_budget=%llu "
+                  "spill_bytes=%llu spill_cap=%llu min_tokens=%lld",
                   (long long) cs.live_cells, cs.checkpoints, cs.parked, (unsigned long long) cs.parked_bytes,
                   (unsigned long long) cs.parked_budget, cs.slots, cs.evictions, cs.held, sessions, cs.disk,
-                  (unsigned long long) cs.disk_bytes, (unsigned long long) cs.disk_budget);
-    return b;
+                  (unsigned long long) cs.disk_bytes, (unsigned long long) cs.disk_budget,
+                  (unsigned long long) spill_.bytes(), (unsigned long long) spill_.cap(),
+                  // --conversation-cache-min-tokens: the Monitor tells a conversation kept out on purpose (shorter)
+                  // from a cache miss
+                  (long long) parked_.min_tokens());
+    std::string ram_ids, disk_ids;
+    // Bound the diagnostics so a large park cannot flood the engine status channel.  An entry with no identity
+    // (a conversationless request's copy - the title's GEN, a utility) is NOT listed: its id would be the first
+    // 8 hex of its content fingerprint, an anonymous label no conversation owns - the card showed it as a pill
+    // of its own, title generation mistook it for a conversation, and no deletion could ever address it (the
+    // 2026-12-05 orphan pills: 56362b81, c6f485ef).  Named entries keep their identity, as before.
+    for (const Seq& entry : parked_.entries()) {
+        std::string& ids = entry.on_disk() ? disk_ids : ram_ids;
+        if (ids.size() >= 64 * 9 - 1) continue;
+        if (entry.chat_name.empty() && entry.conversation_hash.empty()) continue;   // anonymous: not a conversation
+        if (!ids.empty()) ids += ',';
+        ids += entry.conversation_hash.empty() ? entry.chat_name : entry.conversation_hash;
+    }
+    std::string gpu_ids;
+    for (const Seq& entry : lives_) {
+        if (entry.tokens.empty() || entry.conversation_hash.empty()) continue;
+        if (!gpu_ids.empty()) gpu_ids += ',';
+        gpu_ids += entry.conversation_hash;
+    }
+    // the persistent tier's snapshots: one id per entry on disk, so the Monitor's cache card shows a pill for
+    // each (the server resolves its title and shows it with the disk icon)
+    std::string spill_ids, spill_used;
+    for (const SpillEntry& entry : spill_.entries()) {
+        if (spill_ids.size() >= 64 * 9 - 1) continue;
+        const std::string id = !entry.chat_name.empty() ? entry.chat_name
+                              : entry.chat.size() >= 8 ? entry.chat.substr(0, 8) : std::string();
+        if (id.empty()) continue;
+        if (!spill_ids.empty()) spill_ids += ',';
+        spill_ids += id;
+        // when it was last used (its idle timer's wall-clock reset: saved, or reused by a request), for the
+        // Monitor's "4m" / "3d" beside the pill
+        if (entry.idle_at > 0) {
+            if (!spill_used.empty()) spill_used += ',';
+            spill_used += id + ':' + std::to_string(entry.idle_at);
+        }
+    }
+    std::string result = b;
+    if (!ram_ids.empty()) result += " ram_ids=" + ram_ids;
+    if (!disk_ids.empty()) result += " disk_ids=" + disk_ids;
+    if (!gpu_ids.empty()) result += " gpu_ids=" + gpu_ids;
+    if (!spill_ids.empty()) result += " spill_ids=" + spill_ids;
+    if (!spill_used.empty()) result += " spill_used=" + spill_used;
+    return result;
 }
 
 std::string SequenceCache::summary() const {
@@ -958,5 +1247,494 @@ std::string SequenceCache::summary() const {
     return buf;
 }
 
+// ---- the persistent snapshot tier under the park (lamina/core/conversation_spill.hpp): versioned snapshots of
+// the parked and live conversations, written when the RAM park evicts or refuses one and at shutdown, read back
+// when a later request continues the conversation, across restarts.
+
+size_t SequenceCache::spill_open() {
+    if (spill_dir.empty() || spill_cap == 0 || !spill_fp.valid()) return 0;
+    std::string err;
+    const size_t n = spill_.open(spill_dir, spill_prefix, spill_fp, spill_cap, spill_min_free, err,
+                                 spill_idle_expiry);
+    if (!err.empty()) std::fprintf(stderr, "lamina serve: conversation cache: the disk tier: %s\n", err.c_str());
+    if (spill_.enabled() && !writer_) {
+        writer_.reset(new SpillWriter([this](const SpillSnapshot& s) {
+            if (chat_excluded(s.chat) || chat_excluded(s.chat_name)) {
+                ++spill_skips_;   // deleted while its snapshot was queued or being written: no entry comes back
+                return;
+            }
+            std::string e;
+            bool wrote = false;
+            uint64_t serial = 0;
+            const bool ok = spill_.put(s, &serial, e, {}, &wrote);
+            if (wrote && (chat_excluded(s.chat) || chat_excluded(s.chat_name))) spill_.drop(serial);
+            if (!ok) {
+                ++spill_refusals_;
+                std::fprintf(stderr, "lamina serve: conversation cache: disk write skipped: %s\n", e.c_str());
+            }
+        }, disk_policy.write_budget()));
+    }
+    if (spill_.enabled())
+        std::fprintf(stderr,
+                     "lamina serve: conversation cache: the snapshot tier is on: %s, %zu conversation(s) listed, "
+                     "%.1f GiB of %.1f GiB\n",
+                     spill_dir.c_str(), spill_.conversations(), (double) spill_.bytes() / 1073741824.0,
+                     (double) spill_.cap() / 1073741824.0);
+    return n;
+}
+
+SpillSnapshot SequenceCache::spill_snapshot_of(Seq& s, bool steal_kv) {
+    return spill_.snapshot_of(s, ckpt_bytes_, steal_kv);
+}
+
+bool SequenceCache::spill_capture_live(SpillSnapshot& out) {
+    Seq& live_ = live();
+    if (chat_excluded(live_)) return false;   // deleted through the API: no snapshot of it
+    if (live_.chat_name.empty()) return false;   // unnamed: the tier holds named conversations only
+    const int64_t L = (int64_t) live_.tokens.size();
+    if (L <= 0) return false;
+    const uint64_t kb = kv_bytes(L);
+    Seq snap;
+    snap.kv = std::unique_ptr<uint8_t[], KvFree>((uint8_t*) lamina::platform::spill_alloc(spill_align_up(kb)),
+                                                 KvFree{[](void* who, uint8_t* host) {
+                                                            static_cast<SequenceCache*>(who)->kv_drop(host);
+                                                            lamina::platform::spill_free(host);
+                                                        },
+                                                        this});
+    bool ok = snap.kv != nullptr && kv_copy(L, L, snap.kv.get(), true);
+    // the buffers stay with the live session (the engine is still using them): copies into the capture's own
+    for (const Ckpt& ck : live_.ckpts)
+        if (ck.host != nullptr) {
+            void* h = take_buffer();
+            if (h == nullptr) { ok = false; break; }
+            std::memcpy(h, ck.host, (size_t) ckpt_alloc_);
+            snap.ckpts.push_back({ck.pos, h, ck.end});
+        }
+    if (!ok) {
+        release(snap, -1);
+        return false;
+    }
+    if (snap.find(L) == nullptr)
+        if (void* h = save(L)) snap.ckpts.push_back({L, h});
+    snap.tokens = live_.tokens;
+    snap.tag = live_.tag;
+    snap.chat = live_.chat;
+    snap.chat_name = live_.chat_name;
+    snap.revision = live_.revision;
+    snap.expected_cells = live_.expected_cells;
+    for (const ImgKey& image : live_.imgs)
+        if (image.start < L) snap.imgs.push_back(image);
+    snap.kv_cells = L;
+    snap.kv_bytes = kb;
+    out = spill_.snapshot_of(snap, ckpt_bytes_, /*steal_kv=*/true);
+    release(snap, -1);
+    return !out.ckpts.empty();
+}
+
+bool SequenceCache::spill_leave(Seq& s) {
+    if ((int64_t) s.tokens.size() < parked_.min_tokens()) return false;
+    if (chat_excluded(s)) return false;   // deleted through the API: nothing of it is written
+    // only a NAMED stream reaches the persistent tier: an anonymous capture's identity is the moving stream's
+    // fingerprint, so it re-keys on every turn (the 2026-12-05 fork: one chat's anonymous captures beside its
+    // named one).  The RAM park still holds it - prefix reuse is unaffected - it is only the disk tier that
+    // refuses it.
+    if (s.chat_name.empty()) return false;
+    if (!writer_ || !spill_.enabled() || !s.kv || s.ckpts.empty()) return false;
+    const int64_t spare = ram_spare ? ram_spare() : ConversationCache::kNoRamLimit;
+    switch (disk_policy.admit_parked_spill(spill_, *writer_, s, s.ckpts.size() * ckpt_bytes_, spare)) {
+        case ConversationDiskPolicy::WriteDecision::already_saved:
+            return true;   // the tier already holds this exact stream
+        case ConversationDiskPolicy::WriteDecision::skip:
+            ++spill_skips_;
+            return false;
+        case ConversationDiskPolicy::WriteDecision::refuse:
+            ++spill_refusals_;
+            return false;
+        case ConversationDiskPolicy::WriteDecision::write:
+            break;
+    }
+    try {
+        // zero-copy: the park's K/V buffer moves into the snapshot; a refused push hands it back
+        SpillSnapshot snapshot = spill_.snapshot_of(s, ckpt_bytes_, /*steal_kv=*/true);
+        struct ReturnBuffer {
+            Seq& parked;
+            SpillSnapshot& snapshot;
+            bool taken = false;
+            ~ReturnBuffer() {
+                if (!taken && snapshot.kv) {
+                    parked.kv = std::move(snapshot.kv.buf);
+                    parked.kv_bytes = snapshot.kv.bytes;
+                }
+            }
+        } guard{s, snapshot};
+        if (!writer_->push(std::move(snapshot))) {
+            ++spill_refusals_;
+            return false;
+        }
+        guard.taken = true;
+        return true;
+    } catch (const std::bad_alloc&) {
+        ++spill_refusals_;
+        return false;
+    }
+}
+
+bool SequenceCache::spill_fetch(uint64_t serial, Seq& out) {
+    if (!writer_ || !spill_.enabled()) return false;
+    const int64_t spare = ram_spare ? ram_spare() : ConversationCache::kNoRamLimit;
+    if (!ConversationDiskPolicy::admit_restore(spill_, serial, ckpt_bytes_, spare)) {
+        ++spill_refusals_;
+        return false;
+    }
+    SpillSnapshot snap;
+    uint64_t file_bytes = 0;
+    std::string err;
+    const auto read_t0 = Clock::now();
+    bool ok = false;
+    try { ok = spill_.read(serial, snap, &file_bytes, err, restore_progress); }
+    catch (const std::bad_alloc&) {
+        ++spill_refusals_;
+        return false;
+    }
+    if (!ok && !err.empty()) spill_.drop(serial);
+    if (!ok) {
+        std::fprintf(stderr, "lamina serve: conversation cache: a disk entry was not restored: %s\n", err.c_str());
+        ++spill_refusals_;
+        return false;
+    }
+    // its chain: fresh buffers from the park's allocator; its K/V: the reader's bytes, adopted (no second copy)
+    Seq s;
+    s.tokens = std::move(snap.tokens);
+    s.imgs = std::move(snap.imgs);
+    s.kv_cells = snap.kv_cells;
+    s.chat = std::move(snap.chat);
+    s.chat_name = std::move(snap.chat_name);
+    s.revision = snap.revision;
+    bool dead = snap.ckpts.empty() || snap.kv.empty();
+    for (size_t i = 0; !dead && i < snap.ckpts.size(); ++i) {
+        if (snap.ckpts[i].size() != ckpt_bytes_) { dead = true; break; }
+        void* h = take_buffer();
+        if (h == nullptr) { dead = true; break; }
+        std::memcpy(h, snap.ckpts[i].data(), (size_t) ckpt_bytes_);
+        s.ckpts.push_back({snap.ckpt_pos[i], h});
+    }
+    if (!dead) {
+        s.kv_bytes = snap.kv.size();
+        s.kv = std::move(snap.kv.buf);
+        if (s.kv) s.kv.get_deleter() = KvFree{[](void* who, uint8_t* host) {
+                                                  static_cast<SequenceCache*>(who)->kv_drop(host);
+                                                  lamina::platform::spill_free(host);
+                                              },
+                                              this};
+    }
+    if (dead) {
+        release(s, -1);
+        std::fprintf(stderr, "lamina serve: conversation cache: a disk conversation of %zu cells would not fit the "
+                             "park's RAM: the prompt reads again\n", s.tokens.size());
+        ++spill_refusals_;
+        return false;
+    }
+    spill_.touch(serial);
+    s.disk_serial = serial;
+    s.spill_saved = (int64_t) s.tokens.size();
+    out = std::move(s);
+    std::fprintf(stderr, "lamina serve: conversation cache: read %.0f MiB from disk in %.0f ms\n",
+                 (double) file_bytes / 1048576.0,
+                 std::chrono::duration<double, std::milli>(Clock::now() - read_t0).count());
+    return true;
+}
+
+void SequenceCache::persist_on_stop(const std::function<void(size_t total)>& before_write,
+                                    const std::function<void(size_t, size_t, bool)>& on_saved) {
+    if (!spill_.enabled()) return;
+    refresh_exclusions();   // a conversation deleted through the API is dropped, not saved at shutdown
+    auto notice = [&](const char* format, auto... args) {
+        char body[480];
+        std::snprintf(body, sizeof body, format, args...);
+        char line[560];
+        std::snprintf(line, sizeof line, "[lamina] %s", body);
+        std::fprintf(stderr, "%s", line);
+        if (shutdown_notice) shutdown_notice(line);   // the console gets the line as written: prefixed, no second copy
+    };
+    try {
+        // one candidate per conversation: its deepest copy (a session's live one over the park's copies of it)
+        struct Candidate {
+            Seq* seq;
+            int session;   // -1: a parked copy
+        };
+        std::vector<Candidate> order;
+        auto rank = [](const Seq& s) {
+            return std::make_tuple((int64_t) s.tokens.size() >= s.expected_cells - 1, s.revision, s.stamp,
+                                   s.tokens.size());
+        };
+        // the shutdown persists NAMED conversations only (the tier's rule everywhere: an unnamed stream's identity
+        // is the moving fingerprint, and persisting it forks the chat it belongs to).  Their RAM copies go with
+        // the park emptying below, whether or not a snapshot was written.
+        const int64_t min_tokens = parked_.min_tokens();
+        const auto eligible = [min_tokens](const Seq& seq) {
+            return !seq.chat_name.empty() && !seq.tokens.empty() && (int64_t) seq.tokens.size() >= min_tokens;
+        };
+        auto& entries = parked_.entries();
+        std::vector<Candidate> lives;
+        for (Seq& seq : entries)
+            if (eligible(seq)) order.push_back({&seq, -1});
+        for (size_t i = 0; i < lives_.size(); ++i) {
+            Seq& seq = lives_[i];
+            if (eligible(seq)) lives.push_back({&seq, (int) i});
+        }
+        // the live sessions first (most recently used first), then the park's copies: a conversation held in both
+        // is saved from its session's copy
+        std::stable_sort(lives.begin(), lives.end(), [&](const Candidate& a, const Candidate& b) {
+            return rank(*a.seq) > rank(*b.seq);
+        });
+        std::stable_sort(order.begin(), order.end(), [&](const Candidate& a, const Candidate& b) {
+            return rank(*a.seq) > rank(*b.seq);
+        });
+        order.insert(order.end(), lives.begin(), lives.end());
+        // one candidate per conversation: the deepest copy stands and the report shows it once; the copies it
+        // replaces (a chat's older parked generation beside its live one) are not saved twice - the tier's
+        // dedup would call the older one Unchanged and print a second line for the same id
+        std::stable_sort(order.begin(), order.end(), [&](const Candidate& a, const Candidate& b) {
+            return rank(*a.seq) > rank(*b.seq);
+        });
+        {
+            // the key is the conversation's identity on either path: its canonical id when it has one, else the
+            // 64-hex hash the tier's snapshot_of derives from the name or the stream - the same key the tier
+            // replaces on, so a live copy and an older parked generation of one chat are ONE candidate and are
+            // reported once
+            std::unordered_set<std::string> seen;
+            size_t keep = 0;
+            for (size_t i = 0; i < order.size(); ++i) {
+                const Seq& seq = *order[i].seq;
+                // the key is the conversation's canonical id (its chat_name) - the identity the tier keys on.
+                // A raw stream fingerprint (seq.chat, when unnamed) is NOT a conversation: two captures of one
+                // chat carry different fingerprints, and keying on it reported the same chat twice.
+                const std::string id = seq.chat_name;
+                if (!id.empty() && !seen.insert(id).second) continue;
+                order[keep++] = order[i];
+            }
+            order.resize(keep);
+        }
+        const size_t total = order.size();
+        if (total > 0) {
+            if (before_write) before_write(total);
+            else notice("Saving %zu conversation%s...\n", total, total == 1 ? "" : "s");
+        }
+        size_t saved = 0, updated = 0;
+        uint64_t written_bytes = 0;
+        const auto w_start = Clock::now();
+        // the report's one line per conversation: its 8-character id and its title (the host's resolver: manual
+        // first, generated second, preview last) joined by a middle dot, the title truncated to 32 characters,
+        // and the column aligned to 56 so the sizes line up
+        auto title_column = [&](const std::string& id, const Seq& seq) {
+            std::string title;
+            if (spill_title_resolver) title = spill_title_resolver(seq.chat, seq.chat_name);
+            if (title.size() > 32) title = title.substr(0, 29) + "...";
+            std::string out = "  " + id;
+            if (!title.empty() && title != id) out += " \u00b7 " + title;
+            if (out.size() < 56) out.append(56 - out.size(), ' ');
+            return out;
+        };
+        auto persist = [&](Candidate& cand) {
+            std::string err;
+            bool wrote = false;
+            uint64_t bytes = 0;
+            bool kept = false;
+            if (cand.session >= 0) {
+                cur_ = cand.session;
+                session_select(cand.session);
+                SpillSnapshot snap;
+                if (spill_capture_live(snap)) {
+                    kept = spill_.put(snap, nullptr, err, {}, &wrote, &bytes, /*prefer_capture=*/true);
+                } else
+                    err = lives_[size_t(cand.session)].chat_name.empty()
+                              ? "unnamed: the persistent tier holds named conversations only"
+                              : "the live conversation could not be captured";
+            } else {
+                // the park is being emptied: stealing the K/V buffer is safe either way
+                SpillSnapshot snap = spill_.snapshot_of(*cand.seq, ckpt_bytes_, /*steal_kv=*/true);
+                kept = spill_.put(snap, nullptr, err, {}, &wrote, &bytes, /*prefer_capture=*/true);
+            }
+            const std::string id = !cand.seq->chat_name.empty() ? cand.seq->chat_name.substr(0, 8)
+                                   : !cand.seq->chat.empty() ? cand.seq->chat.substr(0, 8)
+                                                             : std::string("unknown");
+            if (kept) {
+                ++saved;
+                if (wrote) {
+                    ++updated;
+                    written_bytes += bytes;
+                }
+                char gib[32];
+                std::snprintf(gib, sizeof gib, "%.1f GiB", (double) bytes / 1073741824.0);
+                notice("%s %s\n", title_column(id, *cand.seq).c_str(),
+                       wrote ? gib : "Already on disk");
+                if (on_saved) on_saved(saved, total, wrote);
+            } else
+                notice("Shutdown snapshot skipped %s: %s\n", id.c_str(), err.c_str());
+            return kept;
+        };
+        for (Candidate& cand : order) persist(cand);
+        // the engine is stopping: the park's copies go before the sessions are released
+        for (Seq& seq : entries) release(seq, -1);
+        entries.clear();
+        const double sec = std::max(std::chrono::duration<double>(Clock::now() - w_start).count(), 0.001);
+        notice("Saved %zu conversation%s | %.2f GiB | %.2fs\n", saved, saved == 1 ? "" : "s",
+               (double) written_bytes / 1073741824.0, sec);
+        if (spill_.evictions() > 0)
+            notice("Evicted %zu snapshot%s to make room | %.1f GiB reclaimed\n", spill_.evictions(),
+                   spill_.evictions() == 1 ? "" : "s", (double) spill_.reclaimed_bytes() / 1073741824.0);
+        if (spill_.replacements() > 0)
+            notice("Retired %zu older generation%s of chats whose newer snapshots stand\n",
+                   spill_.replacements(), spill_.replacements() == 1 ? "" : "s");
+        notice("Disk cache: %.1f / %.1f GiB (%.1f%%)\n", (double) spill_.bytes() / 1073741824.0,
+               (double) spill_.cap() / 1073741824.0,
+               spill_.cap() ? 100.0 * (double) spill_.bytes() / (double) spill_.cap() : 0.0);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[lamina] shutdown persistence failed: %s\n", e.what());
+    }
+}
+
+void SequenceCache::spill_stop(const std::function<void(size_t total)>& before_write,
+                               const std::function<void(size_t, size_t, bool)>& on_saved) {
+    if (writer_) {
+        writer_->stop_and_drain();
+        writer_.reset();
+    }
+    persist_on_stop(before_write, on_saved);
+    spill_.close();
+}
+
+void SequenceCache::recapture_grown() {
+    // The live conversation outgrew the tier's copy of it: hand the grown stream to the tier, without this a
+    // conversation restored from a snapshot and continued in its own session leaves that snapshot the newest the
+    // tier knows.  The capture is the refusal capture's shape: the K/V copy and the checkpoint buffers are the
+    // capture's own - the session keeps its chain.
+    Seq& live_ = live();
+    const int64_t L = (int64_t) live_.tokens.size();
+    if (!writer_ || !spill_.enabled() || L < parked_.min_tokens()) return;
+    if (live_.chat_name.empty() || chat_excluded(live_)) return;
+    if (L <= live_.spill_saved) return;                 // the tier already holds this stream
+    // the feed's last checkpoint sits at n-1 or n-2: a stream within one cell of the expectation is whole for
+    // this request - anything shorter is mid-feed
+    if (live_.expected_cells > 0 && L < live_.expected_cells - 1) return;
+    if (live_.ckpts.empty()) return;
+    const uint64_t kb = kv_bytes(L);
+    Seq snap;
+    snap.kv = std::unique_ptr<uint8_t[], KvFree>((uint8_t*) lamina::platform::spill_alloc(spill_align_up(kb)),
+                                                 KvFree{[](void* who, uint8_t* host) {
+                                                            static_cast<SequenceCache*>(who)->kv_drop(host);
+                                                            lamina::platform::spill_free(host);
+                                                        },
+                                                        this});
+    bool ok = snap.kv != nullptr && kv_copy(L, L, snap.kv.get(), true);
+    for (const Ckpt& ck : live_.ckpts)
+        if (ck.host != nullptr) {
+            void* h = take_buffer();
+            if (h == nullptr) { ok = false; break; }
+            std::memcpy(h, ck.host, (size_t) ckpt_alloc_);
+            snap.ckpts.push_back({ck.pos, h, ck.end});
+        }
+    if (!ok || snap.ckpts.empty()) {
+        release(snap, -1);
+        return;
+    }
+    snap.tokens = live_.tokens;
+    snap.tag = live_.tag;
+    snap.chat = live_.chat;
+    snap.chat_name = live_.chat_name;
+    snap.revision = live_.revision;
+    snap.expected_cells = live_.expected_cells;
+    for (const ImgKey& image : live_.imgs)
+        if (image.start < L) snap.imgs.push_back(image);
+    snap.kv_cells = L;
+    snap.kv_bytes = kb;
+    // the park's admission first (its own path, K/V stolen into the snapshot), then the tier's; the session
+    // keeps its chain either way
+    if (spill_leave(snap)) live_.spill_saved = L;   // only a committed write counts: a refused push leaves the
+                                                    // older entry the tier's record of what it holds (setting it
+                                                    // regardless marked a refused growth as saved and the session
+                                                    // then never re-offered it - the shutdown found nothing to
+                                                    // write and reported Unchanged over a VRAM-grown stream)
+    // the snapshot copied the checkpoints into its own buffers: the capture's own go back to the pool.  Without
+    // this they are lost with `snap` - up to a chain's worth of 63 MiB buffers PER TURN of a growing
+    // conversation, never returned (the RAM that climbed a GiB a turn and never came down)
+    release(snap, -1);
+}
+
+std::string SequenceCache::spill_chat_labels() const {
+    std::string out;
+    for (const SpillEntry& e : spill_.entries()) {
+        if (!out.empty()) out += ',';
+        out += e.file_key.empty() ? std::to_string(e.serial) : e.file_key;
+        out += ':';
+        out += std::to_string(e.bytes);
+    }
+    return out;
+}
+
+// ---- conversation deletion: the exclusion list (`<spill_dir>/cache-exclusions.txt`).  A conversation named there
+// has its snapshots dropped and none written again until it leaves the list, so a deletion sticks: the engine
+// re-reads the list at the start of each request and at shutdown, and an excluded conversation is skipped at every
+// capture (the live one's, the park's).  The list holds the conversation's canonical id - what the Monitor's pills
+// and the server's API carry.
+
+bool SequenceCache::chat_excluded(const std::string& id) const {
+    if (id.empty()) return false;
+    std::lock_guard<std::mutex> lock(exclusions_mu_);
+    return excluded_chats_.count(id) != 0;
+}
+
+bool SequenceCache::chat_excluded(const Seq& s) const {
+    std::lock_guard<std::mutex> lock(exclusions_mu_);
+    if (excluded_chats_.empty()) return false;
+    return excluded_chats_.count(s.chat_name) || excluded_chats_.count(s.chat) ||
+           excluded_chats_.count(s.conversation_hash);
+}
+
+std::vector<std::string> SequenceCache::excluded_chats() const {
+    std::lock_guard<std::mutex> lock(exclusions_mu_);
+    return std::vector<std::string>(excluded_chats_.begin(), excluded_chats_.end());
+}
+
+void SequenceCache::refresh_exclusions() {
+    if (spill_dir.empty()) return;
+    const auto path = std::filesystem::path(spill_dir) / "cache-exclusions.txt";
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(path, ec);
+    if (ec) return;
+    std::unordered_set<std::string> rules;
+    if (exists) {
+        std::ifstream input(path);
+        if (!input) return;
+        for (std::string id; input >> id;) {
+            // a conversation id: the canonical 8-character form, or a full hash; anything else is ignored
+            if (id.size() <= 128 && id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~") ==
+                                            std::string::npos)
+                rules.insert(std::move(id));
+        }
+        if (!input.eof() || input.bad()) return;
+    }
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(exclusions_mu_);
+        changed = rules != excluded_chats_;
+        excluded_chats_.swap(rules);
+    }
+    if (!changed && excluded_chats_.empty()) return;
+    // drop the excluded conversations' snapshots and parked copies
+    if (spill_.enabled())
+        for (const SpillEntry& e : spill_.entries()) {
+            std::lock_guard<std::mutex> lock(exclusions_mu_);
+            if ((!e.chat_name.empty() && excluded_chats_.count(e.chat_name)) ||
+                (!e.chat.empty() && excluded_chats_.count(e.chat)))
+                spill_.drop(e.serial);
+        }
+    for (size_t i = parked_.entries().size(); i > 0; --i) {
+        if (!chat_excluded(parked_.entries()[i - 1])) continue;
+        Seq removed = parked_.take(i - 1);
+        release(removed, -1);
+        drop_file_of(removed);
+    }
+}
+
 }   // namespace lamina::core
-    else if (a == "--effort-position") effort_end = next() == "end";   // (the value is the config's own: start or end)

@@ -15,6 +15,7 @@
 #include "lamina/prefill/split.hpp"
 #include "lamina/program/engine.hpp"
 #include "lamina/program/sampling.hpp"
+#include "lamina/program/serve_io.hpp"
 
 #include <cuda_runtime.h>
 
@@ -57,6 +58,11 @@ int ServeLoop::run() {
         if (const int rc = request(line); rc != 0) return rc;
     }
     if (profile_dirty) save_profile("exit");   // QUIT, Ctrl+C, or the server closed stdin
+    // the conversation cache's shutdown report is written by the engine's own output (serve_print), which in
+    // process is the server's line channel; flush it so the report lands before the engine thread ends and the
+    // server's pipe closes (a Tee-Object pipeline drops what the engine writes after it has stopped reading)
+    std::fflush(stdout);
+    std::fflush(stderr);
     return 0;
 }
 
@@ -147,6 +153,28 @@ int ServeLoop::start() {
     if (use_mtp) kv_states.push_back(&mtp.kv_state());
     pcache.emplace(g, ss, kv_states, main_cs, o.cache.chain, (uint64_t) o.cache.park_mib << 20,
                    (size_t) o.cache.park_slots, o.cache.min_tokens);
+    // ---- the persistent snapshot tier under the park: the conversations the RAM park evicts or refuses, and the
+    // live ones at shutdown, are written as versioned snapshots and read back across restarts.  The fingerprint
+    // covers what changes the bytes of a checkpoint or a K/V cell: the model's shards, the KV format, the context,
+    // the rope scaling and the checkpoint layout - a change of any invalidates every entry at open.
+    pcache->spill_dir = o.cache.spill_dir;
+    pcache->spill_prefix = "conv";
+    pcache->spill_cap = o.cache.spill_mib > 0 ? (uint64_t) o.cache.spill_mib << 20 : 0;
+    {
+        std::string fp = "lamina-flashnext;" + std::to_string(g.n_layers) + ";" + std::to_string(g.n_embd) + ";" +
+                         std::to_string(g.n_qsa_layers()) + ";" + std::to_string(g.n_gdn_layers()) + ";kv=" +
+                         o.kv + ";ctx=" + std::to_string(rv.max_context) + ";rope=" + o.rope_scaling + ";ckpt=" +
+                         std::to_string(session_ckpt_bytes(g));
+        pcache->spill_fp = lamina::core::SpillFingerprint{fp, lamina::core::SpillFingerprint::hash_text(fp)};
+    // the shutdown report's title lookup, from the host that owns the conversation metadata (empty out of the
+    // engine binary: the report then shows the conversation's id)
+    if (const auto resolve = lamina::program::spill_title_resolver()) pcache->spill_title_resolver = resolve;
+    // the server echoes the shutdown report to its console when it has redirected the engine's stderr to a log
+    // file (the report then lands in the log and the console both); without one, the engine's stderr copy is all
+    if (const auto echo = lamina::program::shutdown_notice())
+        pcache->shutdown_notice = [echo](const char* line) { echo(line); };
+    }
+    pcache->spill_open();
     // the elastic K/V: a parked conversation's restore (or the live one's park) copies all its cells
     if (kvg.on) pcache->ensure_kv = [&](int64_t cells) { return kvg.ensure(cells + 256); };
     // --ram-reserve-mib: the expert arena is pinned, so the parked conversations are what the RAM gives way to.
@@ -444,6 +472,32 @@ bool ServeLoop::loan_line(const std::string& line) {
         else serve_print("ERR refilling a lent slot failed: %s\n", why.c_str());
         return true;
     }
+    if (line.rfind("CACHE-DELETE ", 0) == 0) {
+        // The input queue dispatches deletion between requests, when the target's live KV can be dropped
+        // safely. Publish the resulting residency in the same turn.
+        try {
+            const std::string hash = line.substr(13);   // "CACHE-DELETE " is 13 characters
+            // the conversation's canonical id or a full 64-hex hash; delete_chat matches either
+            if (!proto::valid_conversation_id(hash)) {
+                serve_print("ERR invalid hash: %s\n", hash.c_str());
+                return true;
+            }
+            if (!pcache || !pcache->enabled())
+                serve_print("CACHE-DELETED %s ram=0 ram_bytes=0 disk=0 disk_bytes=0\n", hash.c_str());
+            else {
+                const auto d = pcache->delete_chat(hash);
+                serve_print("CACHE-DELETED %s ram=%d ram_bytes=%llu disk=%d disk_bytes=%llu\n", hash.c_str(), d.ram,
+                            (unsigned long long) d.ram_bytes, d.disk, (unsigned long long) d.disk_bytes);
+                // a fresh CACHE line after the deletion: the server's cache view follows this line, so the
+                // dashboard's card loses the entry at the next poll - not at the next request's line, which
+                // with an idle engine could be minutes away (the stale pill after a delete)
+                print_cache();
+            }
+        } catch (const std::exception& e) {
+            serve_print("ERR %s\n", e.what());
+        }
+        return true;
+    }
     return false;
 }
 
@@ -490,6 +544,8 @@ int ServeLoop::request(const std::string& line) {
                     rq.score.push_back((int32_t) id);
                     q = (*qe == ':') ? qe + 1 : qe;
                 }
+            } else if (key == "lamina_conversation_id") {
+                rq.chat_label = v;   // the client's own id, for the persistent tier's file names
             }
         });
     // the room: before a cell's position is written (the image path's table holds max_context + 64 of them)
@@ -567,12 +623,30 @@ int ServeLoop::request(const std::string& line) {
     rq.r0 = Clock::now();
     // ---- the prompt cache: continue from the longest prefix it holds (or start from an empty sequence).
     // GENI requests are cacheable too, but only after the parser has supplied embedding/grid identities.
-    rq.track = pcache->enabled();
+    // utility=1 is the explicit non-cacheable flag (the title's GEN, a utility turn): tracking off means no
+    // identity lands, no cells or checkpoints are recorded and no snapshot is queued for this request - by the
+    // flag itself, not by the prompt's size, the start it matched or the identity it happens to carry
+    rq.track = pcache->enabled() && !gq.utility;
     if (poisoned) {
         pcache->clear();
         poisoned = false;
     }
-    rq.reuse = pcache->begin(rq.ids, req_imgs);
+    // the conversation's identity for the persistent tier, set BEFORE begin(): begin stamps the session with
+    // exactly this request's identity, so a capture (or a spill at shutdown) never carries the PREVIOUS request's
+    // chat - the late-set_identity ordering that forked one conversation into two snapshots on 2026-12-05.  The
+    // engine's chat key (the canonical 8-character id - the client's own, a Codex thread's, or the opening's -
+    // whatever the GEN line carried); the readable part (chat_name) is the client's own id when it sent one, else
+    // the same canonical id.  Empty only when no identifier arrived at all (a title or utility GEN): the session
+    // keeps the identity already on it - a conversationless request never inherits, overwrites or clears one.
+    if (rq.track)
+        pcache->set_identity(gq.conversation_hash,
+                             rq.chat_label.empty() ? gq.conversation_hash : rq.chat_label,
+                             (int64_t) rq.ids.size());
+    rq.reuse = pcache->begin(rq.ids, req_imgs, 0, 0, nullptr, gq.conversation_hash);
+    // the residency moved HERE: a restored or fresh conversation's cells are in place and its identity rides the
+    // session, before any prompt token is processed.  The host reads this line as the cache's state, so the
+    // Monitor's pill follows the transition now instead of the request's end (its own poll picks it up).
+    if (rq.track) print_cache();
     tr("request", rq.n, rq.reuse);
     if (!ddump.dir.empty()) {
         if (!ddump.open(err)) {
@@ -950,7 +1024,10 @@ int ServeLoop::decode(Request& rq) {
         return true;
     };
     dr.on_commit = [&](int T, int a) {
-        if (rq.track) pcache->set(dr.p, dr.window.data(), a + 1);   // the committed cells p .. p + a
+        if (rq.track) {
+            pcache->set(dr.p, dr.window.data(), a + 1);   // the committed cells p .. p + a
+            if (dr.first_window) print_cache();   // publish the GPU conversation before its first reply token
+        }
         if (rq.hist_n > 0) consumed.insert(consumed.end(), dr.window.begin(), dr.window.begin() + a + 1);
         if (!dr.first_window) {
             rq.draft_offered += T - 1;
@@ -1053,6 +1130,7 @@ void ServeLoop::answer(Request& rq) {
     serve_print("TIERS main_swaps=%lld main_fills=%lld main_dropped=%lld%s deterministic_adapt=%d\n",
                 (long long) (t1.main_swaps - t0.main_swaps), (long long) (t1.main_fills - t0.main_fills),
                 (long long) (t1.main_dropped - t0.main_dropped), per_tier.c_str(), o.deterministic_adapt ? 1 : 0);
+    if (rq.track && rq.poison_at < 0) pcache->retire_live_ram_copies();
     pcache->shed();
     print_cache();
     // (the whole prompt is read: a stop is looked at in the decode)
@@ -1065,6 +1143,7 @@ void ServeLoop::answer(Request& rq) {
                                         decode_ms, rq.finish, "");
     if (pcache->enabled()) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", pcache->summary().c_str());
     pcache->spare();   // (the next run's checkpoint buffers, pinned, after the answer)
+    if (pcache->spill_enabled()) pcache->recapture_grown();   // (the tier's copy of a grown conversation)
     check_stack_limit(rv.main_gpu, rv.main_gpu);
     for (const int d : rv.tier_gpus) check_stack_limit(d, rv.main_gpu);
     if (replace) replan();

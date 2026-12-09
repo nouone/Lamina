@@ -3,6 +3,7 @@
 #include "http_exchange.hpp"
 
 #include "api.hpp"
+#include "conversation_titles.hpp"
 #include "frontend.hpp"
 #include "mcp.hpp"
 #include "structured.hpp"
@@ -141,7 +142,18 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
     if (force && use_mcp) throw RequestError("a forced tool_choice with MCP tools is not supported");
     check_lora(svc, req);                // a "lora" list the adapters do not take (the engine's)
     Cancel& cancel = x.watch_client();   // #430 #431 (#1999: before prepare, which can take long)
+    if (conversation_hash(req).empty()) {
+        const auto prior_session = x.header("X-Lamina-Session-Id");
+        if (!prior_session.empty()) req["session_id"] = prior_session;
+    }
     Prepared p = svc.prepare(messages, tools, kw, max_new, force, &req, &cancel);
+    if (const auto id = conversation_hash(req); !id.empty()) {
+        x.res.set_header("X-Lamina-Session-Id", id);
+        x.res.set_header("Access-Control-Expose-Headers", "X-Lamina-Session-Id");
+        // the Monitor's Recent Requests row carries the conversation's identity, so hovering a row can highlight
+        // that conversation's cache pill (the record is the row's backing data; _clock-prefixed keys are private)
+        if (x.record != nullptr) (*x.record)["conversation"] = id;
+    }
     debug_request("openai", req, messages, tools, p.max_new, p.thinking, p.ids.size());
     std::set<std::string> mcp_names;
     for (const auto& t : extra) mcp_names.insert(jstr(t, "name"));

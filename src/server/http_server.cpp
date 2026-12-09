@@ -2,6 +2,7 @@
 #include "http_server.hpp"
 
 #include "api.hpp"
+#include "conversation_titles.hpp"
 #include "frontend.hpp"
 #include "http_exchange.hpp"
 #include "images.hpp"
@@ -58,6 +59,126 @@ double unload_wait(const std::optional<std::string>& value, double dflt) {
     }
 }
 
+// ---- the conversation cache's control endpoints: the title (get / set), the display name (set) and the
+// permanent deletion.  Each is its own path so a client's capability descriptor names one call unambiguously
+// (the reference /props advertises /api/conversation-name for set_name and /api/cache-delete for delete).
+constexpr const char* kPromptTitlePath = "/api/prompt-title";
+constexpr const char* kConversationNamePath = "/api/conversation-name";
+constexpr const char* kCacheDeletePath = "/api/cache-delete";
+
+/// a full lowercase SHA-256 hash: exactly the 64 characters the tier's identities and the title store key on
+bool cache_hash_valid(const std::string& s) {
+    return s.size() == 64 && s.find_first_not_of("0123456789abcdef") == std::string::npos;
+}
+
+/// a cache pill's shortened ID: up to 8 filename-safe characters (the pills' ids are 8-hex, but a client's own
+/// canonical id may carry - or _) - what the Monitor's pills and the shutdown report show
+bool cache_pill_id(const std::string& id) {
+    return !id.empty() && id.size() <= 8 &&
+           id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+               std::string::npos;
+}
+
+/// one of the cache control endpoints' answer to "which conversation did this caller mean?": a full hash is
+/// taken exactly as sent; a pill's shortened ID names the conversation it matches in the cache and every entry
+/// of that conversation the engine holds (the CARD line's identities, which are the tier's 64-hex hashes).
+struct CacheIdentity {
+    std::string conversation;             // the hash the title store and the record key on
+    std::vector<std::string> identities;  // every cache entry the ID addresses, ascending
+};
+
+enum class IdentityMatch { Full, Resolved, Unknown, Ambiguous, Malformed };
+
+IdentityMatch resolve_cache_identity(Service& svc, const std::string& given, CacheIdentity& out) {
+    if (cache_hash_valid(given)) {
+        out.conversation = given;
+        out.identities = {given};
+        return IdentityMatch::Full;
+    }
+    if (!cache_pill_id(given)) return IdentityMatch::Malformed;
+    std::set<std::string> matched;
+    if (svc.engine && svc.engine->alive()) {   // the card's pills, wherever the engine holds the conversation
+        const json cache = svc.engine->cache_view();
+        for (const char* key : {"gpu_ids", "ram_ids", "disk_ids", "spill_ids"})
+            for (const auto& id : jget(cache, key))
+                if (id.is_string() && cache_pill_id(id.get<std::string>()) &&
+                    id.get<std::string>().substr(0, given.size()) == given)
+                    matched.insert(id.get<std::string>());
+    }
+    if (matched.empty()) return IdentityMatch::Unknown;
+    out.conversation = matched.size() == 1 ? *matched.begin() : std::string();
+    if (out.conversation.empty()) return IdentityMatch::Ambiguous;   // two conversations share the short ID
+    out.identities.assign(matched.begin(), matched.end());
+    return IdentityMatch::Resolved;
+}
+
+/// the title's stored text: one line (controls and CR/LF stripped), at most 64 characters; "" clears
+std::string sanitize_title(const std::string& raw) {
+    std::string out;
+    for (const char c : raw) {
+        const auto b = static_cast<unsigned char>(c);
+        if (b >= 0x20 && b != 0x7F) out += c;
+    }
+    if (out.size() > 64) out.resize(64);
+    return out;
+}
+
+/// a conversation id the deletion list takes: 1-128 letters, digits, - _ . ~
+bool exclusion_id_valid(const std::string& id) {
+    return !id.empty() && id.size() <= 128 &&
+           id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~") ==
+               std::string::npos;
+}
+
+/// The conversation cache's deletion list (`<spill_dir>/cache-exclusions.txt`, one id per line): the engine
+/// re-reads it at every request's start, drops the listed conversations' snapshots and parked copies, and writes
+/// none again while they are listed - so a deletion's effect sticks past the saves it was queued against.  The
+/// list is the shared mechanism of POST /api/cache-exclusions and of the deletion the cache endpoints queue.
+std::vector<std::string> read_cache_exclusions(Service& svc) {
+    std::vector<std::string> lines;
+    if (svc.spill_dir.empty()) return lines;
+    std::ifstream in(svc.spill_dir + "/cache-exclusions.txt");
+    for (std::string l; in >> l;) lines.push_back(l);
+    return lines;
+}
+
+void write_cache_exclusions(Service& svc, const std::vector<std::string>& lines) {
+    std::filesystem::create_directories(std::filesystem::path(svc.spill_dir));
+    std::ofstream out(svc.spill_dir + "/cache-exclusions.txt", std::ios::trunc);
+    for (const std::string& l : lines) out << l << '\n';
+}
+
+/// Adds `id` to the deletion list when it is not on it yet (a repeated deletion costs nothing).  Throws when the
+/// run has no spill tier or the id is not one the list takes.
+void add_cache_exclusion(Service& svc, const std::string& id) {
+    if (!exclusion_id_valid(id)) throw RequestError("a conversation id is 1-128 letters, digits, - _ . ~");
+    if (svc.spill_dir.empty()) throw RequestError("this run has no conversation cache (no --conversation-spill-dir)");
+    std::vector<std::string> lines = read_cache_exclusions(svc);
+    if (std::find(lines.begin(), lines.end(), id) == lines.end()) lines.push_back(id);
+    write_cache_exclusions(svc, lines);
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 }   // namespace
 
 size_t body_limit() {
@@ -81,6 +202,7 @@ namespace {}   // namespace
 // the routes, by method (below)
 void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
 void do_post(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
+void do_delete(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
 void do_options(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
 
 HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib::Server>()) {
@@ -158,6 +280,7 @@ HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib
     };
     h.Get(".*", route(&do_get));
     h.Post(".*", route(&do_post));
+    h.Delete(".*", route(&do_delete));
     h.Options(".*", route(&do_options));
 }
 
@@ -227,6 +350,36 @@ void get_props(Exchange& x) {
                   {"modalities", {{"vision", svc.vision != nullptr}}},
                   {"models_autoload", svc.engine->auto_load()},
                   {"is_sleeping", !svc.loaded()}};
+    // the conversation cache's control calls, in the shape the client's detectors read (props-compatibility
+    // specs): each call its own endpoint, the parameter names the client sends, the formats it may name a
+    // conversation by, and the error codes its 400/404/409 answers use.  supported/mode/naming/deletion are the
+    // top-level signals; naming and deletion are true only because the set_name and delete descriptors below are
+    // complete, so a client that checks both the boolean and its descriptor enables them.
+    const bool disk = !svc.spill_dir.empty();
+    const json formats = json::array({"lowercase_sha256_hex", "cache_pill_id"});
+    const json errors = {{"malformed", 400}, {"unknown_pill_id", 404}, {"ambiguous_pill_id", 409}};
+    json conversation_cache = {{"supported", disk},
+                               {"mode", disk ? "hybrid" : "ram"},
+                               {"naming", disk},
+                               {"deletion", disk},
+                               {"get", {{"endpoint", kPromptTitlePath}, {"method", "GET"},
+                                        {"location", "query"}, {"parameter", "hash"},
+                                        {"formats", formats}, {"pill_id_max_length", 8}, {"errors", errors}}},
+                               {"set_name", {{"endpoint", kConversationNamePath}, {"method", "POST"},
+                                             {"location", "json_body"}, {"hash_parameter", "hash"},
+                                             {"name_parameter", "name"}, {"formats", formats},
+                                             {"pill_id_max_length", 8}, {"errors", errors}}},
+                               {"delete", {{"endpoint", kCacheDeletePath}, {"method", "POST"},
+                                           {"location", "json_body"}, {"parameter", "hash"},
+                                           {"formats", formats}, {"pill_id_max_length", 8}, {"errors", errors}}},
+                               {"identity", {{"parameter", "lamina_conversation_id"},
+                                             {"location", "json_body"},
+                                             {"endpoints", json::array({"/v1/chat/completions", "/v1/messages",
+                                                                        "/v1/responses"})},
+                                             {"type", "string"}, {"format", "non_empty"},
+                                             {"hash", {{"overridden_by",
+                                                       "client_metadata.x-codex-turn-metadata.thread_id"}}}}}};
+    props["capabilities"] = {{"conversation_cache", conversation_cache}};
     if (!svc.engine->model_path.empty()) props["model_path"] = svc.engine->model_path;
     const json version = jget(svc.engine->info(), "version");
     if (truthy(version)) props["build_info"] = "Lamina " + py_str(version);
@@ -354,6 +507,252 @@ void serve_asset(Exchange& x, const std::string& name, const char* type, const c
     x.raw(200, std::string(a->data), type, cache);
 }
 
+// ---- the conversation's cache deletion and its stored title (the Monitor's cache card and /api/prompt-title):
+// one-shot control calls, never a request in flight - the solo engine's turn is held across the deletion, and a
+// busy engine refuses the call the way /unload does
+
+/// the deletion itself: the conversation's cache entries leave the RAM park and the disk tier (the engine's
+/// CACHE-DELETE, per identity), and with `clear_titles` its whole record goes too - the title entry, its
+/// previews, the manual name, the queued attempt.  false: the 4xx/5xx was answered already.
+bool purge_conversation_cache(Exchange& x, Service& svc, const std::string& hash, bool clear_titles, json& result) {
+    if (!cache_hash_valid(hash) && !cache_pill_id(hash)) {
+        x.reply(400, error_json("Expected a full lowercase chat hash or the ID shown on a cache pill"));
+        return false;
+    }
+    if (!svc.engine || !svc.engine->alive()) {
+        x.reply(503, error_json("the engine is not running"));
+        return false;
+    }
+    const bool batch = svc.engine->batch() > 0;
+    lamina::Hold turn;
+    if (!batch) {
+        turn = svc.try_turn();
+        if (!turn) {
+            x.reply(409, error_json("the engine is busy; retry when it is idle"));
+            return false;
+        }
+    }
+    CacheIdentity target;
+    const IdentityMatch match = resolve_cache_identity(svc, hash, target);
+    if (match == IdentityMatch::Unknown) {
+        x.reply(404, error_json("No cached conversation has that pill ID"));
+        return false;
+    }
+    if (match == IdentityMatch::Ambiguous) {
+        x.reply(409, error_json("Pill ID matches multiple cached conversations; send the full hash"));
+        return false;
+    }
+    int64_t ram = 0, ram_bytes = 0, disk = 0, disk_bytes = 0;
+    bool found = false;
+    for (const auto& identity : target.identities) {
+        const json one = svc.engine->cache_delete(identity);
+        if (one.contains("error")) {
+            x.reply(503, error_json(jstr(one, "error")));
+            return false;
+        }
+        found = found || truthy(jget(one, "found"));
+        auto add = [&](const char* key, int64_t& into) {
+            const json& v = jget(one, key);
+            if (v.is_number()) into += v.get<int64_t>();
+        };
+        add("ram", ram);
+        add("ram_bytes", ram_bytes);
+        add("disk", disk);
+        add("disk_bytes", disk_bytes);
+    }
+    if (clear_titles) {
+        // the conversation's whole record goes with its cache: the title entry, the manual name, the previews
+        for (const auto& identity : target.identities)
+            try {
+                forget_conversation_record(identity);
+            } catch (const std::exception& e) {
+                // the cache itself is already gone: a store that cannot be rewritten is reported, the call answers
+                log_line(std::string("[lamina] deleted the cache but could not update its record: ") + e.what());
+            }
+    }
+    result = {{"hash", target.identities.front()}, {"found", found}, {"ram", ram}, {"ram_bytes", ram_bytes},
+              {"disk", disk}, {"disk_bytes", disk_bytes}};
+    if (match == IdentityMatch::Resolved) {
+        result["conversation"] = target.conversation;
+        if (target.identities.size() > 1) result["hashes"] = json(target.identities);
+    }
+    return true;
+}
+
+/// resolve the caller's hash or pill ID to one conversation, answering 400/404/409 (or 503 for a pill with no
+/// engine) and filling `target`; false: the error was answered already.  Shared by the title, name and delete
+/// calls, so a shortened display hash means the same thing whichever one sent it.
+bool resolve_conversation(Exchange& x, Service& svc, const std::string& given, CacheIdentity& target) {
+    if (given.empty() || (!cache_hash_valid(given) && !cache_pill_id(given))) {
+        x.reply(400, error_json("Expected a full lowercase chat hash or the ID shown on a cache pill"));
+        return false;
+    }
+    if (cache_pill_id(given) && (!svc.engine || !svc.engine->alive())) {
+        x.reply(503, error_json("the engine is not running"));
+        return false;
+    }
+    switch (resolve_cache_identity(svc, given, target)) {
+        case IdentityMatch::Malformed:
+            x.reply(400, error_json("Expected a full lowercase chat hash or the ID shown on a cache pill"));
+            return false;
+        case IdentityMatch::Unknown:
+            x.reply(404, error_json("No cached conversation has that pill ID"));
+            return false;
+        case IdentityMatch::Ambiguous:
+            x.reply(409, error_json("Pill ID matches multiple cached conversations; send the full hash"));
+            return false;
+        default:
+            return true;   // Full / Resolved
+    }
+}
+
+/// GET /api/prompt-title?hash=... : the conversation's stored title ({"hash", "title", "found"});
+/// POST {"hash", "title"} sets it (an empty title clears; a set title is kept ahead of a generated one).
+void prompt_title(Exchange& x, Service& svc, bool update) {
+    std::string given, title;
+    if (update) {
+        json body;
+        std::string parse_error;
+        if (!py_loads(x.req.body, body, &parse_error) || !jget(body, "hash").is_string()) {
+            x.reply(400, error_json("Expected a chat hash or a cache pill ID, and a title"));
+            return;
+        }
+        given = jstr(body, "hash");
+        const json& value = jget(body, "title");
+        title = sanitize_title(value.is_string() ? value.get<std::string>() : std::string());
+    } else {
+        given = x.param("hash").value_or("");
+    }
+    CacheIdentity target;
+    if (!resolve_conversation(x, svc, given, target)) return;
+    json reply = {{"hash", target.conversation}, {"found", false}};
+    try {
+        if (update) {
+            reply["title"] = conversation_title(target.conversation, &title);
+            if (target.identities.size() > 1 ||
+                (target.identities.size() == 1 && target.identities.front() != target.conversation))
+                reply["identity"] = target.identities.front();
+        } else {
+            const std::string stored = conversation_title(target.conversation);
+            reply["title"] = stored;
+            reply["found"] = !stored.empty();
+        }
+    } catch (const std::exception& e) {
+        x.reply(500, error_json(e.what()));
+        return;
+    }
+    x.reply(200, reply);
+}
+
+/// POST /api/conversation-name {"hash", "name"} : the conversation's display name.  Stored under the same title
+/// store as a manual name (conversation-names.txt via the title record), so it rides ahead of any generated
+/// title and survives a restart; an empty name clears it.  {"hash", "name"} back, the resolved conversation.
+void conversation_name(Exchange& x, Service& svc) {
+    json body;
+    std::string parse_error;
+    if (!py_loads(x.req.body, body, &parse_error) || !jget(body, "hash").is_string()) {
+        x.reply(400, error_json("Expected a chat hash or a cache pill ID, and a name"));
+        return;
+    }
+    const std::string given = jstr(body, "hash");
+    const json& value = jget(body, "name");
+    const std::string name = sanitize_title(value.is_string() ? value.get<std::string>() : std::string());
+    CacheIdentity target;
+    if (!resolve_conversation(x, svc, given, target)) return;
+    json reply = {{"hash", target.conversation}};
+    try {
+        reply["name"] = conversation_title(target.conversation, &name);
+        if (target.identities.size() > 1 ||
+            (target.identities.size() == 1 && target.identities.front() != target.conversation))
+            reply["identity"] = target.identities.front();
+    } catch (const std::exception& e) {
+        x.reply(500, error_json(e.what()));
+        return;
+    }
+    x.reply(200, reply);
+}
+
+/// POST /api/cache-delete {"hash"} : the conversation's cache leaves RAM and disk, its record with it.  The
+/// permanent deletion the /props "delete" descriptor names; same 400/404/409 resolution as the title calls.
+/// The deletion is queued, not waited on: the engine's CACHE-DELETE line joins its input where the running
+/// request leaves off, so the call answers 202 at once - no request waits behind a deletion, and a deletion
+/// never holds the engine's turn across the engine's post-request work.  The id rides the deletion list from
+/// here, so a snapshot the tier had already queued for the conversation writes no entry back.
+void cache_delete(Exchange& x, Service& svc) {
+    json body;
+    std::string error;
+    if (!py_loads(x.req.body.empty() ? "{}" : x.req.body, body, &error) || !jget(body, "hash").is_string()) {
+        x.reply(400, error_json("Expected a JSON body with a cache hash or pill ID"));
+        return;
+    }
+    const std::string given = jstr(body, "hash");
+    if (!cache_hash_valid(given) && !cache_pill_id(given)) {
+        x.reply(400, error_json("Expected a full lowercase chat hash or the ID shown on a cache pill"));
+        return;
+    }
+    if (!svc.engine || !svc.engine->alive()) {
+        x.reply(503, error_json("the engine is not running"));
+        return;
+    }
+    CacheIdentity target;
+    switch (resolve_cache_identity(svc, given, target)) {
+        case IdentityMatch::Malformed:
+            x.reply(400, error_json("Expected a full lowercase chat hash or the ID shown on a cache pill"));
+            return;
+        case IdentityMatch::Unknown:
+            x.reply(404, error_json("No cached conversation has that pill ID"));
+            return;
+        case IdentityMatch::Ambiguous:
+            x.reply(409, error_json("Pill ID matches multiple cached conversations; send the full hash"));
+            return;
+        default:
+            break;
+    }
+    // the conversation's identities: what the pill named, and the forms its snapshots and stores may stand
+    // under beside it (the sha256("client:"+id) pair) - a deletion covers the whole conversation, not one key
+    std::vector<std::string> all = target.identities;
+    for (const std::string& id : target.identities)
+        for (const std::string& legacy : legacy_conversation_identities(id))
+            if (std::find(all.begin(), all.end(), legacy) == all.end()) all.push_back(legacy);
+    std::vector<std::string> fresh;
+    {
+        std::lock_guard<std::mutex> lk(svc.cache_del_mu_);
+        for (const std::string& id : all)
+            if (svc.cache_del_queued_.insert(id).second) fresh.push_back(id);
+    }
+    // the deletion list first: from here the engine writes no entry of these conversations again, whatever it
+    // had queued when the line is posted.  A list that cannot be written is said, not fatal: the engine's line
+    // still deletes what stands, and the next request's re-read catches a later save only if the list holds it
+    std::string exclusion_error;
+    for (const std::string& id : all)
+        try {
+            add_cache_exclusion(svc, id);
+        } catch (const std::exception& e) {
+            exclusion_error = e.what();
+        }
+    // the conversation's whole record goes with its cache: the title entry, the manual name, the previews
+    for (const std::string& id : all)
+        try {
+            forget_conversation_record(id);
+        } catch (const std::exception& e) {
+            log_line(std::string("[lamina] deleted the cache but could not update its record: ") + e.what());
+        }
+    bool posted = false;
+    for (const std::string& id : all)
+        if (svc.engine->post_cache_delete(id)) posted = true;
+        else {
+            std::lock_guard<std::mutex> lk(svc.cache_del_mu_);
+            svc.cache_del_queued_.erase(id);   // the post failed: the next call posts it again
+        }
+    json reply = {{"status", "accepted"},
+                  {"hash", target.identities.front()},
+                  {"conversation", target.conversation},
+                  {"queued", fresh.size()},
+                  {"posted", posted}};
+    if (!exclusion_error.empty()) reply["warning"] = exclusion_error;
+    x.reply(202, reply);
+}
+
 }   // namespace
 
 void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
@@ -411,6 +810,10 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
                           {"persistent", false},
                           {"loaded", svc.loaded()},
                           {"auto_load", svc.engine->auto_load()}});
+        return;
+    }
+    if (path == kPromptTitlePath) {   // the conversation's stored title: GET ?hash=... reads it
+        if (x.authorized() && x.own_page("prompt titles can be read")) prompt_title(x, svc, false);
         return;
     }
     if (path == "/settings") {
@@ -494,6 +897,22 @@ void do_options(Service& svc, HttpServer& server, const httplib::Request& req, h
     Exchange x(svc, server, req, res);
     res.status = 204;
     x.cors();
+}
+
+// ============================================================================================ DELETE
+
+void do_delete(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
+    Exchange x(svc, server, req, res);
+    if (!x.authorized()) return;
+    if (x.path == kPromptTitlePath) {   // DELETE ?hash=...: the conversation's cache goes from RAM and disk, and
+                                        // its whole record with it (the title entry included)
+        if (!x.own_page("conversations can be deleted from the cache")) return;
+        json result;
+        const std::string hash = x.param("hash").value_or("");
+        if (purge_conversation_cache(x, svc, hash, true, result)) x.reply(200, result);
+        return;
+    }
+    x.reply(404, error_json("not found"));
 }
 
 // ============================================================================================ POST
@@ -879,6 +1298,50 @@ void do_post(Service& svc, HttpServer& server, const httplib::Request& req, http
     }
     if (path == "/config") {
         post_config(x);
+        return;
+    }
+    if (path == kPromptTitlePath) {   // set the conversation's stored title: {"hash", "title"}
+        if (!x.control_body() || !x.own_page("prompt titles can be set")) return;
+        prompt_title(x, svc, true);
+        return;
+    }
+    if (path == kConversationNamePath) {   // set the conversation's display name: {"hash", "name"}
+        if (!x.control_body() || !x.own_page("conversations can be named")) return;
+        conversation_name(x, svc);
+        return;
+    }
+    if (path == kCacheDeletePath) {   // the conversation's permanent deletion: {"hash"}
+        if (!x.control_body() || !x.own_page("conversations can be deleted from the cache")) return;
+        cache_delete(x, svc);
+        return;
+    }
+    if (path == "/api/cache-exclusions") {   // the conversation cache's deletion list: {"add": id} / {"remove": id}
+        if (!x.control_body() || !x.own_page("conversations can be deleted from the cache")) return;
+        try {
+            json body;
+            std::string err;
+            if (!py_loads(req.body.empty() ? "{}" : req.body, body, &err)) throw RequestError(err);
+            const std::string id = jstr(body, "add").empty() ? jstr(body, "remove") : jstr(body, "add");
+            if (!exclusion_id_valid(id)) throw RequestError("a conversation id is 1-128 letters, digits, - _ . ~");
+            if (svc.spill_dir.empty()) throw RequestError("this run has no conversation cache (no --conversation-spill-dir)");
+            std::vector<std::string> lines = read_cache_exclusions(svc);
+            auto present = [&] {
+                return std::find(lines.begin(), lines.end(), id) != lines.end();
+            };
+            const bool add = jstr(body, "remove").empty();
+            if (add && !present())
+                lines.push_back(id);
+            else if (!add && present())
+                lines.erase(std::remove(lines.begin(), lines.end(), id), lines.end());
+            write_cache_exclusions(svc, lines);
+            if (!add) {
+                std::lock_guard<std::mutex> lk(svc.cache_del_mu_);
+                svc.cache_del_queued_.erase(id);
+            }
+            x.reply(200, {{"status", "ok"}, {"excluded", lines}});
+        } catch (const std::exception& e) {
+            x.reply(400, error_json(e.what(), "invalid_request_error"));
+        }
         return;
     }
     if (path == "/unload" || path == "/load") {

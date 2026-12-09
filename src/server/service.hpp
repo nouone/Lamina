@@ -69,6 +69,7 @@ struct Prepared {
     bool thinking = true;
     int64_t max_new = 0;
     std::shared_ptr<Media> media;   ///< null: none
+    std::string conversation;       ///< the request's conversation id (session_id), for its title
 };
 
 /// A request's figures on the live status (/status, the Monitor's live card, /metrics): set as it starts and as it
@@ -81,6 +82,7 @@ struct RequestStatus {
     std::optional<int64_t> max_tokens;
     int reasoning_recoveries = 0;
     std::optional<int64_t> thinking_budget;
+    std::string conversation;   ///< the request's conversation id: the Monitor shows it in VRAM while it runs
 };
 /// a text request's answer while it runs: the tool call it writes (none: null) and the answer's end (#212: not kept
 /// once it is done)
@@ -176,6 +178,16 @@ public:
     const Tokenizer& tok;
     std::shared_ptr<ChatTemplate> tpl;
     std::string model;
+    /// The conversation cache's snapshot tier folder (the engine's --conversation-spill-dir): where the
+    /// conversation-deletion exclusion list (cache-exclusions.txt) lives, so a deletion the API records is the one
+    /// the engine reads.  Empty when the run has no spill tier.
+    std::string spill_dir;
+    /// /api/cache-delete's queue: the identities whose CACHE-DELETE line was posted to the engine (it reads the
+    /// line between requests).  The set keeps a deletion counted once while it is pending, so a repeated call for
+    /// the same conversation answers without queueing it twice; an id whose post failed leaves again, to be posted
+    /// by the next call.
+    std::mutex cache_del_mu_;
+    std::set<std::string> cache_del_queued_;
     std::shared_ptr<Vision> vision;
     LiteralTags literals;
     std::set<int32_t> stop_ids;
@@ -271,6 +283,10 @@ public:
     std::string prometheus();
     json v1_status();
     std::string render_prompt(const json& messages, const json& tools, const json& kwargs);
+    /// the template kwargs with its reasoning-effort position set, where the config asks for it at the end and the
+    /// template is a block form's (Inkling 2's native one reads `effort_position` itself); every other form and
+    /// "start" (the templates' own default) get the request's kwargs unchanged
+    json effort_position_kwargs(const json& kwargs) const;
     bool short_opening(const json& messages) const;
     /// the rendered prompt's ids; `videos`: the text each video's template marker becomes (ChatForm::video_text), in
     /// order
@@ -283,10 +299,6 @@ public:
     json resolve_prefix(const json& spec, const json& messages, const json& tools, const json& kwargs,
                         const std::vector<int32_t>& ids, bool has_images);
     json choose(const json& req, Cancel& cancel);
-    /// the template kwargs with its reasoning-effort position set, where the config asks for it at the end and the
-    /// template is a block form's (Inkling 2's native one reads `effort_position` itself); every other form and
-    /// "start" (the templates' own default) get the request's kwargs unchanged
-    json effort_position_kwargs(const json& kwargs) const;
     /// a request's video ({"type": "video", "source", "video_start"?, "video_end"?}, as parts_of gives it) planned as a
     /// request plans it, in an `earlier` turn or its last (POST /v1/media/check: the last); std::invalid_argument with
     /// why it is not read (MediaUnreadable: the file its source names is not one this server reads; MediaNotHeld)

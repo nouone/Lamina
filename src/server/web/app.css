@@ -9,8 +9,58 @@ main { flex: 1; min-height: 0; display: flex; }
 .muted { color: var(--st-ink-muted); }
 .small { font-size: var(--st-fs-xs); }
 .card-title { font-weight: var(--st-fw-bold); font-size: var(--st-fs-base); color: var(--st-ink); }
-.st-header { position: relative; z-index: 2; flex: none; }
-.st-header .st-tabs { margin-left: var(--st-s-4); }
+.app-header {
+  --glass-inset: var(--st-s-6);
+  position: relative;
+  z-index: 20;
+  flex: none;
+  isolation: isolate;
+}
+.app-header::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--st-bg);
+}
+@supports ((backdrop-filter: blur(14px)) or (-webkit-backdrop-filter: blur(14px))) {
+  .app-header::before {
+    background: linear-gradient(to bottom,
+      color-mix(in srgb, var(--st-bg) 55%, transparent),
+      color-mix(in srgb, var(--st-bg) 45%, transparent) 55%,
+      color-mix(in srgb, var(--st-bg) 35%, transparent));
+    -webkit-backdrop-filter: blur(14px) saturate(110%);
+    backdrop-filter: blur(14px) saturate(110%);
+  }
+  .app-header:has(#monitor-header-state:not([hidden]))::before {
+    mask-image: linear-gradient(black calc(100% - 6px), transparent);
+  }
+}
+.app-header > .st-header, #monitor-header-state {
+  box-sizing: border-box;
+  max-width: 1240px;
+  margin-inline: auto;
+  padding-inline: var(--glass-inset);
+}
+.app-header > .st-header { background: transparent; border-bottom: 0; }
+#monitor-header-state { padding-block: 8px 0; }
+.st-pill[data-state="error"] .st-pill__dot { background: var(--st-danger); }
+
+.app-header + main { margin-top: calc(-1 * var(--nav-glass-height, 0px)); }
+.chat-scroll, .view--monitor, .view--about, .view--images {
+  scrollbar-gutter: stable;
+  scroll-padding-top: var(--nav-glass-height, 0px);
+}
+.chat-scroll::before, .view--monitor::before, .view--about::before, .view--images::before {
+  content: "";
+  display: block;
+  height: var(--nav-glass-height, 0px);
+  flex: none;
+  pointer-events: none;
+}
+/* the nav tabs sit bare in the header: no surrounding pill, no selected chip */
+.st-header .st-tabs { margin-left: var(--st-s-4); }   /* the view switcher: a pill group (Dec 2026 redesign, below) */
 #drawer-close .st-icon { transform: rotate(-90deg); }
 
 /* ---------------------------------------------------------------- chat */
@@ -81,79 +131,203 @@ main { flex: 1; min-height: 0; display: flex; }
 .view--monitor, .view--about { overflow-y: auto; }
 .monitor, .about { max-width: 1240px; width: 100%; margin: 0 auto; padding: var(--st-s-6); display: flex; flex-direction: column;
                    gap: var(--st-s-5); }
-.state-card { display: flex; flex-direction: column; gap: var(--st-s-3); }
-.state-card__head { display: flex; align-items: center; gap: var(--st-s-4); flex-wrap: wrap; }
-.badges { display: flex; gap: var(--st-s-2); flex-wrap: wrap; }
-.badges .st-badge { opacity: .38; transition: opacity var(--st-dur); }
-.badges .st-badge.on { opacity: 1; }
-.state-card__row { display: flex; justify-content: space-between; gap: var(--st-s-4); font-size: var(--st-fs-sm);
-                   font-weight: var(--st-fw-medium); font-variant-numeric: tabular-nums; }
-.metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); grid-auto-rows: 1fr; gap: var(--st-s-4); }
-.metric-card { padding: var(--st-s-4) var(--st-s-5); display: flex; }   /* the inner column fills the card so the spark pins to the grid row's bottom */
-.st-metric { display: flex; flex-direction: column; flex: 1; min-width: 0; }
-/* one marquee for every card: the headline values and the per-GPU values share size, weight and color (this one rule
-   keeps them from drifting); units stay small and muted, tones live only in the sparks */
-.st-metric__value, .gpu-lines__v { font-size: var(--st-fs-xl); font-weight: var(--st-fw-black); color: var(--st-ink); }
-.st-metric__value small { font-size: var(--st-fs-md); font-weight: var(--st-fw-medium); color: var(--st-ink-muted); margin-left: 4px; }
-.st-metric__sub { font-size: var(--st-fs-xs); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; min-height: 1em; }
-/* the single-value cards' numbers right-align too, so every number in the grid lines up on the right edge
-   (the split cards already do; Speed keeps its two-number Prefill/Decode spread) */
-#mv-cpu, #mv-disk, #ms-cpu, #ms-disk { text-align: right; }
-/* the per-GPU legend above the grid: a card-styled bar with a "GPUs" label and a dot + short name per card */
-.gpu-legend { display: flex; align-items: center; flex-wrap: wrap; gap: var(--st-s-2) var(--st-s-4); font-size: var(--st-fs-sm);
-              font-variant-numeric: tabular-nums; border: 1px solid var(--st-line); background: var(--st-surface);
-              border-radius: var(--st-r-md); padding: 9px 14px; }
-.gpu-legend::before { content: "GPUs"; font-size: var(--st-fs-xs); font-weight: var(--st-fw-bold); letter-spacing: .06em;
-                      text-transform: uppercase; color: var(--st-ink-muted); margin-right: var(--st-s-3); }
-.gpu-legend__item { display: inline-flex; align-items: center; gap: 6px; }
-.gpu-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
-/* the per-GPU split lines: one grid row per card. The first cell is a colored dot + a muted "GPU N"; the value
-   column is the marquee (the shared rule above) and right-aligned so the numbers line up. The dot matches the
-   legend and the graph line. The labels stay small and muted: only the numbers are the marquee */
-.gpu-lines { display: grid; grid-template-columns: auto 1fr; column-gap: 8px; font-size: var(--st-fs-md);
-             font-variant-numeric: tabular-nums; align-items: center; }
-.gpu-lines--3 { grid-template-columns: auto minmax(0, 1fr) auto; }   /* a narrow card cuts the link, not the rate */
-.gpu-lines > span { white-space: nowrap; line-height: 1.2; min-width: 0; }
-.gpu-lines__k { display: inline-flex; align-items: center; gap: 6px; color: var(--st-ink-muted); }
-.gpu-lines__gen { color: var(--st-ink-muted); font-size: var(--st-fs-xs); overflow: hidden; text-overflow: ellipsis; }   /* the link gen: subtitle-size, the number is the marquee */
-.gpu-lines__v { text-align: right; overflow: hidden; text-overflow: ellipsis; }   /* a value wider than its column must not push the grid */
-.gpu-lines__v .u { font-size: var(--st-fs-md); font-weight: var(--st-fw-medium); color: var(--st-ink-muted); margin-left: 4px; }
-/* the per-GPU lines sit closer to the label: the 10px gap plus the line's 1.45 line-height left the first
-   number lower than the single-card headlines. The spark's margin-top: auto keeps it pinned to the bottom */
-.st-metric:has(.gpu-lines) { gap: 4px; }
-.st-metric__spark { display: block; overflow: visible; margin-top: auto; }
-.speed-values { display: flex; justify-content: space-between; gap: var(--st-s-3); }
-.speed-values > div { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
-.speed-values > div:last-child { text-align: right; }
-.st-metric__spark .speed-prefill { color: color-mix(in srgb, var(--st-accent) 65%, black); }
-.st-metric__spark[data-tone="warn"] { color: var(--st-warn); }
-.st-metric__spark[data-tone="info"] { color: var(--st-info); }
-.monitor-row { display: grid; grid-template-columns: minmax(260px, 1fr) minmax(0, 2.4fr); gap: var(--st-s-4); }
+.view--monitor { scrollbar-gutter: auto; }
+.monitor { padding-top: 14px; gap: 14px; }
+.model-summary, .monitor .st-card { border-radius: 14px; box-shadow: none; }
+.model-summary {
+  /* the model, then its figures right after it (not pushed to the far side), a clear gap between */
+  display: grid; grid-template-columns: fit-content(22rem) minmax(0, 1fr); align-items: center;
+  gap: 10px clamp(28px, 4vw, 64px); padding: 12px 16px;
+  background: color-mix(in srgb, var(--st-surface) 35%, transparent);
+}
+.model-summary__identity { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
+.model-summary__identity > .st-icon { width: 24px; height: 24px; flex: none; color: var(--st-ink-soft); }
+#monitor-model-info { flex-basis: 100%; }
+#state-live { grid-column: 1 / -1; border-top: 1px solid var(--st-line); padding: 5px 16px 0; }   /* inset both ends from the divider */
+
+.model-summary__head { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; }
+#monitor-model { margin: 0; font-size: clamp(1.05rem, 2vw, 1.5rem); line-height: 1.18; color: #7146b2; overflow-wrap: anywhere; }
+[data-theme="dark"] #monitor-model { color: var(--st-cache-gpu); }
+.model-summary__quant {
+  padding: 2px 8px; border: 1px solid var(--st-line); border-radius: var(--st-r-pill);
+  background: var(--st-surface-2); color: var(--st-ink-muted); font-size: var(--st-fs-xs);
+}
+/* one fixed-height activity row: label left, flexible 4px progress track in the middle, token stats right.
+   The row never grows, so inference cannot expand the panel */
+.state-card__row {
+  display: flex; align-items: center; gap: var(--st-s-3); height: 22px;
+  font-size: var(--st-fs-sm); font-variant-numeric: tabular-nums;
+}
+#state-label { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#state-detail { flex: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+#state-progress { flex: 1 1 auto; min-width: 60px; height: 4px; }
+/* idle: the empty track stays, so nothing in the row moves when a request starts or ends */
+#state-progress:not([aria-valuenow]):not([data-mode="flow"]) .st-progress__bar { width: 0; }
+/* writing: a segment flows across the track (no total to fill toward); reading fills to its real share */
+#state-progress[data-mode="flow"] .st-progress__bar { width: 28%; animation: state-flow 1.8s ease-in-out infinite; }
+@keyframes state-flow { from { transform: translateX(-100%); } to { transform: translateX(360%); } }
+@media (prefers-reduced-motion: reduce) {
+  #state-progress .st-progress__bar { animation: none; }
+  #state-progress[data-mode="flow"] .st-progress__bar { width: 100%; opacity: .45; }
+}
+.hardware { display: grid; gap: 6px; padding: 8px 12px 10px; }
+.hardware h2 { margin: 0; display: flex; align-items: center; gap: 10px; padding-inline: 5px; }
+.hardware h2 .st-icon { width: 23px; height: 23px; }
+/* system metrics sit in the title row right after the Hardware title: miniature of the model-summary
+   statistics — muted 10px label over a semibold 12px value, thin dividers between, compact spacing */
+.hardware-metrics { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; font-weight: var(--st-fw-regular); }
+.hw-metric { display: flex; flex-direction: column; gap: 1px; padding-inline-start: 12px; border-inline-start: 1px solid var(--st-line); white-space: nowrap; }
+.hw-label { color: var(--st-ink-muted); font-size: 10px; line-height: 1.2; text-transform: uppercase; letter-spacing: .04em; }
+.hardware-metrics b { font-size: 12px; line-height: 1.2; font-variant-numeric: tabular-nums; font-weight: var(--st-fw-semibold); }
+.hw-sep { color: var(--st-ink-muted); }
+.hardware-memory { display: inline-flex; align-items: center; gap: 8px; }
+.hardware-memory progress {
+  appearance: none; width: clamp(38px, 7vw, 112px); height: 7px; border: 0; border-radius: 8px;
+  background: var(--st-line); accent-color: var(--gpu-color, var(--st-info)); overflow: hidden;
+}
+/* in the GPU table the bar stays compact — capped at 110px, never stretching across the column */
+.gpu-table .hardware-memory { width: 100%; }
+.gpu-table .hardware-memory progress { flex: 0 1 110px; width: auto; min-width: 38px; }
+.hardware-memory progress::-webkit-progress-bar { background: var(--st-line); }
+.hardware-memory progress::-webkit-progress-value { background: var(--gpu-color, var(--st-info)); border-radius: inherit; }
+.hardware-memory progress::-moz-progress-bar { background: var(--gpu-color, var(--st-info)); border-radius: inherit; }
+/* the GPU table is a shared grid: the heading and every GPU row use one column template, so nothing
+   can drift between rows. It fills the card; the columns grow and shrink proportionally between their
+   min and max (fr units), 12px apart. display:table first keeps older engines sane; the grid below
+   overrides it everywhere modern */
+.gpu-table { display: table; width: 100%; border-collapse: collapse; font-size: var(--st-fs-sm); white-space: nowrap; }
+@supports (display: grid) {
+  .gpu-table { display: grid; width: 100%;
+               grid-template-columns: minmax(120px, 1.2fr) minmax(170px, 1.4fr) minmax(150px, 1fr) minmax(55px, .5fr) minmax(60px, .6fr) minmax(80px, .7fr) minmax(90px, .8fr);
+               column-gap: 12px; row-gap: 2px; border-collapse: separate; }
+  .gpu-table thead, .gpu-table tbody, .gpu-table tfoot, .gpu-table tr { display: contents; }
+  /* the UA sheet pins th to table-cell; inside the grid every cell must be a plain block */
+  .gpu-table :is(td, th) { display: block; }
+}
+.gpu-table :is(td, th) { padding: 2px 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.gpu-table thead th { padding-bottom: 3px; }
+.gpu-table thead :is(th, td):not(.pcie):not(.gpu-load-cell):nth-child(n+3),
+.gpu-table tbody :is(th, td):not(.pcie):not(.gpu-load-cell):nth-child(n+3) { text-align: right; }
+
+/* no row separators: the GPU rows float on the card surface */
+.gpu-table tbody td { border-bottom: 0; }
+/* one GPU / Model column: the dot carries the GPU's color, the model sits bold beside it, and the PCIe
+   line hides beneath the model until the dedicated column drops at narrow widths */
+.gpu-cell { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; column-gap: 8px; max-width: 100%; }
+.gpu-dot { width: 8px; height: 8px; margin-top: 5px; border-radius: 50%; background: var(--gpu-color); }
+.gpu-ident { display: flex; flex-direction: column; min-width: 0; }
+.gpu-model { font-weight: var(--st-fw-semibold); color: var(--st-ink); }
+.gpu-sub { display: none; font-size: var(--st-fs-xs); color: var(--st-ink-muted); font-variant-numeric: tabular-nums; }
+/* column totals in the heading read like the CPU/RAM/Disk pill values: bright, semibold, tabular */
+.gpu-table thead .muted { color: var(--st-ink); font-weight: var(--st-fw-semibold); text-transform: none; letter-spacing: normal; font-variant-numeric: tabular-nums; }
+/* PCIe: right-aligned against the table's right edge, tabular numerals so live throughput updates
+   never shift columns (the column itself is a stable fr track) */
+.gpu-table :is(th, td).pcie { font-variant-numeric: tabular-nums; text-align: right; }
+/* mini-cards: below ~700px of card the table's columns stop being readable, so each GPU becomes a
+   compact three-line card and the aggregate lives in a small footer. Visibility is toggled by JS
+   (matchMedia on the same 700px container threshold) because the hidden attribute outranks class rules */
+.gpu-cards { display: none; }
+.gpu-card { display: grid; gap: 3px; padding: 7px 10px; border-radius: 10px; background: var(--st-surface-2); min-width: 0; }
+.gpu-card__head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.gpu-card__head .gpu-dot { margin-top: 0; }
+.gpu-card__head .gpu-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* label + value pairs (Load 4%): one baseline-aligned inline flex, 6px apart, never wrapping */
+.gpu-card__nums { margin-inline-start: auto; display: inline-flex; align-items: baseline; gap: 6px; font-variant-numeric: tabular-nums; white-space: nowrap; flex-wrap: nowrap; }
+.gpu-card__nums > span { display: inline-flex; align-items: baseline; gap: 6px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.gpu-card__row { display: flex; align-items: center; gap: 8px; font-size: var(--st-fs-sm); min-width: 0; white-space: nowrap; }
+.gpu-card__row progress { flex: 1 1 auto; min-width: 38px; max-width: 110px; height: 7px; border: 0; border-radius: 8px;
+                          background: var(--st-line); accent-color: var(--gpu-color, var(--st-info)); overflow: hidden; appearance: none; }
+.gpu-card__row progress::-webkit-progress-bar { background: var(--st-line); }
+.gpu-card__row progress::-webkit-progress-value { background: var(--gpu-color, var(--st-info)); border-radius: inherit; }
+.gpu-card__row progress::-moz-progress-bar { background: var(--gpu-color, var(--st-info)); border-radius: inherit; }
+.gpu-card__val { font-variant-numeric: tabular-nums; font-weight: var(--st-fw-semibold); white-space: nowrap; }
+.gpu-card__muted { color: var(--st-ink-muted); font-size: var(--st-fs-xs); font-variant-numeric: tabular-nums;
+                   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* tier 1 (≥800px of container): the full-width fluid table — six columns' minimums (683px) + five 12px
+   gaps + the card's 24px padding fit in 800px with room for the fr tracks to breathe. Below that the
+   mini-cards take over (the JS toggle mirrors this query's state), so the cards are already in place
+   when the table disappears */
+@container hardware (max-width: 799px) {
+  .gpu-table-wrap { display: none; }
+}
+/* side-by-side mini-cards whenever the container fits two 320px columns; auto-fit stacks them only
+   when they cannot fit. Container-based: the Hardware card's own width decides, not the window */
+.gpu-cards.on { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 8px; align-items: stretch; }
+
+.monitor-row { display: grid; grid-template-columns: minmax(235px, 1fr) minmax(0, 2.4fr); gap: 12px; align-items: start; }
+.monitor-row .st-card { padding: 10px 12px; }
+.monitor-left { display: flex; flex-direction: column; gap: var(--st-s-4); min-width: 0; }
 .ctx-card { display: flex; flex-direction: column; gap: var(--st-s-2); }
-.ctx-gauge { position: relative; width: 150px; height: 150px; margin: var(--st-s-2) auto var(--st-s-3); }
-.ctx-gauge .st-gauge { width: 150px; height: 150px; }
-.ctx-gauge .st-gauge__fill { transition: stroke-dasharray 400ms var(--st-ease); }
-.ctx-gauge__label { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
-                    font-size: var(--st-fs-xs); }
-.ctx-gauge__pct { font-weight: var(--st-fw-black); font-size: var(--st-fs-xl); line-height: 1.1; font-variant-numeric: tabular-nums; }
-.bar-row { display: flex; justify-content: space-between; font-size: var(--st-fs-sm); font-weight: var(--st-fw-medium);
-           margin-top: var(--st-s-2); font-variant-numeric: tabular-nums; }
+/* one pill per row: each gets the card's full width, so a long title has room instead of wrapping to three
+   lines beside a second pill; the tier icon sits at the head of the row (<icon> Fixing...) */
+.cache-hashes { display: grid; grid-template-columns: 1fr; gap: 4px; list-style: none; padding: 0; margin: 8px 0 0; }
+.cache-hashes li { display: flex; align-items: center; justify-content: flex-start; gap: 4px; min-height: 24px; padding: 0 5px; border: 1px solid var(--st-line); border-radius: 6px; background: var(--st-surface-2); font: 12px/1.4 var(--st-font-mono); }
+.cache-hashes .st-icon { width: 16px; height: 16px; flex: none; color: var(--st-ink-muted); }
+/* the small disk badge: a conversation the persistent tier also holds, shown beside its primary tier's icon */
+.cache-hashes .cache-pill-badge { width: 16px; height: 16px; color: var(--st-ink-muted); }
+.cache-pill-title { min-width: 0; padding-block: 3px; overflow-wrap: anywhere; font: 500 var(--st-fs-xs)/1.35 var(--st-font); color: var(--st-ink-muted); }
+/* only the active (GPU) conversation's title is the card's main white; the rest stay grayish */
+.cache-hashes li[data-location="gpu"] .cache-pill-title { color: var(--st-ink); }
+/* a Recent Requests row's hover lights the matching cache pill's text in the violet, whatever tier holds it;
+   the icon keeps its tier color, only the title/text turns violet */
+.cache-hashes li.pill-hot .cache-pill-title,
+.cache-hashes li.pill-hot code { color: var(--st-cache-gpu); }
+.cache-hashes [data-location="ram"] .st-icon:not(.cache-pill-badge) { color: var(--st-warn); }
+.cache-hashes [data-location="gpu"] .st-icon:not(.cache-pill-badge) { color: var(--st-cache-gpu); }
+.monitor-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; font-size: var(--st-fs-sm); }
+.monitor-heading .st-icon { flex: none; color: var(--st-ink-muted); }
+.cache-metric { display: flex; align-items: center; gap: 10px; margin-top: var(--st-s-2); }
+.cache-metric .small { margin-top: .25rem; }
+.cache-gauge { position: relative; flex: 0 0 56px; width: 56px; height: 56px; display: grid; place-items: center; font-size: var(--st-fs-xs); font-weight: 700; font-variant-numeric: tabular-nums; }
+.cache-gauge .st-gauge { position: absolute; inset: 0; width: 100%; height: 100%; }
+.cache-gauge .st-gauge__fill { transition: stroke-dasharray 400ms var(--st-ease); }
+.cache-disk-footer { border-top: 1px solid var(--st-line); padding-top: 8px; margin-top: var(--st-s-2); }
 .req-card { display: flex; flex-direction: column; gap: var(--st-s-3); min-width: 0; }
 .table-wrap { overflow-x: auto; }
-/* Recent requests: keep headings, values and status badges on one line. */
+/* Recent requests: values and badges stay on one line (the three wide headings break deliberately with <br>);
+   the cells sit tight so all nine columns fit a desktop card without scrolling */
 #req-wrap .st-table th,
 #req-wrap .st-table td {
   white-space: nowrap;
-  padding-inline: 8px;
+  padding: 4px 6px;
+  vertical-align: middle;   /* single-line headings sit centered against the two-line ones */
 }
+.req-card .st-btn { height: 29px; padding-inline: 9px; font-size: var(--st-fs-sm); }
+#req-wrap .st-table { font-size: var(--st-fs-sm); }
+#req-wrap .st-badge { padding-block: 1px; }
 .req-head { display: flex; align-items: center; justify-content: space-between; gap: var(--st-s-2); }
 .table-wrap.all { max-height: 420px; overflow-y: auto; }
 /* the header row stays in view while Show all scrolls; its line is a shadow, which moves with it (a collapsed border
    stays behind) */
 #req-wrap .st-table thead th { position: sticky; top: 0; z-index: 1; background: var(--st-surface); border-bottom: 0;
                                box-shadow: inset 0 -1px 0 var(--st-line); }
-.req-totals { margin: 0; font-size: var(--st-fs-sm); }
-.req-totals:empty { display: none; }
+.req-totals { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px 0; margin: 0; }
+.req-total { font-variant-numeric: tabular-nums; padding-inline: clamp(6px, 1.3vw, 18px); border-inline-start: 1px solid var(--st-line); }
+.req-total:nth-child(3) dd { color: #7146b2; }
+[data-theme="dark"] .req-total:nth-child(3) dd { color: var(--st-cache-gpu); }
+.req-total dt { font-size: var(--st-fs-sm); color: var(--st-ink-muted); white-space: nowrap; }
+.req-total dd { margin: 0; line-height: 1.15; font-size: clamp(.95rem, 2vw, 1.5rem); font-weight: var(--st-fw-semibold); white-space: nowrap; }
+.req-total small { display: block; margin-top: 3px; font-size: var(--st-fs-xs); font-weight: var(--st-fw-regular); overflow: hidden; text-overflow: ellipsis; }
+@media (max-width: 830px) {
+  .model-summary { grid-template-columns: minmax(0, 1fr); }
+  .req-total:first-child { border-inline-start: 0; }
+}
+@media (max-width: 520px) {
+  .req-totals { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .req-total:nth-child(3) { border-inline-start: 0; }
+  /* exceptionally narrow: only the metric group drops below the title; it never spreads across the row */
+  .hardware h2 { flex-wrap: wrap; }
+  .hardware-metrics { margin-inline-start: 0; }
+  .gpu-table thead .muted { display: none; }
+  /* phone width: cells wrap instead of forcing the grid wider than the card */
+  .gpu-table { white-space: normal; }
+  .gpu-table :is(td, th) { padding-inline: 0; }
+}
+/* narrow screens: the PCIe column steps aside and its values move under each model name — the layout
+   reflows instead of scrolling sideways */
+/* the switch follows the card's own width (container query), not the window's: the monitor's right column
+   narrows well before the window does */
+.hardware { container: hardware / inline-size; }
 .mcp-card { display: flex; flex-direction: column; gap: var(--st-s-3); }
 .cfg-form { display: grid; grid-template-columns: minmax(180px, max-content) minmax(0, 1fr); gap: var(--st-s-3) var(--st-s-4);
             align-items: center; }
@@ -203,12 +377,15 @@ main { flex: 1; min-height: 0; display: flex; }
 
 /* ---------------------------------------------------------------- narrow screens */
 @media (max-width: 1000px) {
-  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .monitor-row { grid-template-columns: 1fr; }
+
   .cfg-form { grid-template-columns: 1fr; gap: 4px; }
   .cfg-form .st-input { margin-bottom: var(--st-s-2); }
 }
+@media (max-width: 760px) {
+  .monitor-row { grid-template-columns: 1fr; }
+}
 @media (max-width: 640px) {
+  .app-header { --glass-inset: var(--st-s-4); }
   .st-header { padding: 0 var(--st-s-3); gap: var(--st-s-2); }
   .st-header .st-tabs { margin-left: 0; }
   .st-tab { padding: 0 10px; }
@@ -220,10 +397,6 @@ main { flex: 1; min-height: 0; display: flex; }
   .facts { grid-template-columns: 1fr; gap: 2px; }
   .facts dd { margin-bottom: var(--st-s-2); }
 }
-/* one column on phones: the per-GPU rows (a PCIe row is three columns) need the width the 2-col grid starves them of */
-@media (max-width: 480px) {
-  .metrics { grid-template-columns: 1fr; }
-}
 /* Images tab (POST /v1/images/generations) */
 .img-form{display:flex;flex-direction:column;gap:12px}
 .img-prompt{height:auto;padding:10px 14px;resize:vertical}
@@ -232,3 +405,170 @@ main { flex: 1; min-height: 0; display: flex; }
 .img-results figure{margin:0}
 .img-results img{max-width:100%;border-radius:var(--st-r-lg);display:block}
 .img-results figcaption{font-size:var(--st-fs-sm, 13px);color:var(--st-ink-2, inherit);margin-top:4px}
+
+/* ---------------------------------------------------------------- monitor redesign (Dec 2026) */
+/* the view switcher as pills */
+.st-header .st-tabs { border-radius: 10px; }
+.st-header .st-tab { border-radius: 8px; padding-inline: 14px; }   /* buttons, not pills */
+[data-theme="dark"] .st-header .st-tab[aria-selected="true"] { background: var(--st-line); box-shadow: none; }
+
+/* conversation cache: one bar per tier in place of the gauges (VRAM violet, RAM amber, disk muted) */
+.cache-tiers { display: flex; flex-direction: column; gap: 10px; margin-top: var(--st-s-2); }
+.cache-tier__head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: var(--st-fs-sm); }
+.cache-tier__used { color: var(--st-ink-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.cache-tier__track { height: 6px; margin-top: 5px; border-radius: 3px; background: var(--st-line); overflow: hidden; }
+.cache-tier__fill { height: 100%; width: 0; border-radius: inherit; transition: width 400ms var(--st-ease); background: var(--st-ink-muted); }
+.cache-tier[data-tier="gpu"] .cache-tier__fill { background: var(--st-cache-gpu); }
+.cache-tier[data-tier="ram"] .cache-tier__fill { background: var(--st-warn); }
+
+/* renaming a chat in place (double-click its name) */
+.cache-pill-rename { flex: 1 1 auto; min-width: 0; height: 24px; padding: 0 6px; border: 1px solid var(--st-cache-gpu); border-radius: 6px;
+  background: var(--st-surface); color: var(--st-ink); font: inherit; outline: none; }
+/* Evict on a cache pill: shown on hover or keyboard focus */
+.cache-hashes li { position: relative; }
+.cache-pill-evict { margin-inline-start: auto; flex: none; height: 22px; padding: 0 8px; border: 1px solid var(--st-line);
+  border-radius: 6px; background: var(--st-surface); color: var(--st-ink-muted); font: 500 11px/1 var(--st-font); cursor: pointer;
+  opacity: 0; }
+.cache-hashes li:hover .cache-pill-evict, .cache-pill-evict:focus-visible { opacity: 1; }
+.cache-pill-evict:hover { color: var(--st-ink); border-color: var(--st-ink-muted); }
+@media (hover: none) { .cache-pill-evict { opacity: 1; } }
+
+/* recent requests: cache-miss rows */
+.req-new { color: var(--st-ink); font-weight: var(--st-fw-semibold); }
+#req-wrap tr.req-hot td { background: var(--st-cache-gpu-tint, rgba(139,124,246,.12)); }
+.req-flag { font-size: var(--st-fs-xs); color: var(--st-ink-muted); }
+.req-flag--warn { color: var(--st-warn-text); }
+.req-flag--error { color: var(--st-danger-text); }
+
+/* ---------------------------------------------------------------- colour pass (Dec 2026) */
+/* nav: the tabs sit in the header on their own; only the current one is filled */
+.st-header .st-tabs { background: transparent; border: 0; padding: 0; }
+/* the model's context size and KV type, readable */
+#monitor-model-info { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 4px; font-size: var(--st-fs-base, 15px); }
+#monitor-model-info b { color: var(--st-ink); font-weight: var(--st-fw-medium, 500); }
+/* header sparklines: each figure's per-request value over the kept requests */
+.req-spark { display: block; width: 100%; height: 22px; margin-top: 6px; overflow: visible; fill: none;
+  stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+.req-spark polyline { vector-effect: non-scaling-stroke; }
+.req-spark--prefill { stroke: var(--st-info); }
+.req-spark--decode { stroke: var(--st-accent); }
+.req-spark--reuse { stroke: var(--st-cache-gpu); }
+.req-spark--new { stroke: var(--st-ink-muted); opacity: .6; }
+/* GPUs: a dot in the card's color by the name, load as a short bar and figure in that color */
+.gpu-name { display: inline-flex; align-items: center; gap: 8px; }
+.gpu-name .gpu-dot { margin-top: 0; flex: none; }
+.gpu-load { display: inline-flex; align-items: center; gap: 8px; }
+.gpu-load__track { width: 90px; height: 8px; border-radius: 4px; background: var(--st-line); overflow: hidden; }
+.gpu-load__fill { display: block; height: 100%; background: var(--gpu-color, var(--st-info)); transition: width 400ms var(--st-ease); }
+.gpu-load__pct { min-width: 3.2em; text-align: right; color: var(--gpu-color, var(--st-ink)); font-weight: var(--st-fw-semibold); }
+/* conversation cache: one line per tier (name, usage, short bar), its chats under it */
+.cache-tiers { gap: 12px; }
+.cache-tier__head { align-items: center; gap: 12px; padding-inline: 6px; }
+.cache-tier__name { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cache-tier__track { display: block; width: 64px; flex: none; margin-top: 0; }
+.cache-tier__used { font-size: var(--st-fs-xs); }
+.req-unit { margin-left: .3em; font: var(--st-fw-regular) var(--st-fs-sm) var(--st-font); color: var(--st-ink-muted); }
+.cache-tier__fill { display: block; }
+.cache-group { list-style: none; margin: 2px 0 0; padding: 0; }
+.cache-group li { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 2px 6px 2px 16px; border-radius: 6px;
+  font: 12px/1.4 var(--st-font-mono); }
+.cache-group li:hover { background: var(--st-surface-2); }
+.cache-group .cache-pill-title { flex: 1 1 auto; min-width: 0; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  font: var(--st-fs-sm)/1.4 var(--st-font); color: var(--st-ink); }
+.cache-group code { flex: 1 1 auto; min-width: 0; }
+.cache-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: var(--st-ink-muted); }
+.cache-group li[data-location="gpu"] .cache-dot { background: var(--st-cache-gpu); }
+.cache-group li[data-location="ram"] .cache-dot { background: var(--st-warn); }
+/* the live chat (in VRAM) is named in the tier's violet; the hover link marks a chat with a tint, not color */
+.cache-group li[data-location="gpu"] .cache-pill-title, .cache-group li[data-location="gpu"] code { color: #7146b2; font-weight: var(--st-fw-semibold); }
+[data-theme="dark"] .cache-group li[data-location="gpu"] .cache-pill-title,
+[data-theme="dark"] .cache-group li[data-location="gpu"] code { color: var(--st-cache-gpu); }
+.cache-group li.pill-hot { background: rgba(139,124,246,.14); }
+.cache-group li:hover .cache-pill-evict, .cache-group .cache-pill-evict:focus-visible { opacity: 1; }
+/* the Monitor's figures in JetBrains Mono (bundled in fonts/, OFL): fixed-width digits that line up */
+.req-total dd, #req-wrap td.num, #gpu-body td.num, .hw-metric b, .hardware-memory, .gpu-card__val, .gpu-card__nums,
+.cache-tier__used, #monitor-model-info b { font-family: var(--st-font-mono); font-variant-numeric: tabular-nums; }
+.req-total small { font-family: var(--st-font); }
+/* hardware figures: unit muted and smaller in the text face; Load reads left to right like its bar */
+.u { margin-left: .25em; font: var(--st-fw-regular, 400) .82em var(--st-font); color: var(--st-ink-muted); }
+.gpu-table th.gpu-load-cell, .gpu-table td.gpu-load-cell { text-align: left; }
+.gpu-load__pct { min-width: 3.4em; }
+.gpu-load__pct .u, #hardware-cpu .u { margin-left: .05em; }
+/* while the model reads a prompt or writes, the VRAM tier's violet (its bar and the live chat's dot) pulses */
+@keyframes vram-busy { 0%, 100% { opacity: 1; } 50% { opacity: .5; } }   /* a slow fade, not a blink */
+.cache-tier[data-tier="gpu"].is-busy .cache-tier__fill,
+.cache-tier[data-tier="gpu"].is-busy .cache-dot { animation: vram-busy 2.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .cache-tier[data-tier="gpu"].is-busy .cache-tier__fill, .cache-tier[data-tier="gpu"].is-busy .cache-dot { animation: none; }
+}
+/* rename (pencil) beside Evict, both shown on hover or keyboard focus */
+.cache-pill-rename-btn { margin-inline-start: auto; flex: none; width: 24px; height: 22px; display: inline-flex; align-items: center; justify-content: center;
+  padding: 0; border: 1px solid var(--st-line); border-radius: 6px; background: var(--st-surface); color: var(--st-ink-muted); cursor: pointer; opacity: 0; }
+.cache-pill-rename-btn svg { width: 13px; height: 13px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.cache-pill-rename-btn:hover { color: var(--st-ink); border-color: var(--st-ink-muted); }
+.cache-group li:hover .cache-pill-rename-btn, .cache-pill-rename-btn:focus-visible { opacity: 1; }
+.cache-group li .cache-pill-rename-btn + .cache-pill-evict { margin-inline-start: 4px; }
+@media (hover: none) { .cache-pill-rename-btn { opacity: 1; } }
+/* chat rows: the name takes the full width; Rename and Evict take room only on hover or keyboard focus
+   (while hidden they kept their space, which cut names short for nothing) */
+.cache-group li .cache-pill-rename-btn, .cache-group li .cache-pill-evict {
+  max-width: 0; margin-inline-start: 0; padding-inline: 0; border-width: 0; opacity: 0; overflow: hidden; }
+.cache-group li:is(:hover, :focus-within) .cache-pill-rename-btn { max-width: 24px; margin-inline-start: auto; border-width: 1px; opacity: 1; }
+.cache-group li:is(:hover, :focus-within) .cache-pill-evict { max-width: 64px; margin-inline-start: 4px; padding-inline: 8px; border-width: 1px; opacity: 1; }
+@media (hover: none) {
+  .cache-group li .cache-pill-rename-btn { max-width: 24px; margin-inline-start: auto; border-width: 1px; opacity: 1; }
+  .cache-group li .cache-pill-evict { max-width: 64px; margin-inline-start: 4px; padding-inline: 8px; border-width: 1px; opacity: 1; }
+}
+/* parked chats recede (muted, regular); the live one stays violet; a row brightens under the pointer */
+.cache-group .cache-pill-title { color: var(--st-ink-muted); font-weight: 400; }
+.cache-group li:hover .cache-pill-title, .cache-group li.pill-hot .cache-pill-title { color: var(--st-ink); }
+.cache-group .cache-dot { width: 5px; height: 5px; opacity: .8; }
+.cache-group li[data-location="gpu"] .cache-pill-title { color: #7146b2; font-weight: var(--st-fw-semibold); }
+[data-theme="dark"] .cache-group li[data-location="gpu"] .cache-pill-title { color: var(--st-cache-gpu); }
+/* tier figures: the amount in ink and bold, the capacity muted; the chat counts bold too */
+.cache-tier__used { font-size: var(--st-fs-sm); }
+.cache-tier__used b { color: var(--st-ink); font-weight: var(--st-fw-semibold); }
+.cache-tier__name .muted b { color: var(--st-ink); font-weight: var(--st-fw-semibold); }
+.req-spark--none { display: block; height: 22px; margin-top: 6px; }
+/* room between the Hardware title and its figures, and between the figures */
+.hardware-metrics { margin-inline-start: 28px; column-gap: 18px; }
+.hw-metric { padding-inline-start: 18px; }
+@media (max-width: 520px) { .hardware-metrics { margin-inline-start: 0; } }
+/* fixed room for the label and the figures, so the track keeps its place whatever the state says */
+#state-label { flex: 0 0 6.75rem; }   /* "Reading prompt", the longest state */
+#state-detail { flex: 0 0 11.5rem; text-align: left; overflow: hidden; text-overflow: ellipsis; }   /* "1,694 tokens · 192.6 tok/s" */
+@media (max-width: 520px) { #state-label { flex-basis: 6rem; } #state-detail { flex-basis: 9rem; } }
+/* the header figures carry the color the sparklines had: prefill blue, decode green (reuse is violet above) */
+[data-theme="dark"] .req-total:nth-child(1) dd { color: var(--st-info); }
+[data-theme="dark"] .req-total:nth-child(2) dd { color: var(--st-accent); }
+.req-total dd .req-unit { color: var(--st-ink-muted); }
+/* last used, at the row's end: muted and small; it gives way to Rename and Evict on hover or focus */
+.cache-age { flex: none; min-width: 2.4em; margin-inline-start: auto; text-align: right; font: 11px/1 var(--st-font-mono); color: var(--st-ink-muted); opacity: .8; }
+.cache-group li:is(:hover, :focus-within) .cache-age { display: none; }
+@media (hover: none) { .cache-group .cache-age { display: none; } }
+/* the VRAM tier holds one chat: its name wraps (up to two lines) instead of being cut off */
+.cache-group li[data-location="gpu"] .cache-pill-title { white-space: normal; text-overflow: clip; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; padding-block: 3px; }
+/* and its row keeps two lines of room, so the lists below do not jump as the live chat changes or goes */
+#cache-group-gpu { min-height: 46px; }
+#cache-group-gpu li { min-height: 46px; }
+/* an empty VRAM row: a grey dot where the live chat's violet one would be, "–" where its name would be */
+.cache-group li.cache-empty .cache-dot { background: var(--st-ink-muted); opacity: .5; }
+.cache-group li.cache-empty .cache-pill-title { color: var(--st-ink-muted); font-weight: 400; }
+.cache-group li.cache-empty:hover { background: transparent; }
+/* Evict armed: stays shown, in the danger color, until confirmed or 4 s pass */
+.cache-group li.is-armed .cache-pill-rename-btn { max-width: 24px; margin-inline-start: auto; border-width: 1px; opacity: 1; }
+.cache-group li.is-armed .cache-pill-evict { max-width: 80px; margin-inline-start: 4px; padding-inline: 8px; border-width: 1px; opacity: 1; }
+.cache-group li.is-armed .cache-age { display: none; }
+.cache-pill-evict.is-armed { color: var(--st-danger); border-color: var(--st-danger); }
+.cache-tier[data-tier="gpu"].is-busy li.cache-empty .cache-dot { animation: none; }   /* only a real chat pulses */
+/* "also on disk": a grey dot tucked beside the tier dot */
+.cache-dots { flex: none; width: 14px; margin-inline-start: -4px; display: inline-flex; align-items: center; gap: 3px; }
+.cache-group .cache-dot--disk { background: var(--st-ink-muted) !important; opacity: .7; animation: none !important; }
+/* tier icons in the cache list (replacing the dots): chip violet, RAM stick orange, disk grey */
+.cache-dots { width: 34px; margin-inline-start: -6px; gap: 4px; }
+.cache-icon { width: 14px; height: 14px; flex: none; fill: none; color: var(--st-ink-muted); stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.cache-icon--gpu { color: var(--st-nvidia); }
+.cache-icon--ram { color: var(--st-warn); }
+.cache-group li.cache-empty .cache-icon { color: var(--st-ink-muted); opacity: .5; }
+.cache-tier[data-tier="gpu"].is-busy li:not(.cache-empty) .cache-icon--gpu { animation: vram-busy 2.4s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) { .cache-tier[data-tier="gpu"].is-busy .cache-icon--gpu { animation: none; } }

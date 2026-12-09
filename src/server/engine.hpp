@@ -168,6 +168,10 @@ public:
     virtual bool starting() const { return starting_.load(); }
     /// the requests that run at once (the engine's batch slots; 0: one at a time, behind the service's turn)
     virtual int batch() const { return batch_; }
+    /// a conversation's title's tokens: greedy, reasoning off, no conversation key on the engine's side.  Empty
+    /// when the engine cannot (or will not) generate one; the caller holds the service's turn - the request and its
+    /// answer travel on the engine's one line channel, which no other request may share while it runs
+    virtual std::vector<int32_t> title_tokens(const std::vector<int32_t>&) { return {}; }
     /// the engine's own words on why it ended
     virtual std::string death_note() { return ""; }
     /// why no engine may start again in this process (a CUDA fault), else ""
@@ -186,6 +190,21 @@ public:
     /// the Monitor's Conversation cache card: the running engine's last CACHE line and `active` (null: the cache is
     /// off, or no engine runs)
     virtual json cache_view() { return nullptr; }
+    /// the conversation hashes of the last CACHE line's tiers (gpu_ids, ram_ids, disk_ids), in their order: what a
+    /// conversation that just entered the cache is keyed under (the title generation's trigger)
+    virtual std::vector<std::string> newly_cached() const { return {}; }
+    /// one conversation's deletion from the cache (the server's cache endpoints): the parked entries and the
+    /// persistent-tier snapshots of one identity.  {"found", "ram", "ram_bytes", "disk", "disk_bytes"};
+    /// {"error", ...} when the engine cannot answer.
+    virtual json cache_delete(const std::string&) { return {{"error", "the engine has no cache deletion"}}; }
+    /// The conversation identities a deletion must also cover: the forms this server's stores may hold the
+    /// conversation's snapshots and titles under beside the one given (the sha256("client:"+id) pair).  Empty
+    /// when the engine keeps no such records.
+    virtual std::vector<std::string> title_identities(const std::string&) { return {}; }
+    /// Posts a one-shot cache deletion without waiting for its answer: the engine reads the line between requests
+    /// (after the one running, before the next), so a deletion never holds the server's turn across the engine's
+    /// work and the call answers at once.  false: the engine cannot take it (not running, bad id).
+    virtual bool post_cache_delete(const std::string&) { return false; }
 
     // what the last request left (read by its own thread after generate returns)
     DoneFigures last;   ///< the DONE line's figures (and its LP / TIERS notes)
@@ -250,6 +269,7 @@ public:
     void generate(const std::vector<int32_t>& ids, int64_t max_new, const json& sampling, Cancel& cancel,
                   const std::string& embeddings, const std::function<bool(int32_t)>& on_token,
                   const std::function<bool()>& on_beat) override;
+    std::vector<int32_t> title_tokens(const std::vector<int32_t>& ids) override;
     bool alive() override;
     void unload() override;
     void load() override;
@@ -273,6 +293,10 @@ public:
     json slots_view() override;
     std::pair<int, int> admission() override;
     json cache_view() override;
+    std::vector<std::string> newly_cached() const override;
+    json cache_delete(const std::string& hash) override;
+    bool post_cache_delete(const std::string& hash) override;
+    std::vector<std::string> title_identities(const std::string& hash) override;
 
 protected:
     // ---- --batch: a request's waits for the control lines and a slot, in their lines' order (engine_batch.cpp; the
@@ -380,7 +404,7 @@ private:
     bool unloaded_ = true;
     json pending_scores_ = nullptr, pending_tiers_ = nullptr;   ///< the request's LP / TIERS notes until its DONE
     std::string silent_note_;
-    std::mutex cache_mu_;
+    mutable std::mutex cache_mu_;   // newly_cached() reads the last CACHE line from a const method
     json cache_ = json::object();   ///< the last CACHE line (the Monitor's Conversation cache card)
     std::mutex start_mu_;
 };

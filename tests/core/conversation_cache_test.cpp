@@ -427,6 +427,26 @@ int main() {
         check(s.min_tokens() == 0 && ConversationCache(0, 0, 512, kCkpt).min_tokens() == 512,
               "the shortest conversation the park keeps, for the disk tier too");
     }
+    {
+        ConversationCache park(1u << 30, 0, 0, kCkpt);
+        auto earlier = conv(1000, {1000});
+        earlier.conversation_hash = "abcd1234";
+        park.park(std::move(earlier));
+        auto other = conv(1000, {1000});
+        other.conversation_hash = "abcd5678";
+        park.park(std::move(other));
+        auto replacement = conv(1200, {1200});
+        replacement.conversation_hash = "abcd1234";
+        replacement.tokens.front() = 99;
+        size_t released = 0;
+        park.retire_ram_copies(replacement, [&](Seq& gone) {
+            check(gone.conversation_hash == "abcd1234", "only the same chat's old copy is released");
+            ++released;
+        });
+        park.park(std::move(replacement));
+        check(released == 1 && park.size() == 2 && park.bytes() == 22200,
+              "a newer snapshot replaces a chat's old RAM allocation");
+    }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
 }

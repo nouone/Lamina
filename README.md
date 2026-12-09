@@ -101,6 +101,8 @@ keeps the placement the model file has, for native-template compatibility.
 - [docs/SETUP.md](docs/SETUP.md): the build, a model file, the release binaries, the configs, choosing the GPUs,
   Qwen3.6 and Qwen3.8-27B.
 - [docs/USING.md](docs/USING.md): the server, its API and web app, clients, pictures, image generation, MCP tools.
+- [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md): conversations that survive a restart, their ids, titles
+  and deletion.
 - [docs/PARAMETERS.md](docs/PARAMETERS.md): every option of the server and the engine, its default and what it
   trades.
 - [docs/HOW_IT_WORKS.md](docs/HOW_IT_WORKS.md): the engine.

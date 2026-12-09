@@ -10,6 +10,7 @@
 //   lamina write-config FILE -m MODEL.gguf          the config the command line runs, written
 #include "bench.hpp"
 #include "config.hpp"
+#include "conversation_titles.hpp"
 #include "engine.hpp"
 #include "family.hpp"
 #include "frontend.hpp"
@@ -34,6 +35,7 @@
 #include "lamina/core/peer_link.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/program/engine.hpp"
+#include "lamina/program/serve_io.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -694,12 +696,16 @@ bench::Options bench_options(const CommandLine& cl) {
     o.clients = cl.bench_clients;
     o.long_prompt = cl.bench_long;
     o.think = cl.bench_think;
+    o.foreign = cl.bench_foreign;
+    if (o.foreign && cl.bench_url.empty())
+        usage_error("--foreign measures another program's server: it goes with --url");
     o.out = cl.bench_out;
     o.compare = cl.bench_compare.empty() ? "" : cl.bench_compare[0];
     o.command = !cl.bench_url.empty() ? "lamina bench --url " + cl.bench_url : "lamina bench";
     if (cl.bench_clients > 0) o.command += " --clients " + std::to_string(cl.bench_clients);
     if (cl.bench_long) o.command += " --long";
     if (cl.bench_think) o.command += " --think";
+    if (cl.bench_foreign) o.command += " --foreign";
     if (cl.bench_runs != 3) o.command += " --runs " + std::to_string(cl.bench_runs);
     return o;
 }
@@ -1004,6 +1010,22 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
             throw ConfigError(so.cfg_cwd.empty() ? "its folder " + u8_str(so.cfg_dir) + " cannot be entered"
                                                  : "\"cwd\": " + u8_str(so.cfg_dir) + " is not a directory");
     }
+    // with --log the engine's stderr (the shutdown report included) goes to the log file: echo each report line
+    // to the preserved console as well, so the operator sees it where they pressed Ctrl+C (say_err writes the
+    // console's stderr handle, kept when redirect_stderr took the process's).  Registered before the engine's
+    // thread starts: the report is written when the engine's loop ends, and redirect_stderr must already have
+    // saved the console handle by then.
+    if (!log.empty())
+        lamina::program::set_shutdown_notice([](const std::string& line) { say_err(line); });
+    // the persistent tier's shutdown report names each conversation by its title: the server owns the conversation
+    // metadata (manual name first, generated title second, preview last), so it registers the lookup; the engine
+    // binary itself has none and its report shows the conversation's id.  Registered BEFORE the engine's
+    // construction: a non-lazy engine's constructor runs its serve loop to READY - the loop reads this registry
+    // while it builds the prompt cache - so a registration after the constructor is always too late (the report
+    // showed raw ids until the registration moved here).
+    lamina::program::set_spill_title_resolver([](const std::string& chat, const std::string& chat_name) {
+        return lamina::shutdown_title_for(chat, chat_name);
+    });
     auto le = std::make_shared<LaminaEngine>(args, log, lazy);
     le->silence_s = silence;
     st.engine = le;
@@ -1038,6 +1060,9 @@ void configure_service(Service& svc, const json& cfg, const ServerOptions& so, c
             requested.is_number_integer() && requested.get<int64_t>() > 0 ? requested.get<int64_t>() : 1;
     }
     svc.opt.answer_room = jget(cfg, "answer_room") != false;
+    // the conversation cache's snapshot folder, so the deletion API (POST /api/cache-exclusions) writes the
+    // exclusion list where the engine reads it (the engine's own --conversation-spill-dir)
+    svc.spill_dir = EngineArgs(config_args(cfg)).value("--conversation-spill-dir").value_or("");
     svc.opt.reasoning_close_retry = jget(cfg, "reasoning_close_retry") == true;   // #1053: opt-in
     svc.opt.literal_markers = jget(cfg, "literal_markers") != false;
     if (const json& n = jget(cfg, "short_opening_tokens"); !n.is_null()) {
@@ -1281,7 +1306,7 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
     } else {
         while (g_stops.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(200));
     }
-    say("\n[lamina] stopping (Ctrl+C again to end the engine at once) ...");
+    say("\n[lamina] Stopping server... (Ctrl+C again to end the engine at once)");
     bool drained = true;
     if (so.shutdown_timeout) {
         int64_t pending = svc.begin_drain();
@@ -1313,7 +1338,7 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
         }
     }
     g_finished = true;
-    log_line("stopped");
+    log_line("[lamina] Stopped");
     if (bench_rc != 0) return bench_rc;
     return drained ? 0 : kExitNotDrained;
 }

@@ -59,6 +59,7 @@ private:
     /// One request, from its line to its DONE
     struct Request {
         explicit Request(ServeLoop& s);
+        std::string chat_label;      // the client's own conversation id (lamina_conversation_id), for the tier's files
         long long max_new = 0;
         double spec_min_p = 0;        // spec_min_p=: this request's draft floor
         std::vector<int32_t> score;   // score=ID:ID:...: see the first window

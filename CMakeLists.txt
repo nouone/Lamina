@@ -1,4 +1,4 @@
-﻿# Lamina Engine - top-level build.
+# Lamina Engine - top-level build.
 #
 # The engine (`lamina-engine`), the server (`lamina`, the image encoder in it) and
 # the GPU tools need LAMINA_ENABLE_CUDA and NVIDIA GPUs of compute capability 8.0 or newer; without CUDA only the
@@ -310,9 +310,11 @@ if(LAMINA_ENABLE_CUDA)
   # the models' expert profiles (data/expert-profiles), --expert-profile builtin (the default under --serve)
   lamina_embed(${CMAKE_CURRENT_BINARY_DIR}/embedded_profile.cpp ${CMAKE_CURRENT_SOURCE_DIR}/data/expert-profiles *.bin
                profile_file "Embedding the expert profiles")
+  add_subdirectory(lib/conversation-cache)
   add_library(lamina_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
-    src/core/prompt_cache.cpp src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
+    src/core/prompt_cache.cpp src/core/conversation_spill.cpp src/core/conversation_disk_policy.cpp
+    src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
     src/core/split_head.cpp src/core/vmm.cpp src/core/gpu_select.cpp src/core/peer_link.cpp
     src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/pack_image.cpp
     src/core/control_vector.cpp src/core/model_check.cpp ${CMAKE_CURRENT_BINARY_DIR}/embedded_profile.cpp)
@@ -322,7 +324,7 @@ if(LAMINA_ENABLE_CUDA)
                               COMPILE_DEFINITIONS "LAMINA_CUDA_ARCHS=\"${_lamina_archs}\"")
   target_include_directories(lamina_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(lamina_engine PUBLIC lamina_core lamina_kernels lamina_kernels_cpu CUDA::cudart_static
-                        ${CMAKE_DL_LIBS})
+                        ${CMAKE_DL_LIBS} PRIVATE lamina_conversation_cache)
 
   # `lamina-engine generate`.  The FIRST user-facing program: everything under it is a component, and this is what
   # composes them into a token.  No tokenizer - the prompt arrives as ids - because the parity checks compare logits
@@ -374,6 +376,10 @@ if(LAMINA_ENABLE_CUDA)
   # the conversation cache's ownership: retention, the starvation regression, and the park's budgets (CPU only)
   add_executable(conversation_cache_test tests/core/conversation_cache_test.cpp)
   target_link_libraries(conversation_cache_test PRIVATE lamina_engine)
+  # the persistent snapshot tier under the park: eviction writes, restart reads back, foreign fingerprints
+  # rejected, capacity evicts LRU (CPU only)
+  add_executable(conversation_persistence_test tests/core/conversation_persistence_test.cpp)
+  target_link_libraries(conversation_persistence_test PRIVATE lamina_engine)
   # the prompt cache's pinned buffers for a run's checkpoints inside it, where the chains hold them all (a CUDA device)
   add_executable(prompt_cache_pinned_test tests/core/prompt_cache_pinned_test.cpp)
   target_link_libraries(prompt_cache_pinned_test PRIVATE lamina_engine)
@@ -417,15 +423,16 @@ if(LAMINA_ENABLE_CUDA)
   # (CPU only)
   add_executable(inkling2_marks_test tests/inkling2/checkpoint_marks_test.cpp src/inkling2/inkling2_marks.cpp)
   target_include_directories(inkling2_marks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  # Inkling 2's trailing-effort-turn marks (the checkpoint rule of --effort-position end): header-only logic
+  add_executable(effort_end_marks_test tests/inkling2/effort_end_marks_test.cpp)
+  target_include_directories(effort_end_marks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   if(LAMINA_BUILD_TESTS)
     add_test(NAME draft_pass_test COMMAND draft_pass_test)
     add_test(NAME expert_profile_save_test COMMAND expert_profile_save_test)
     add_test(NAME prompt_cache_spread_test COMMAND prompt_cache_spread_test)
     add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
+    add_test(NAME conversation_persistence_test COMMAND conversation_persistence_test)
     add_test(NAME prompt_cache_pinned_test COMMAND prompt_cache_pinned_test)
-  # Inkling 2's trailing-effort-turn marks (the checkpoint rule of --effort-position end): header-only logic
-  add_executable(effort_end_marks_test tests/inkling2/effort_end_marks_test.cpp)
-  target_include_directories(effort_end_marks_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     set_tests_properties(prompt_cache_pinned_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME disk_tier_test COMMAND disk_tier_test)
     add_test(NAME prefill_budget_test COMMAND prefill_budget_test)
@@ -439,6 +446,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME control_vector_test COMMAND control_vector_test)
     add_test(NAME hy4_file_check_test COMMAND hy4_file_check_test)
     add_test(NAME inkling2_marks_test COMMAND inkling2_marks_test)
+    add_test(NAME effort_end_marks_test COMMAND effort_end_marks_test)
     add_test(NAME adaptive_policy_test COMMAND adaptive_policy_test)
     add_test(NAME transfer_policy_test COMMAND transfer_policy_test)
     add_test(NAME peer_pick_test COMMAND peer_pick_test)
@@ -446,7 +454,6 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME deterministic_adapt_help COMMAND lamina-engine --deterministic-adapt --help-all)
     set_tests_properties(deterministic_adapt_help PROPERTIES
                          PASS_REGULAR_EXPRESSION "--deterministic-adapt")
-    add_test(NAME effort_end_marks_test COMMAND effort_end_marks_test)
   endif()
 
   # A kernel test: a program calling the CUDA runtime, linked with lamina_kernels (and LIBS), and the ctest test
@@ -1055,13 +1062,6 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
   add_executable(qwen_form_test tests/server/qwen_form_test.cpp)
   target_link_libraries(qwen_form_test PRIVATE lamina_text)
   add_test(NAME qwen_form_test COMMAND qwen_form_test)
-  # the output parser fed in pieces against the reply whole, both chat forms (CPU only)
-  add_executable(output_parser_test tests/server/output_parser_test.cpp)
-  target_link_libraries(output_parser_test PRIVATE lamina_text)
-  add_test(NAME output_parser_test COMMAND output_parser_test)
-  # the Python-compatible layer against Python's jsonschema over the JSON-Schema-Test-Suite (tests/server/
-  # jsonschema_suite.jsonl: tools/jsonschema_suite.py) (CPU only)
-  add_test(NAME jsonschema_suite COMMAND lamina-check expect
   # the fixed Flash-Next template: an effort change must not rewrite the cached history (CPU only)
   add_executable(chat_template_effort_test tests/server/chat_template_effort_test.cpp)
   target_link_libraries(chat_template_effort_test PRIVATE lamina_text)
@@ -1074,6 +1074,13 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
   target_compile_definitions(effort_position_end_test PRIVATE
                              LAMINA_INKLING2_TEMPLATE="${CMAKE_CURRENT_SOURCE_DIR}/data/inkling2-indexed.jinja")
   add_test(NAME effort_position_end_test COMMAND effort_position_end_test)
+  # the output parser fed in pieces against the reply whole, both chat forms (CPU only)
+  add_executable(output_parser_test tests/server/output_parser_test.cpp)
+  target_link_libraries(output_parser_test PRIVATE lamina_text)
+  add_test(NAME output_parser_test COMMAND output_parser_test)
+  # the Python-compatible layer against Python's jsonschema over the JSON-Schema-Test-Suite (tests/server/
+  # jsonschema_suite.jsonl: tools/jsonschema_suite.py) (CPU only)
+  add_test(NAME jsonschema_suite COMMAND lamina-check expect
            ${CMAKE_CURRENT_SOURCE_DIR}/tests/server/jsonschema_suite.jsonl)
   # the pre-tokenizers and the code point tables against llama.cpp's src/unicode.cpp, this test's alone (CPU only)
   add_library(llama_unicode_ref STATIC ${_lamina_llama_root}/src/unicode.cpp ${_lamina_llama_root}/src/unicode-data.cpp)
@@ -1109,6 +1116,7 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
                 src/server/images.cpp src/server/keepawake.cpp src/server/mcp.cpp src/server/media_cache.cpp src/server/model_config.cpp
                 src/server/net.cpp src/server/params.cpp src/server/process.cpp src/server/prometheus.cpp src/server/remote_model.cpp
                 src/server/responses.cpp src/server/runconfig.cpp src/server/service.cpp src/server/service_run.cpp
+                src/server/conversation_titles.cpp
                 src/server/telemetry.cpp src/server/video.cpp src/server/vision.cpp ${CMAKE_CURRENT_BINARY_DIR}/web_assets.cpp
                 ${CMAKE_CURRENT_BINARY_DIR}/presets.cpp ${CMAKE_CURRENT_BINARY_DIR}/bench_files.cpp)
     target_include_directories(lamina_server_core PUBLIC src/server)
@@ -1132,6 +1140,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(model_config_test tests/server/model_config_test.cpp)
     target_link_libraries(model_config_test PRIVATE lamina_server_core)
     add_test(NAME model_config_test COMMAND model_config_test)
+    # the config's effort_position reaching the engine, on a synthetic vocabulary (CPU only)
+    add_executable(effort_end_config_test tests/server/effort_end_config_test.cpp)
+    target_link_libraries(effort_end_config_test PRIVATE lamina_server_core)
+    add_test(NAME effort_end_config_test COMMAND effort_end_config_test)
     # the settings table: the command line's options into the config's keys, over the file's (CPU only)
     add_executable(params_test tests/server/params_test.cpp)
     target_link_libraries(params_test PRIVATE lamina_server_core)
@@ -1140,10 +1152,6 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(fifo_gate_test tests/server/fifo_gate_test.cpp)
     target_link_libraries(fifo_gate_test PRIVATE lamina_server_core)
     add_test(NAME fifo_gate_test COMMAND fifo_gate_test)
-    # the config's effort_position reaching the engine, on a synthetic vocabulary (CPU only)
-    add_executable(effort_end_config_test tests/server/effort_end_config_test.cpp)
-    target_link_libraries(effort_end_config_test PRIVATE lamina_server_core)
-    add_test(NAME effort_end_config_test COMMAND effort_end_config_test)
     # the batch path's wait for the control lines while the engine starts again: kept, beating, asleep (CPU only)
     add_executable(queue_restart_test tests/server/queue_restart_test.cpp)
     target_link_libraries(queue_restart_test PRIVATE lamina_server_core)
@@ -1167,6 +1175,13 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(media_cache_test tests/server/media_cache_test.cpp)
     target_link_libraries(media_cache_test PRIVATE lamina_server_core)
     add_test(NAME media_cache_test COMMAND media_cache_test)
+    # the conversation titles' state machine: one attempt per conversation, a manual name wins, a failure is stored
+    # and never retried, the stored state outlives the server (the "restart" run is a second process; CPU only)
+    add_executable(conversation_titles_test tests/server/conversation_titles_test.cpp)
+    target_link_libraries(conversation_titles_test PRIVATE lamina_server_core)
+    add_test(NAME conversation_titles_test COMMAND conversation_titles_test)
+    add_test(NAME conversation_titles_restart_test COMMAND conversation_titles_test restart)
+    set_tests_properties(conversation_titles_restart_test PROPERTIES DEPENDS conversation_titles_test)
     # an MCP tool result as the model's content parts: text, pictures and videos, a link's media fragment, the cap
     # (CPU only)
     add_executable(mcp_result_test tests/server/mcp_result_test.cpp)
@@ -1227,13 +1242,16 @@ endif()
 
 # The tests that need no GPU (nor a CUDA driver): `ctest -L cpu`, what CI runs (.github/workflows/build.yml)
 if(LAMINA_BUILD_TESTS)
+  # the build-time guard for the serve loop's tracking gate (tools/track_wiring_check.mjs): no compile, no GPU
+  add_test(NAME track_wiring_check COMMAND node "${CMAKE_CURRENT_SOURCE_DIR}/tools/track_wiring_check.mjs")
+  set_tests_properties(track_wiring_check PROPERTIES LABELS cpu)
   foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
  qwen_form_test effort_position_end_test chat_template_effort_test output_parser_test jsonschema_suite pool_stress pool_placement expert_multi_test iq_avx2_parity q8k_quant_parity draft_pass_test
-             adaptive_policy_test transfer_policy_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test disk_tier_test
+             adaptive_policy_test transfer_policy_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test conversation_cache_test conversation_persistence_test disk_tier_test
              control_vector_test hy4_file_check_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test
              arena_read_test tokens_file_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test pretokenize_parity tokenizer_test sha256_base64_test
-             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test http_fresh_test
+             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test http_fresh_test conversation_titles_test conversation_titles_restart_test
              engine_peer_test prometheus_test effort_end_config_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test effort_end_marks_test)
     if(TEST ${_t})

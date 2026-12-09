@@ -3,6 +3,7 @@
 #include "keepawake.hpp"
 #include "log.hpp"
 #include "service.hpp"
+#include "conversation_titles.hpp"
 #include "unicode.hpp"
 #include "vision.hpp"
 
@@ -243,6 +244,11 @@ std::vector<std::shared_ptr<VideoJob>> Service::plan_videos(json& messages, Canc
 
 Prepared Service::prepare(json& messages, const json& tools, const json& kwargs, std::optional<int64_t> max_new0,
                           const std::optional<std::string>& force, json* req, Cancel* cancel) {
+    if (req != nullptr) {
+        ensure_conversation_id(*req, messages);
+        remember_title_prompt(*req, messages);
+    }
+    const std::string conversation = req != nullptr ? conversation_hash(*req) : std::string();
     // -> (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context. `force`: without
     // thinking the reply starts with the forced call's opening, so it ends the prompt
     std::map<std::string, Medium> fetched;
@@ -397,7 +403,7 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
     if (req != nullptr && !jget(*req, "lamina_prefix").is_null())
         (*req)["lamina_prefix"] =
             resolve_prefix((*req)["lamina_prefix"], messages, tools, kwargs, ids, !encoded.empty());
-    return {ids, !thinking_off, max_new, media_files};
+    return {ids, !thinking_off, max_new, media_files, conversation};
 }
 
 json Service::resolve_prefix(const json& spec, const json& messages, const json& tools, const json& kwargs,
@@ -604,6 +610,7 @@ private:
     enum class Next { kOn, kContinue, kBreak };   // after a step: the next step, another pass, the end of the passes
     Service& s;
     const std::vector<int32_t>& ids;
+    std::string conversation;   // the request's conversation id (Prepared), for its title
     const bool thinking;
     const int64_t max_new;
     json sampling;
@@ -665,6 +672,7 @@ private:
     bool wait_turn();
     void bookkeeping();
     void start();
+    void name_conversation();
     bool on_token(int32_t t);
     bool on_beat();
     void after_pass();
@@ -681,7 +689,8 @@ private:
 
 Service::Generation::Generation(Service& svc, const Prepared& p, const json& tools_, json sampling_, Cancel& cancel_,
                                 std::optional<std::string> force_, const Sink& sink_)
-    : s(svc), ids(p.ids), thinking(p.thinking), max_new(p.max_new), sampling(std::move(sampling_)), cancel(cancel_),
+    : s(svc), ids(p.ids), conversation(p.conversation), thinking(p.thinking), max_new(p.max_new),
+      sampling(std::move(sampling_)), cancel(cancel_),
       force(std::move(force_)), sink(sink_),
       parser(make_output_parser(svc.tok.form.blocks() != nullptr, p.thinking, tools_, true, svc.opt.tool_call_recovery,
                                 svc.tok.form.compact_think())),
@@ -735,6 +744,9 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
         if (!sampling.is_object()) sampling = json::object();
         sampling[LaminaEngine::kImgKeysKey] = img_keys;   // #2228: sent beside the embeddings file
     }
+    // the conversation's identity rides the sampling to the engine (its chat= key): without it the GEN line
+    // carries no conversation, the engine's cache never sees this conversation's hash, and the persistent tier has no per-conversation identity
+    if (!conversation.empty() && sampling.is_object()) sampling["lamina_conversation_id"] = conversation;
     // the LoRA adapters' scales: the request's "lora", else the server's (every adapter's, in their order)
     if (const std::vector<double> ls = s.lora_for(sampling.is_object() ? sampling : json::object()); !ls.empty()) {
         if (!sampling.is_object()) sampling = json::object();
@@ -932,6 +944,7 @@ void Service::Generation::start() {
         started_req.started = now_s();
         started_req.max_tokens = max_new;
         started_req.thinking_budget = budget;
+        started_req.conversation = conversation;
         st.answer.emplace();
         if (par) {
             s.live_reqs_[&st] = {&st, &rt};
@@ -1317,11 +1330,44 @@ void Service::Generation::reply_end() {
     sink(SinkKind::kDone, done, nullptr);
 }
 
+void Service::Generation::name_conversation() {
+    if (conversation.empty() || par || cancel.is_set() || truthy(jget(sampling, "score"))) return;
+    // The solo turn is held and the engine is loaded. Publish the title before sending any reply events.
+    complete_conversation_title(conversation, [this](std::string_view instruction, std::string_view opening) -> std::string {
+        json messages = json::array();
+        json message = json::object();
+        message["role"] = "user";
+        // the conversation fenced and the instruction repeated after it, ending where the name goes:
+        // with the opening asked bare, this model answers the conversation's question instead of
+        // naming it (the 2026-12-05 108b788b failure); the fence and the trailing "The name is:" keep
+        // it completing a title - the shape Lumina's own client's title request uses
+        message["content"] = std::string(instruction) + "\n\nHere's the conversation:\n\n```\n" +
+                             std::string(opening.substr(0, 600)) + "\n```\n\nName this conversation. " +
+                             "Use English. Only give the name, nothing else.\n\nThe name is:";
+        messages.push_back(std::move(message));
+        json kwargs = json::object();
+        kwargs["enable_thinking"] = false;   // the title needs no reasoning
+        // store=false: the title's prompt is kept for no later request to continue (#567), and it is no
+        // request of its own anywhere (the monitor, the history)
+        const std::vector<int32_t> title_ids = s.encode_prompt(messages, json::array(), kwargs, false);
+        if (title_ids.empty()) return {};
+        const std::vector<int32_t> tokens = s.engine->title_tokens(title_ids);
+        if (tokens.empty()) return {};
+        std::string text = s.tok.decode(tokens);
+        // the answer ends with a special token (an <|im_end|> or the like), which the engine's own path's
+        // parser drops and a raw decode keeps: the title is the text before the first one
+        const auto lt = text.find('<');
+        if (lt != std::string::npos) text.resize(lt);
+        return text;
+    });
+}
+
 void Service::Generation::run() {
     if (!wait_turn()) return;
     // ---- the turn is held (one at a time), or not needed (batch slots)
     try {
         start();
+        name_conversation();
         for (const Event& ev : opening)
             if (!sink(SinkKind::kEvent, nullptr, &ev)) {
                 leaving = true;
@@ -1348,6 +1394,8 @@ void Service::Generation::run() {
     // the turn given back where the engine is done with the request: after its records (solo, `st` is the shared
     // status the next request rewrites), before the reply's end goes to the client (a slow reader holds no one up)
     bookkeeping();
+    if (!leaving && n > 0 && (finish == "stop" || finish == "length") && !truthy(jget(sampling, "score")) && !par)
+        for (const std::string& id : s.engine->newly_cached()) remember_cached_conversation(id);
     turn.release();
     outer_finally();
     if (leaving) return;   // nothing more is sent to a client that left

@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 
 #include <utility>
 #include <vector>
@@ -84,7 +85,27 @@ struct Seq {
     /// its first cells and of the checkpoints that hold no buffer (SequenceCache).
     std::unique_ptr<DiskFile, FileFree> file;
     uint64_t disk_bytes = 0;
+    /// The persistent tier's entry holding this conversation's snapshot copy (0: none): a user request that
+    /// reuses the conversation resets that snapshot's idle timer (ConversationSpill).
+    uint64_t disk_serial = 0;
     bool on_disk() const { return disk_bytes > 0; }
+    uint64_t snapshot_hash = 0;   ///< display fingerprint of this parked token/state record
+    std::string conversation_hash;   ///< stable client identity, only for conversation metadata
+    /// The identity hash's 64 hex chars (the hash of the client's chat id); "": unnamed.  The tier's files and
+    /// index key on it (SequenceCache::begin_from).
+    std::string chat;
+    /// The client's own conversation id, verbatim; empty: no client id given.
+    std::string chat_name;
+    /// begin()'s clock: one chat keeps one snapshot file, the newer revision replaces it.
+    uint64_t revision = 0;
+    /// The persistent tier's copy of this conversation covers cells [0, spill_saved): its snapshot's token count,
+    /// 0: the tier holds nothing of it.  A conversation restored from a snapshot is fetched with it; the live
+    /// stream growing past it is what makes a later capture a recapture worth putting.
+    int64_t spill_saved = 0;
+    /// The prompt length this conversation was serving when its current stream was taken (begin_from's ids.size()):
+    /// a capture whose stream stops short of it is an incomplete prefill, and ConversationSpill::put's completeness
+    /// rule keeps it from superseding a deeper snapshot of the chat.  0: no expectation known.
+    int64_t expected_cells = 0;
     uint64_t stamp = 0;   ///< the park's clock at its last use (a session's conversation: at its last request)
     /// What its state depends on besides its tokens and images (SequenceCache::begin): requests of another tag do
     /// not continue it.
@@ -92,6 +113,7 @@ struct Seq {
     /// begin(): the checkpoint another conversation borrows from this parked one, which no eviction takes while the
     /// live one is parked beside it; -1: none.
     int64_t pin = -1;
+    bool retire_after_borrow = false;
 
     const Ckpt* find(int64_t pos) const {
         for (const Ckpt& c : ckpts)
@@ -161,6 +183,42 @@ inline int64_t reusable(const Seq& seq, const std::vector<int64_t>& ids, const s
     return best;
 }
 
+/// The same match over a conversation's pieces without its buffers (the snapshot tier's entries hold none):
+/// `token_prefix`/`image_prefix` report where the token match and the image-checked match end, for callers
+/// deciding what a restore still owes.
+inline int64_t reusable_parts(const std::vector<int64_t>& tokens, const std::vector<ImgKey>& seq_imgs,
+                              const std::vector<int64_t>& ckpt_pos, const std::vector<int64_t>& ids,
+                              const std::vector<ImgKey>& imgs, bool live, int64_t* token_prefix = nullptr,
+                              int64_t* image_prefix = nullptr) {
+    const int64_t m = std::min<int64_t>((int64_t) tokens.size(), (int64_t) ids.size() - 1);
+    int64_t lcp = 0;
+    while (lcp < m && tokens[(size_t) lcp] == ids[(size_t) lcp]) ++lcp;
+
+    if (token_prefix) *token_prefix = lcp;
+
+    auto matching_image = [](const std::vector<ImgKey>& all, const ImgKey& wanted) {
+        for (const ImgKey& image : all)
+            if (image.start == wanted.start) return image == wanted;
+        return false;
+    };
+    for (const ImgKey& image : seq_imgs)
+        if (image.start < lcp && !matching_image(imgs, image)) lcp = image.start;
+    for (const ImgKey& image : imgs)
+        if (image.start < lcp && !matching_image(seq_imgs, image)) lcp = image.start;
+
+    if (image_prefix) *image_prefix = lcp;
+    if (live && lcp > 0 && lcp == (int64_t) tokens.size()) return lcp;
+    int64_t best = -1;
+    for (const int64_t p : ckpt_pos)
+        if (p <= lcp && p > best) best = p;
+    return best;
+}
+
+/// The snapshot tier's I/O alignment and the size above which a K/V image is written through direct I/O
+/// (conversation_spill.cpp).  The platform's page alignment is 4 KiB (lamina/platform/spill.hpp).
+inline constexpr size_t kSpillAlignment = 64u << 10;
+inline constexpr size_t kDirectKvThreshold = 64u << 20;
+
 /// A prompt that leaves the live conversation this many cells before its end, and a kParkShare-th of it or more, parks
 /// it; one that leaves a parked conversation fewer cells before its end takes it back, cut there.
 inline constexpr int64_t kParkDropped = 1024;
@@ -229,7 +287,8 @@ struct Start {
 ///     the lender is parked first when a kParkShare-th of it or more is dropped.
 inline Start choose_start(const std::vector<Seq>& lives, uint64_t busy, const std::vector<Seq>& parked,
                           const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, bool ends,
-                          int64_t free_rewind = 0) {
+                          int64_t free_rewind = 0,
+                          bool (*take_parked)(int64_t matched_cells, int64_t newest_checkpoint) = nullptr) {
     const int n = (int) lives.size();
     auto decodes = [&](int s) { return ((busy >> s) & 1) != 0; };
     Start st;
@@ -242,14 +301,15 @@ inline Start choose_start(const std::vector<Seq>& lives, uint64_t busy, const st
             st.session = s;
     }
     if (st.session < 0) return st;
-    enum { kNone, kIdle, kParked, kBusy } where = kNone;
+    enum Location { kNone, kIdle, kParked, kBusy };
+    Location where = kNone;
     int64_t best = 0;
     int at = -1;
-    auto offer = [&](const Seq& c, bool live, int kind, int i) {
+    auto offer = [&](const Seq& c, bool live, Location kind, int i) {
         const int64_t r = c.tag == tag ? reusable(c, ids, imgs, live, ends, live ? free_rewind : 0) : -1;
         if (r > best) {
             best = r;
-            where = static_cast<decltype(where)>(kind);
+            where = kind;
             at = i;
         }
     };
@@ -277,7 +337,9 @@ inline Start choose_start(const std::vector<Seq>& lives, uint64_t busy, const st
         st.kind = Start::kBorrowSession;
     } else {
         const Seq& c = parked[(size_t) at];
-        st.kind = best >= c.ckpts.back().pos || superseded(c, ids, best) ? Start::kTake : Start::kBorrowParked;
+        const int64_t newest = c.ckpts.back().pos;
+        const bool take = take_parked ? take_parked(best, newest) : best >= newest || superseded(c, ids, best);
+        st.kind = take ? Start::kTake : Start::kBorrowParked;
     }
     return st;
 }
@@ -378,6 +440,48 @@ public:
     void park(Seq&& s) {
         entries_.push_back(std::move(s));
         entries_.back().stamp = tick();
+    }
+    /// The index of the park entry whose stream covers `s`'s (its tokens a prefix, its images the same ones at
+    /// the same places, at least as long): SIZE_MAX: none.  A chat's vacate used to leave another copy beside
+    /// the last, one more at every return; the canonical entry is the one that covers.
+    size_t covering_by_park(const Seq& s) const {
+        // the conversation's identity: its canonical id when it has one, else its stream's fingerprint.  The id
+        // first: a copy whose id matches is the same chat whatever fingerprint its stream carries (two captures
+        // of one chat can derive different fingerprints), and a same-chat copy the live stream does not textually
+        // cover must still be retired - leaving it beside the live copy is how one chat reached the shutdown
+        // report twice.
+        auto same = [&](const Seq& e) {
+            return (!s.chat_name.empty() && e.chat_name == s.chat_name) || (!s.chat.empty() && e.chat == s.chat);
+        };
+        if (s.chat.empty() && s.chat_name.empty()) return SIZE_MAX;
+        size_t best = SIZE_MAX;
+        for (size_t i = 0; i < entries_.size(); ++i) {
+            const Seq& e = entries_[i];
+            if (!same(e) || e.tag != s.tag || e.tokens.size() < s.tokens.size()) continue;
+            if (!std::equal(s.tokens.begin(), s.tokens.end(), e.tokens.begin())) continue;
+            if (e.imgs != s.imgs) continue;
+            if (best == SIZE_MAX || e.stamp > entries_[best].stamp) best = i;
+        }
+        return best;
+    }
+    /// Once a new RAM snapshot is ready, retire older RAM snapshots of the same chat and tag.
+    /// Keep a pinned copy until its borrower has restored the shared prefix.
+    template <class Give>
+    void retire_ram_copies(const Seq& fresh, Give give) {
+        for (size_t i = entries_.size(); i-- > 0;) {
+            Seq& entry = entries_[i];
+            if (entry.on_disk() || entry.tag != fresh.tag) continue;
+            const bool same =
+                (!fresh.conversation_hash.empty() && entry.conversation_hash == fresh.conversation_hash) ||
+                (!fresh.chat_name.empty() && entry.chat_name == fresh.chat_name);
+            if (!same) continue;
+            if (entry.pin >= 0) {
+                entry.retire_after_borrow = true;
+            } else {
+                Seq gone = take(i);
+                give(gone);
+            }
+        }
     }
     /// Takes back a conversation make_room or shed evicted, now on the disk tier: with its use as it was (it keeps
     /// its place among the least recently used), and not gone.

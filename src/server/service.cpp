@@ -1,4 +1,5 @@
 #include "service.hpp"
+#include "conversation_titles.hpp"
 
 #include "family.hpp"
 #include "images.hpp"
@@ -1211,6 +1212,9 @@ json Service::metrics(bool all_requests) {
                  {"prompt_total", nullptr},
                  {"generated", r ? or_null(r->generated) : json(nullptr)},
                  {"max_tokens", r ? or_null(r->max_tokens) : json(nullptr)},
+                 // the running request's conversation: the cache card shows it in VRAM before the engine's next
+                 // CACHE line (which comes only between requests)
+                 {"conversation", r && !r->conversation.empty() ? json(r->conversation) : json(nullptr)},
                  {"elapsed_s", r ? json(py_round(now - r->started, 1)) : json(nullptr)},
                  {"tok_s", state == LiveState::kGenerating ? json(py_round(tok_s(), 1)) : json(nullptr)},
                  {"tok_s_mean", state == LiveState::kGenerating ? json(py_round(tok_s_mean(), 1)) : json(nullptr)},
@@ -1241,7 +1245,20 @@ json Service::metrics(bool all_requests) {
         live["admitting"] = admitting;
         if (running && state == LiveState::kIdle) live["state"] = live_state_name(LiveState::kGenerating);
     }
-    if (const json cv = engine->cache_view(); !cv.is_null()) live["cache"] = cv;   // the Conversation cache card
+    if (json cv = engine->cache_view(); !cv.is_null()) {
+        {
+            std::lock_guard<std::mutex> lk(cache_del_mu_);
+            for (const char* tier : {"gpu_ids", "ram_ids", "disk_ids", "spill_ids"}) {
+                if (!cv.contains(tier)) continue;
+                auto& ids = cv[tier];
+                ids.erase(std::remove_if(ids.begin(), ids.end(), [&](const json& id) {
+                    return id.is_string() && cache_del_queued_.count(id.get<std::string>()) != 0;
+                }), ids.end());
+            }
+            cv["titles"] = conversation_display_titles(cv);
+        }
+        live["cache"] = std::move(cv);
+    }
     json eng = {{"model", model}, {"max_context", reported_ctx()}, {"images", vision != nullptr}};
     const json facts = engine->info();
     for (auto it = facts.begin(); it != facts.end(); ++it) eng[it.key()] = it.value();
@@ -1401,6 +1418,17 @@ bool Service::short_opening(const json& messages) const {
     return (int64_t) tok.encode(text, false).size() <= opt.short_opening_tokens;
 }
 
+json Service::effort_position_kwargs(const json& kwargs) const {
+    // Inkling 2's native template takes the position of its reasoning-effort turn as a kwarg (the Qwen-form and
+    // Hy4-flash templates place it in the template itself); "start" is the templates' own default, so a config
+    // without effort_position "end" gets the request's kwargs unchanged.  Another form's kwargs are left alone:
+    // adding a variable its template never reads would change what that render is handed.
+    if (!opt.effort_end || !tok.form.blocks()) return kwargs;
+    json out = kwargs;
+    out["effort_position"] = "end";
+    return out;
+}
+
 std::string Service::render_prompt(const json& messages, const json& tools, const json& request_kwargs) {
     const json kwargs = tok.form.kwargs(request_kwargs);                       // the template's own effort levels
     if (tok.form.blocks()) return tpl->render(messages, tools, true, effort_position_kwargs(kwargs));
@@ -1418,18 +1446,14 @@ std::string Service::render_prompt(const json& messages, const json& tools, cons
         return tpl->render(messages, tools, true, tok.form.kwargs(medium));
     }
     if (!opt.effort_end || top) return tpl->render(messages, tools, true, kwargs);
+    // A template that reads reasoning_effort itself already places the effort sentence where its model was trained
+    // to take it - the fixed Flash-Next template in the trailing turn only, never inside the cached history.  The
+    // surgery below would then inject a second effort turn (the C++/template mismatch that re-rooted the cache on
+    // every switch), so such a request is rendered as asked.  This sits after the short-opening workaround and the
+    // start-mode return above, which is where Qwen4 and every other Qwen-form template still ends: at default
+    // "start" their render is the one the baseline gave them.
+    if (truthy(jget(tpl->caps(), "supports_reasoning_effort"))) return tpl->render(messages, tools, true, kwargs);
     json base = json::object();
-json Service::effort_position_kwargs(const json& kwargs) const {
-    // Inkling 2's native template takes the position of its reasoning-effort turn as a kwarg (the Qwen-form and
-    // Hy4-flash templates place it in the template itself); "start" is the templates' own default, so a config
-    // without effort_position "end" gets the request's kwargs unchanged.  Another form's kwargs are left alone:
-    // adding a variable its template never reads would change what that render is handed.
-    if (!opt.effort_end || !tok.form.blocks()) return kwargs;
-    json out = kwargs;
-    out["effort_position"] = "end";
-    return out;
-}
-
     for (auto it = kwargs.begin(); it != kwargs.end(); ++it)
         if (it.key() != "reasoning_effort" && it.key() != "enable_thinking") base[it.key()] = it.value();
     const std::string history_text = tpl->render(messages, tools, false, base);
@@ -1446,13 +1470,6 @@ json Service::effort_position_kwargs(const json& kwargs) const {
                                                                     : kEffortText.at("medium")) +
                                        "<|im_end|>\n";
     return history_text + tail + full.substr(mine.size());
-    // A template that reads reasoning_effort itself already places the effort sentence where its model was trained
-    // to take it - the fixed Flash-Next template in the trailing turn only, never inside the cached history.  The
-    // surgery below would then inject a second effort turn (the C++/template mismatch that re-rooted the cache on
-    // every switch), so such a request is rendered as asked.  This sits after the short-opening workaround and the
-    // start-mode return above, which is where Qwen4 and every other Qwen-form template still ends: at default
-    // "start" their render is the one the baseline gave them.
-    if (truthy(jget(tpl->caps(), "supports_reasoning_effort"))) return tpl->render(messages, tools, true, kwargs);
 }
 
 std::vector<int32_t> Service::encode_prompt(const json& messages, const json& tools, const json& kwargs, bool store,

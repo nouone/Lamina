@@ -941,6 +941,23 @@ void push(json& h, const json& v) {
     if (h.size() > kHistory) h.erase(h.begin());
 }
 
+/// the series whose reading the Monitor prints as "Peak" beneath its gauge.  The chart history keeps only the last
+/// kHistory samples (~1 minute), so the peaks are kept beside it for the server's whole life and travel with the
+/// snapshot, never expiring with the chart's window
+constexpr const char* kPeaks[] = {"disk_read_mb", kGpuTemp};
+
+/// one reading into the "peaks" object: the largest finite number seen since the server started
+void note_peaks(json& hist, json& peaks, const json& s) {
+    for (const char* k : kPeaks) {
+        const json v = jget(s, k);
+        if (!v.is_number()) continue;
+        const double x = v.get<double>();
+        const json prev = jget(peaks, k);
+        if (!prev.is_number() || x > prev.get<double>()) peaks[k] = x;
+    }
+    hist["peaks"] = peaks;
+}
+
 /// a sample into the sparklines' series, and each card's own for the GPU cards' lines (gpu_util_g<index>, ...; the
 /// cards are fixed at the server's start, so none goes stale)
 void record(json& hist, const json& s) {
@@ -999,7 +1016,7 @@ struct Telemetry::Impl {
     CpuPercent cpu;   // the sampler thread's
     DiskRate disk;
     std::mutex mu;   // now, hist
-    json now = json::object(), hist = json::object();
+    json now = json::object(), hist = json::object(), peaks = json::object();
     std::mutex stop_mu, join_mu;
     std::condition_variable stop_cv;
     bool stop = false;
@@ -1036,6 +1053,7 @@ struct Telemetry::Impl {
                 json s = sample();
                 std::lock_guard<std::mutex> g(mu);
                 record(hist, s);
+                note_peaks(hist, peaks, s);
                 now = std::move(s);
             } catch (...) {   // nothing here may end the server (an exception out of a thread would): skip the second
             }
@@ -1066,7 +1084,7 @@ Telemetry::~Telemetry() {
 
 json Telemetry::snapshot() {
     std::lock_guard<std::mutex> lk(impl_->mu);
-    return {{"now", impl_->now}, {"history", impl_->hist}, {"static", impl_->facts}};
+    return {{"now", impl_->now}, {"history", impl_->hist}, {"peaks", impl_->peaks}, {"static", impl_->facts}};
 }
 
 void Telemetry::close() {

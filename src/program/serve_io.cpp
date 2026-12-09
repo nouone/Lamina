@@ -1,4 +1,5 @@
 #include "lamina/program/serve_io.hpp"
+#include "lamina/program/serve_protocol.hpp"
 #include "lamina/core/hash.hpp"
 
 #include <algorithm>
@@ -41,6 +42,36 @@ void set_serve_io(ServeIo io) {
 }
 
 const ServeIo& serve_io() { return current(); }
+
+namespace {
+std::function<std::string(const std::string&, const std::string&)>& spill_title_slot() {
+    static std::function<std::string(const std::string&, const std::string&)> slot;
+    return slot;
+}
+}   // namespace
+
+void set_spill_title_resolver(std::function<std::string(const std::string&, const std::string&)> resolver) {
+    spill_title_slot() = std::move(resolver);
+}
+
+std::function<std::string(const std::string&, const std::string&)> spill_title_resolver() {
+    return spill_title_slot();
+}
+
+namespace {
+std::function<void(const std::string&)>& shutdown_notice_slot() {
+    static std::function<void(const std::string&)> slot;
+    return slot;
+}
+}   // namespace
+
+void set_shutdown_notice(std::function<void(const std::string&)> notice) {
+    shutdown_notice_slot() = std::move(notice);
+}
+
+std::function<void(const std::string&)> shutdown_notice() {
+    return shutdown_notice_slot();
+}
 
 ServeInput::ServeInput(bool console_quit) : q_(std::make_shared<Queue>()), stop(q_->stop) {
     const ServeIo& io = serve_io();
@@ -238,7 +269,18 @@ std::string parse_gen(const char* p, bool geni, GenRequest& r,
         const std::string key = tk.substr(0, eq);
         const char* v = tk.c_str() + eq + 1;
         if (r.smp.set(key, v)) continue;
-        if (key == "img_keys") {
+        if (key == "chat") {
+            const std::string hash(v);
+            if (!proto::valid_conversation_id(hash))
+                return "bad request: invalid conversation ID";
+            r.conversation_hash = hash;
+        } else if (key == "utility") {
+            // the explicit non-cacheable flag: 1/true on, anything else off (a malformed value is refused)
+            const std::string val(v);
+            if (val != "1" && val != "true" && val != "0" && val != "false")
+                return "bad request: utility takes 1 or 0";
+            r.utility = val == "1" || val == "true";
+        } else if (key == "img_keys") {
             r.img_keys.clear();
             for (const char* q = v; *q;) {
                 char* qe = nullptr;

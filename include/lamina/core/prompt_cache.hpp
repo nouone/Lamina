@@ -42,6 +42,8 @@
 #pragma once
 
 #include "lamina/core/conversation_cache.hpp"
+#include "lamina/core/conversation_disk_policy.hpp"
+#include "lamina/core/conversation_spill.hpp"
 #include "lamina/core/disk_tier.hpp"
 #include "lamina/core/session.hpp"
 
@@ -49,7 +51,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace lamina::core {
@@ -64,12 +68,12 @@ struct CacheOptions {
     int64_t ram_reserve_mib = 6144;   ///< --ram-reserve-mib: they take no RAM below this much available to the system
     int64_t tail_role = -1;           ///< --tail-role-token: a trailing turn of this role stays after the turn's
                                       ///< checkpoint (-1: off)
+    bool effort_end = false;          ///< --effort-position end (Inkling 2's path): the reasoning effort is a trailing
+                                      ///< system turn, so the turn's checkpoint is its start (inkling2/effort_end.hpp)
     std::string spill_dir;            ///< --conversation-spill-dir: the disk tier's folder (empty: none)
     int64_t spill_mib = -1;           ///< --conversation-spill-mib: its files' MiB at most (-1: its default; 0: none)
     /// `a` with its value from next(), where it is one of these flags (--tail-role-token only with `tail`): true
     bool parse(const std::string& a, const std::function<std::string()>& next, bool tail = true);
-    bool effort_end = false;          ///< --effort-position end (Inkling 2's path): the reasoning effort is a trailing
-                                      ///< system turn, so the turn's checkpoint is its start (inkling2/effort_end.hpp)
 };
 
 class SequenceCache {
@@ -113,6 +117,9 @@ public:
     int64_t free_rewind = 0;
     /// Cells the live sequence holds (a later park reads all of them): the session's the last begin() chose.
     int64_t live_cells() const { return (int64_t) live().tokens.size(); }
+    /// Each session's live conversation (the CACHE line's gpu_ids read the same way): the conversation hashes of
+    /// the sessions, in their order.
+    const std::vector<Seq>& lives() const { return lives_; }
     uint64_t ckpt_bytes() const { return ckpt_bytes_; }
     /// Whether the live conversation holds a checkpoint at `pos` (a read's marks skip one it has).
     bool has_checkpoint(int64_t pos) const { return live().find(pos) != nullptr; }
@@ -127,7 +134,7 @@ public:
     /// conversation only lends its start; the request runs in `*session`, which the engine has selected on return
     /// (session_select), and the calls below are that session's until the next begin().  -1: every session decodes.
     int64_t begin(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag = 0, uint64_t busy = 0,
-                  int* session = nullptr);
+                  int* session = nullptr, const std::string& conversation_hash = {});
     /// The cells [pos, pos + n) now hold `tokens`; pos <= live length, and anything after pos is gone.
     void set(int64_t pos, const int64_t* tokens, int64_t n);
     void set(int64_t pos, const int32_t* tokens, int64_t n);
@@ -165,10 +172,91 @@ public:
     /// Forgets the live sequence, every checkpoint and every parked conversation (after non-finite logits: whatever
     /// the state holds may be poisoned).
     void clear();
+    /// Between requests, delete matching live state, parked entries and persistent snapshots.
+    /// The returned counts cover the parked entries and persistent snapshots.
+    struct CacheDelete {
+        int ram = 0;
+        int disk = 0;
+        uint64_t ram_bytes = 0;
+        uint64_t disk_bytes = 0;
+    };
+    CacheDelete delete_chat(const std::string& hash);
+    /// Release parked RAM copies once the current session holds a reusable prompt for this chat.
+    void retire_live_ram_copies();
     /// Between requests: below the RAM reserve (ram_spare), the least recently used parked conversations leave until
     /// the deficit is covered, and the idle checkpoint buffers (pinned ones too) go back to the system.  Returns how
     /// many conversations left.
     size_t shed();
+
+    // ---- the persistent snapshot tier under the park (lamina/core/conversation_spill.hpp): the conversations the
+    // RAM park evicts, refuses or sheds are written to NVMe as versioned snapshots - exact ids, image keys, K/V
+    // cells and the checkpoint chain, checksummed under a model fingerprint - and read back when a later request
+    // continues them, across restarts.  Set before spill_open().
+    std::string spill_dir;                              ///< the tier's folder (empty: the tier is off)
+    std::string spill_prefix = "conv";                  ///< this engine's entry-name prefix
+    SpillFingerprint spill_fp;                          ///< the model's identity: a file is usable only under it
+    uint64_t spill_cap = 0;                             ///< bytes the tier may hold
+    uint64_t spill_min_free = 0;                        ///< bytes to keep free on its volume
+    uint64_t spill_idle_expiry = 0;                     ///< seconds an unreused snapshot survives; 0: never
+    bool prewarm = false;                               ///< preload the highest-value entries at start
+    uint64_t prewarm_budget = 0;                        ///< bytes the preload may take beside the park's RAM
+    ConversationDiskPolicy disk_policy;                 ///< the writes' admission (cost rule, RAM fit)
+    /// Whether the persistent snapshot tier is open.
+    bool spill_enabled() const { return spill_.enabled(); }
+    /// Opens the persistent tier (reads and validates the index, removes interrupted/corrupted/foreign files).
+    /// Returns the entries listed.
+    size_t spill_open();
+    /// Ends the tier: drains or drops the writer queue, then persists the parked and live conversations
+    /// (restart recovery).  Runs in the derived destructor's shutdown path, where the state hooks still dispatch.
+    virtual void spill_stop(const std::function<void(size_t total)>& before_write = {},
+                            const std::function<void(size_t, size_t, bool)>& on_saved = {});
+    /// The tier's counters (the CACHE line's spill_* fields and the shutdown report).
+    size_t spilled() const { return spill_.size(); }
+    uint64_t spill_bytes() const { return spill_.bytes(); }
+    uint64_t spill_cap_bytes() const { return spill_.cap(); }
+    size_t spill_conversations() const { return spill_.conversations(); }
+    size_t spill_evictions() const { return spill_.evictions(); }
+    size_t spill_invalidations() const { return spill_.invalidations(); }
+    size_t spill_expirations() const { return spill_.expirations(); }
+    /// Re-reads the exclusion list (`<spill_dir>/cache-exclusions.txt`, one conversation id per line) and drops
+    /// every snapshot and parked copy of an excluded conversation.  Called at the start of each request and at
+    /// shutdown, so an exclusion added through the server's API takes effect on the next request (and is honoured
+    /// at shutdown); an excluded conversation is not snapshotted again until it is removed from the list.
+    void refresh_exclusions();
+    /// The conversations currently excluded (the API's answer to a deletion).
+    std::vector<std::string> excluded_chats() const;
+    /// One line per conversation the tier holds, for the shutdown report's console output.
+    std::string spill_chat_labels() const;
+    /// The tier's listed entries (copies): the shutdown report's per-conversation lines read their chat identity
+    /// and file bytes from these.
+    std::vector<SpillEntry> spill_entries() const { return spill_.entries(); }
+    /// Resolves a conversation's title for the shutdown report: its chat hash and the client's id, to the title
+    /// to show ("": none, the report falls back to the id).  Set by the host that owns the conversation metadata
+    /// (the server's conversation titles); the engine itself never reads title files.
+    std::function<std::string(const std::string&, const std::string&)> spill_title_resolver;
+    /// The conversation's identity for the persistent tier, set by the engine before begin(): the chat hash the
+    /// tier's files and index key on, the client's own id for the file's readable part, and the prompt's cell
+    /// count (put()'s completeness rule).  Empty/0 where no identifier arrived.
+    void set_identity(const std::string& chat, const std::string& chat_name, int64_t expected_cells) {
+        identity_chat_ = chat;
+        identity_name_ = chat_name;
+        identity_expected_ = expected_cells;
+    }
+    /// The branch begin() actually served: 0 none, 1 the RAM park or the session's own state, 2 the snapshot tier.
+    int restore_source() const { return restore_src_; }
+    /// The snapshot tier's restores: their count and the tokens they saved re-reading.
+    size_t disk_hits() const { return disk_hits_; }
+    uint64_t restored_tokens() const { return restored_tokens_; }
+    /// The position the last disk restore resumed at (-1: none).
+    int64_t last_restore_pos = -1;
+    /// The live conversation outgrew the tier's copy of it: re-save it (the serve loop's answer()).
+    void recapture_grown();
+
+    std::function<void(const char*)> shutdown_notice;
+    SpillReadProgress restore_progress;   ///< a disk restore's byte progress
+
+    std::string identity_chat_, identity_name_;
+    int64_t identity_expected_ = 0;
 
     /// The cache's state: the live conversation, the park's contents, its budgets and its evictions (the CACHE line,
     /// which the Monitor shows).
@@ -268,6 +356,15 @@ private:
     /// that fills its buffers behind the run (prepare()'s `pageable`) may still owe one its contents until then.
     void* take_buffer();
     void give_back(void* h);
+
+protected:
+    /// The shutdown's one pass over the groups (persist_on_stop's body, behind spill_stop's drain).  The tests'
+    /// Fake runs the same pass from its spill_stop override (the base's close() is not virtual, so a test that
+    /// reads the tier after a stop needs the save without the close).
+    void persist_on_stop(const std::function<void(size_t total)>& before_write,
+                         const std::function<void(size_t, size_t, bool)>& on_saved);
+
+private:
     /// prepare_more()'s pinned buffer where none is idle: a held checkpoint's, whose bytes move to `pageable` (a
     /// parked conversation's, the least recently used first, else one the live conversation held before this
     /// request: its own later ones may still be being written, a split prompt's stages'); null: none is pinned.
@@ -284,7 +381,7 @@ private:
     void* save(int64_t pos, void* filled = nullptr);
     /// Parks a copy of the live sequence: its K/V cells, its checkpoints after `keep_upto` (the ones before stay with
     /// the live sequence, which continues from there) and one at its end.
-    void stash_live(int64_t keep_upto);
+    void stash_live(int64_t keep_upto, bool named = true);
     /// The parked copy `s`'s chain: the live sequence's checkpoints after `keep_upto` moved into it, and one saved at
     /// its end `L` where it has none (`has_end`).  Then, once it is kept, its record: the tokens, the tag and the
     /// pictures that start before L.
@@ -299,6 +396,10 @@ private:
     int64_t begin_from(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, uint64_t busy,
                        int* session);
     int64_t begun_ = -1;   // where the request continues the live conversation (-1: before any begin())
+    /// The branch begin() actually served: 0 none, 1 the RAM park or the session's own state, 2 the snapshot tier.
+    int restore_src_ = 0;
+    size_t disk_hits_ = 0;
+    uint64_t restored_tokens_ = 0;
     /// Session `s` is the one the request runs in: selected in the engine, and used now.
     void use(int s);
     Seq& live() { return lives_[(size_t) cur_]; }
@@ -348,6 +449,7 @@ private:
     std::vector<Seq> lives_;   // each session's conversation
     int cur_ = 0;              // the session of the last begin()
     ConversationCache parked_;
+    bool (*take_parked_)(int64_t matched_cells, int64_t newest_checkpoint) = nullptr;
     std::vector<void*> free_;
     std::vector<std::pair<void*, bool>> owned_;   // every buffer, and whether it is pinned
     int pinned_ = 0;
@@ -357,6 +459,33 @@ private:
     void pinned_first();   // an idle pinned buffer where take_buffer takes the next
     void drop_end();       // the live conversation's checkpoint of a prompt's end, if it has one (keep_ends:
                            // it stays, a checkpoint as the others)
+
+    // ---- the persistent snapshot tier (lamina/core/conversation_spill.hpp): the entries, the writer and the
+    // shutdown capture's pieces
+    ConversationSpill spill_;
+
+protected:
+    std::unique_ptr<SpillWriter> writer_;
+
+private:
+    /// A parked conversation's whole copy as a snapshot (its buffers owned by it).
+    SpillSnapshot spill_snapshot_of(Seq& s, bool steal_kv);
+    /// The live conversation's capture as a snapshot: its K/V copy and chain in buffers of their own (the session
+    /// keeps its own); false: it could not be captured whole.
+    bool spill_capture_live(SpillSnapshot& out);
+    /// Writes `snap` through the writer's admission (the policy's cost rule, the queue, the RAM fit).
+    bool spill_leave(Seq& s);
+    /// Reads a tier entry back into a Seq of the park's own (buffers from the pool, its K/V the reader's).
+    bool spill_fetch(uint64_t serial, Seq& out);
+    int64_t spill_refusals_ = 0;
+    int64_t spill_skips_ = 0;
+    /// Conversations deleted through the API (`<spill_dir>/cache-exclusions.txt`): their snapshots are dropped and
+    /// none is written again until they leave the list.  Matched on a conversation's canonical id (its chat hash
+    /// or the client's id, either of which the pills and the API carry).
+    std::unordered_set<std::string> excluded_chats_;
+    mutable std::mutex exclusions_mu_;
+    bool chat_excluded(const std::string& id) const;
+    bool chat_excluded(const Seq& s) const;
 };
 
 /// Qwen3.8-Flash-Next's: the session state and the cells of `kv`.
@@ -366,6 +495,9 @@ public:
     /// SequenceCache's.
     PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream, int chain_cap,
                 uint64_t park_budget, size_t park_slots, int64_t min_tokens);
+    /// Shutdown: drain the snapshot writer and persist the parked and live conversations (restart recovery).
+    /// Runs here, in the derived destructor, where the state hooks still dispatch to this engine.
+    ~PromptCache() override { spill_stop(); }
 
     /// While a split prompt path runs (prefill/split.hpp): a checkpoint saves the layers below `split_from`
     /// itself and hands its buffer to `split_save`, whose stage writes the rest once that chunk is through it (the

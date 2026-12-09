@@ -727,7 +727,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         rows_deferred = true;
         // a prompt cell of a picture request (its rotary position
         // is in the table, its row a picture's) runs eagerly
-        bool eager = false;
+        bool eager = title_sequence;
         for (Engine* e = this; e != nullptr; e = e->nxt) eager = eager || e->mtab_now || e->map_on;
         pass(g1, !eager, 1, pos(), 1, false);
         pictures_off();

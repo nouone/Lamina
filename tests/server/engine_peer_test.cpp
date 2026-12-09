@@ -37,6 +37,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <map>
 #include <mutex>
 #include <string>
@@ -389,6 +390,94 @@ int main() {
     // 7. close(): QUIT, the engine's thread returned
     eng.close();
     CHECK(heard("QUIT") && !eng.alive());
+
+    {   //    the conversation identity and the utility flag ride the wire (the 2026-12-05 regression:
+        // a replacement edit dropped the serve loop's `rq.track` assignment and the utility parse branch,
+        // silently disabling every request's cache tracking.  The build-time check tools/track_wiring_check.mjs
+        // guards the serve loop's gate itself; these checks read the lines both protocol halves actually
+        // write and parse, so neither half can go missing unnoticed.
+        lamina::LaminaEngine wire({"--max-context", "4096"}, "", false, peer);
+        CHECK(wire.alive());
+        P::GenRequest wg;   // (kept: each script writes into it)
+        std::string wbad = "(no request)";
+        // a normal request carries the conversation's chat key; parse_gen reads it back
+        script([&](const std::string& line) {
+            wbad = P::parse_gen(line.c_str() + 4, false, wg);
+            P::serve_io().write("T 5\nDONE 1 5 1.0 2.0 stop 0 0 0 5 6\n");
+        });
+        lamina::Cancel wcancel;
+        std::vector<int32_t> wtok;
+        const auto wtake = [&](int32_t t) { wtok.push_back(t); return true; };
+        wire.generate({7, 8}, 3, json{{"lamina_conversation_id", "abcd1234"}}, wcancel, "", wtake,
+                      [] { return true; });
+        CHECK(wbad.empty());
+        CHECK(wg.conversation_hash == "abcd1234");   // the identity reached the engine's parser
+        CHECK(!wg.utility);                          // and a normal request is cacheable
+        // the internal title GEN: utility=1, no chat key - read back by the engine's own parser.
+        // title_tokens asks the TITLE verb first (the qwen35 path's); an engine without it refuses with
+        // its "expected: GEN" line and the fallback GEN follows - so the script answers the TITLE ask with
+        // that refusal and the GEN ask with the utility line.
+        script([&](const std::string& line) {
+            if (line.rfind("TITLE ", 0) == 0) {
+                P::serve_print("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,...>\n");
+                return;
+            }
+            CHECK(line.rfind("GEN 48 utility=1 ", 0) == 0);   // the flag leads, before the ids
+            wbad = P::parse_gen(line.c_str() + 4, false, wg);
+            CHECK(wbad.empty());
+            CHECK(wg.utility);
+            CHECK(wg.conversation_hash.empty());
+            P::serve_io().write("T 9\n");
+            P::print_done({1, 9, 1.0, 2.0, "stop", 0, 0, 0, 9, 10, 0});
+        });
+        const auto wtitle = wire.title_tokens({1, 2, 3});
+        CHECK(wtitle == std::vector<int32_t>({9}));
+
+        auto publish_deleted = [](const std::string& line) {
+            CHECK(line == "CACHE-DELETE abcd1234");
+            P::serve_io().write("CACHE-DELETED abcd1234 ram=1 ram_bytes=64 disk=1 disk_bytes=128\n"
+                                "CACHE live=8 gpu_ids=abcd5678\n");
+        };
+        std::promise<void> idle_deleted;
+        auto idle_done = idle_deleted.get_future();
+        script([&](const std::string& line) {
+            publish_deleted(line);
+            idle_deleted.set_value();
+        });
+        CHECK(wire.post_cache_delete("abcd1234"));
+        CHECK(idle_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        CHECK(wire.cache_view().value("gpu_ids", json::array()) == json::array({"abcd5678"}));
+
+        std::promise<void> gen_started, finish_gen, busy_deleted;
+        auto started = gen_started.get_future();
+        auto finish = finish_gen.get_future();
+        auto busy_done = busy_deleted.get_future();
+        script([&](const std::string& line) {
+            if (line.rfind("GEN ", 0) == 0) {
+                P::serve_io().write("CACHE live=8 gpu_ids=abcd1234\n");
+                gen_started.set_value();
+                finish.wait();
+                P::serve_io().write("T 5\nDONE 1 5 1.0 2.0 stop 0 0 0 5 6\n");
+            } else {
+                publish_deleted(line);
+                busy_deleted.set_value();
+            }
+        });
+        auto gen = std::async(std::launch::async, [&] {
+            wire.generate({7, 8}, 3, json{{"lamina_conversation_id", "abcd1234"}}, wcancel, "", wtake,
+                          [] { return true; });
+        });
+        const bool generating = started.wait_for(std::chrono::seconds(3)) == std::future_status::ready;
+        const bool posted = generating && wire.post_cache_delete("abcd1234");
+        const auto before_delete = wire.cache_view();
+        finish_gen.set_value();
+        gen.get();
+        CHECK(generating && posted);
+        CHECK(before_delete.value("gpu_ids", json::array()) == json::array({"abcd1234"}));
+        CHECK(busy_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        CHECK(wire.cache_view().value("gpu_ids", json::array()) == json::array({"abcd5678"}));
+        wire.close();
+    }
 
     // 8. the verify graph's hangs: the engine's state is lost, so the adapter ends it (EngineDied), where any other ERR
     //    refuses the request alone

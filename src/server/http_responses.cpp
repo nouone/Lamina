@@ -2,6 +2,7 @@
 #include "http_exchange.hpp"
 
 #include "api.hpp"
+#include "conversation_titles.hpp"
 #include "frontend.hpp"
 #include "log.hpp"
 #include "responses.hpp"
@@ -157,6 +158,10 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
                                             m.find("context") != std::string::npos ? "context_length_exceeded" : "");
         }
         if (svc.opt.codex_compaction_cache) responses::prompt_made(req, shown);
+        // the Monitor's Recent Requests row carries the conversation's identity (prepare() gave a request without one
+        // the 8-character id of its first user turn after the instructions), so hovering a row can highlight its cache
+        // pill - as post_openai does
+        if (const auto id = conversation_hash(req); !id.empty() && x.record != nullptr) (*x.record)["conversation"] = id;
         debug_request("responses", req, messages, tools, p.max_new, p.thinking, p.ids.size());
         const json& include = jget(req, "include");
         bool encrypted = false;

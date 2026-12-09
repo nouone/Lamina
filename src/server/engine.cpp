@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "conversation_titles.hpp"
 #include "frontend.hpp"
 
 #include "lamina/core/cuda_fault.hpp"
@@ -95,13 +96,15 @@ void LaminaEngine::start() {
     std::shared_ptr<LineChannel> in = in_, out = out_;
     lamina::program::ServeIo io;
     io.read_line = [in](std::string& line) { return in->pop(line, -1) == 1; };
-    io.write = [out, partial](std::string_view text) {
+    io.write = [this, out, partial](std::string_view text) {
         partial->append(text);
         size_t at;
         while ((at = partial->find('\n')) != std::string::npos) {
             std::string line = partial->substr(0, at);
             if (!line.empty() && line.back() == '\r') line.pop_back();
-            out->push(std::move(line));
+            // Residency updates also arrive when no request is reading the reply channel.
+            if (proto::has_fields(line, proto::kCache)) cache_line(line);
+            else out->push(std::move(line));
             partial->erase(0, at + 1);
         }
     };
@@ -166,8 +169,6 @@ void LaminaEngine::start() {
         } else if (proto::has_fields(line, proto::kAdapter)) {   // a LoRA adapter it loaded (--lora), as JSON
             json a;
             if (py_loads(proto::fields_of(line, proto::kAdapter), a) && a.is_object()) adapters.push_back(std::move(a));
-        } else if (proto::has_fields(line, proto::kCache)) {   // the prompt cache at rest
-            cache_line(line);
         } else if (proto::has_fields(line, proto::kWarn)) {   // the engine's warning, as its start goes (RAM that is
                                                               // tight)
             log_warn(std::string(proto::fields_of(line, proto::kWarn)));
@@ -282,6 +283,81 @@ std::string LaminaEngine::ask(const std::string& line, std::string_view answer, 
         if (proto::is_line(l, proto::kErr) && (lend || !starts_with(proto::fields_of(l, proto::kErr), proto::kNoLoan)))
             return l;
     }
+}
+
+std::vector<int32_t> LaminaEngine::title_tokens(const std::vector<int32_t>& ids) {
+    if (!alive() || batch_ || ids.empty() || ids.size() > 464) return {};
+    auto id_list = [&] {
+        std::string s;
+        for (size_t i = 0; i < ids.size(); ++i) {
+            if (i) s += ',';
+            s += std::to_string(ids[i]);
+        }
+        return s;
+    };
+    // an engine that implements the TITLE verb (the qwen35 path's) answers it in one line
+    const auto reply = split_ws(ask("TITLE 48 " + id_list(), "TITLE_RESULT", 60.0));
+    if (!reply.empty() && reply.front() == "TITLE_RESULT") {
+        if (reply.size() > 49) return {};
+        std::vector<int32_t> tokens;
+        for (size_t i = 1; i < reply.size(); ++i) {
+            if (!digits(reply[i])) return {};
+            tokens.push_back(std::atoi(reply[i].c_str()));
+        }
+        return tokens;
+    }
+    // an engine without the verb (the Flash-Next path refuses it with its "expected: GEN" line) takes the same
+    // request as a plain GEN under utility=1 - the explicit non-cacheable flag: no identity lands on the title's
+    // stream, no cells or checkpoints are recorded, no snapshot is queued or parked, whatever the prompt matches
+    // (a chat= key here would stamp the CONVERSATION's identity onto the title's stream and persist a second
+    // snapshot of it - the 2026-12-05 orphan pills and the forked-stream bug both trace to this line).  The
+    // caller holds the service's turn, so no other request's lines interleave with this one's; no DONE is
+    // counted here, so the title is no request of its own anywhere.
+    out_->clear();   // nothing of an earlier request is left to read
+    send("GEN 48 utility=1 " + id_list());
+    title_diag("engine.cpp: fallback GEN sent, " + std::to_string(ids.size()) + " prompt ids");
+    std::vector<int32_t> tokens;
+    int lines = 0;
+    const auto t0 = Clock::now();
+    std::string why = "the engine gave no answer";
+    bool done = false;
+    for (;;) {
+        const double left = 60.0 - std::chrono::duration<double>(Clock::now() - t0).count();
+        if (left <= 0) break;
+        std::string l;
+        const int got = out_->pop(l, std::min(left, kPopSliceS));
+        if (got < 0 || (got == 0 && ended_.load())) {
+            why = "the engine ended";
+            break;
+        }
+        if (got == 0) continue;
+        if (++lines <= 30) title_diag("engine.cpp: line " + std::to_string(lines) + ": " + l.substr(0, 70));
+        const std::vector<std::string> f = split_ws(l);
+        if (f.empty()) continue;
+        if (f[0] == proto::kToken) {
+            if (f.size() == 2 && digits(f[1]) && tokens.size() < 48) tokens.push_back(std::atoi(f[1].c_str()));
+        } else if (f[0] == proto::kDone) {
+            done = true;
+            break;
+        } else if (f[0] == proto::kErr) {
+            why.clear();
+            for (size_t i = 1; i < f.size(); ++i) {
+                if (i > 1) why += ' ';
+                why += f[i];
+            }
+            break;
+        }
+        // everything else (PP, RESUME, TIERS, CACHE, ...) belongs to the request protocol, not to the title
+    }
+    if (!done) {
+        // the engine's own words on the refusal, said where the title is generated (the server's log)
+        title_diag("engine.cpp: no DONE, why=" + why);
+        log_line("conversation titles: the engine could not generate one: " + (why.empty() ? "(nothing)" : why));
+        return {};
+    }
+    title_diag("engine.cpp: DONE, " + std::to_string(tokens.size()) + " tokens collected from " +
+               std::to_string(lines) + " lines");
+    return tokens;
 }
 
 void* LaminaEngine::lend(int device, uint64_t bytes, std::string& why) {
@@ -456,8 +532,30 @@ void LaminaEngine::cache_line(const std::string& line) {
         const size_t eq = kv.find('=');
         if (eq == std::string::npos) continue;
         const std::string val = kv.substr(eq + 1);
+        const std::string key = kv.substr(0, eq);
+        if (key == "spill_used") {   // id:unix-seconds,... when each saved conversation was last used
+            auto used = json::object();
+            std::istringstream input(val);
+            for (std::string pair; used.size() < 64 && std::getline(input, pair, ',');) {
+                const size_t colon = pair.find(':');
+                if (colon == std::string::npos) continue;
+                const std::string id = pair.substr(0, colon), at = pair.substr(colon + 1);
+                if (proto::valid_conversation_id(id) && digits(at, false)) used[id] = std::atoll(at.c_str());
+            }
+            out[key] = std::move(used);
+            continue;
+        }
+        if (key == "gpu_ids" || key == "ram_ids" || key == "disk_ids" || key == "spill_ids") {
+            auto ids = json::array();
+            std::istringstream input(val);
+            for (std::string id; ids.size() < 64 && std::getline(input, id, ',');) {
+                if (proto::valid_conversation_id(id)) ids.push_back(id);
+            }
+            out[key] = std::move(ids);
+            continue;
+        }
         if (!digits(val, true)) continue;   // a malformed field is left out
-        out[kv.substr(0, eq)] = std::atoll(val.c_str());
+        out[key] = std::atoll(val.c_str());
     }
     const std::lock_guard<std::mutex> g(cache_mu_);
     cache_ = std::move(out);
@@ -471,6 +569,68 @@ json LaminaEngine::cache_view() {
     // the conversations in the engine's sessions (`held`: an engine with batch slots says how many; else one session)
     v["active"] = v.contains("held") ? v["held"].get<int64_t>() : (v.value("live", (int64_t) 0) > 0 ? 1 : 0);
     return v;
+}
+
+std::vector<std::string> LaminaEngine::newly_cached() const {
+    if (ended_.load()) return {};
+    const std::lock_guard<std::mutex> g(cache_mu_);
+    std::vector<std::string> out;
+    for (const char* key : {"gpu_ids", "ram_ids", "disk_ids"})
+        if (const auto it = cache_.find(key); it != cache_.end() && it.value().is_array())
+            for (const auto& id : it.value())
+                if (id.is_string() && proto::valid_conversation_id(id.get_ref<const std::string&>()))
+                    out.push_back(id.get<std::string>());
+    return out;
+}
+
+/// the "CACHE-DELETED <hash> ram=<N> ram_bytes=<N> disk=<N> disk_bytes=<N>" answer, token by token
+json parse_cache_delete(const std::string& answer) {
+    const std::vector<std::string> tokens = split_ws(answer);
+    if (tokens.empty() || tokens[0] != "CACHE-DELETED") return json::object();
+    json out = json::object();
+    if (tokens.size() > 1) out["hash"] = tokens[1];
+    for (size_t i = 2; i < tokens.size(); ++i) {
+        const std::string key = tokens[i];
+        const size_t eq = key.find('=');
+        if (eq == std::string::npos) continue;
+        out[key.substr(0, eq)] = std::atoll(tokens[i].c_str() + eq + 1);
+    }
+    out["found"] = out.value("ram", 0) > 0 || out.value("disk", 0) > 0;
+    return out;
+}
+
+json LaminaEngine::cache_delete(const std::string& hash) {
+    if (!alive()) return {{"error", "the engine is not running"}};
+    // the deletion takes the conversation's canonical id (the client's own, a Codex thread's, an opening's)
+    // or a full 64-hex hash - both are valid_conversation_id, and delete_chat below matches either.
+    if (!proto::valid_conversation_id(hash))
+        return {{"error", "expected a conversation hash or the ID shown on a cache pill"}};
+    // the engine answers inline (the work is pure CPU); an ERR comes back as the ask's answer, a silence a timeout
+    const std::string answer = ask("CACHE-DELETE " + hash, "CACHE-DELETED ", 30.0);
+    if (answer.empty()) return {{"error", "the engine did not answer the deletion"}};
+    if (starts_with(answer, "ERR")) return {{"error", answer.substr(4)}};
+    json out = parse_cache_delete(answer);
+    if (out.empty()) return {{"error", "the engine's deletion answer could not be read"}};
+    // the card's next CACHE line loses the conversation on its own; nothing to splice here
+    return out;
+}
+
+std::vector<std::string> LaminaEngine::title_identities(const std::string& hash) {
+    return legacy_conversation_identities(hash);
+}
+
+bool LaminaEngine::post_cache_delete(const std::string& hash) {
+    if (!alive()) return false;
+    // the same identities cache_delete takes: the conversation's canonical id or a full 64-hex hash
+    if (!proto::valid_conversation_id(hash)) return false;
+    try {
+        // the line joins the engine's input where the running request leaves off; the answer (a CACHE-DELETED
+        // line) is read by whoever reads the channel next, or dropped with it - the deletion needs no answer here
+        send("CACHE-DELETE " + hash);
+    } catch (const std::exception&) {
+        return false;   // the engine stopped under the post: nothing was queued
+    }
+    return true;
 }
 
 void LaminaEngine::parse_done(const std::string& line) {
@@ -509,6 +669,8 @@ void LaminaEngine::parse_done(const std::string& line) {
 
 std::string LaminaEngine::sampling_keys(const json& s) {
     std::string keys;
+    const std::string hash = conversation_hash(s);
+    if (!hash.empty()) keys += " chat=" + hash;
     auto num = [&](const char* k) -> std::optional<double> {
         const json& v = jget(s, k);
         if (v.is_number()) return v.get<double>();
@@ -622,7 +784,6 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
             if (got == 0) continue;
             if (got < 0 || proto::is_line(l, proto::kErr)) break;
             note_line(l);
-            if (proto::has_fields(l, proto::kCache)) cache_line(l);   // the card keeps the state a stopped request left
             if (proto::has_fields(l, proto::kToken)) {
                 sent.push_back((int32_t) std::atoi(l.c_str() + 2));
                 drained.push_back(sent.back());
@@ -726,9 +887,6 @@ void LaminaEngine::generate(const std::vector<int32_t>& ids, int64_t max_new, co
                 read_to = std::atoll(f[1].c_str());
                 update_progress([&](Progress& p) { p.reused = read_to; });
             }
-        } else if (proto::has_fields(l, proto::kCache)) {   // the prompt cache's state: the Monitor's Conversation
-                                                            // cache card
-            cache_line(l);
         } else if (note_line(l)) {
         } else if (proto::is_line(l, proto::kDone)) {
             parse_done(l);

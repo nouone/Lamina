@@ -36,7 +36,8 @@ public:
     Telemetry(const Telemetry&) = delete;
     Telemetry& operator=(const Telemetry&) = delete;
 
-    /// {"now": the last sample, "history": the last 60 readings of each series, "static": the machine's facts}
+    /// {"now": the last sample, "history": the last 60 readings of each series, "peaks": the largest reading of
+    /// each peaked series (history.peaks) since the server started, "static": the machine's facts}
     json snapshot();
     /// ends the sampler thread (a server that stops) and waits for it, so extra() is not called after this returns
     /// (not to be called holding a lock extra() takes); the destructor closes too

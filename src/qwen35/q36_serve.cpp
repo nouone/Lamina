@@ -256,7 +256,7 @@ struct Serve {
     /// the smallest, which is parked.  -1: every session decodes.  A conversation is continued by requests with its
     /// adapters' scales only.
     int64_t cache_begin(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                        const std::vector<float>& lora, int& session) {
+                        const std::vector<float>& lora, int& session, const std::string& conversation_hash) {
         E.snap_wait();   // (the last request's checkpoints are in their buffers before the cache moves or frees any)
         uint64_t busy = 0;
         for (int i = 0; i < E.n_sess; ++i) busy |= (uint64_t) (E.sess[(size_t) i].active ? 1 : 0) << i;
@@ -271,7 +271,7 @@ struct Serve {
         while (tag < scale_sets.size() && scale_sets[tag] != lora) ++tag;
         if (tag == scale_sets.size()) scale_sets.push_back(lora);
         return cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), cache_keys(imgs), (uint64_t) tag, busy,
-                            &session);
+                            &session, conversation_hash);
     }
 
     /// The pictures as the conversation cache compares them: a picture is its rows' hash and their count.
@@ -796,6 +796,7 @@ struct Serve {
         if (!parse(line, r)) return;
         if (!resume(r)) return;
         if (!read(r)) return;
+        if (cache) print_cache();   // publish the GPU conversation before decoding
         first_token(r);
         if (r.adm) {
             admit(r);
@@ -888,7 +889,7 @@ struct Serve {
         r.begin_ms = 0.0;   // the cache's own work: a conversation parked or taken back (the prompt's time has it)
         if (cache) {
             const auto tb = Clock::now();
-            const int64_t held = cache_begin(ids, r.ir.imgs, r.lsc, r.s);
+            const int64_t held = cache_begin(ids, r.ir.imgs, r.lsc, r.s, r.rq.conversation_hash);
             r.begin_ms = ms_since(tb);
             if (held < 0) r.s = -1;
             else r.reuse = (size_t) held;
@@ -1295,6 +1296,15 @@ struct Serve {
             } else if (proto::is_line(line, proto::kGen) || proto::is_line(line, proto::kGenI) ||
                        proto::is_line(line, proto::kBGen) || proto::is_line(line, proto::kBGenI)) {
                 request(line);
+            } else if (proto::has_fields(line, "TITLE")) {
+                lamina::program::GenRequest title_request;
+                std::string reply = "TITLE_RESULT";
+                if (n_active == 0 && lamina::program::parse_gen(line.c_str() + 6, false, title_request).empty() &&
+                    title_request.max_new > 0 && title_request.max_new <= 48) {
+                    for (const int32_t token : E.title_tokens(title_request.ids, (int) title_request.max_new))
+                        reply += " " + std::to_string(token);
+                }
+                serve_print("%s\n", reply.c_str());
             } else if (proto::has_fields(line, proto::kLend) || line == proto::kUnlend) {
                 loan_line(line);
             } else if (line == proto::kQuit) {   // as the input's end: the running requests finish (STOP ends them

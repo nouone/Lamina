@@ -140,6 +140,10 @@ session that holds theirs. The engine keeps the model's own token ids of each re
 the reused tokens (`usage.prompt_tokens_details.cached_tokens`; Anthropic: `cache_read_input_tokens`). The cache's
 sizes and limits: [PARAMETERS.md](PARAMETERS.md#the-prompt-cache).
 
+With `--conversation-spill-dir`, conversations also survive a restart, and a client's `lamina_conversation_id` in the
+request body keeps each of its conversations apart; the Monitor shows, renames and deletes them. How it works, its
+settings and its HTTP endpoints: [CONVERSATION-CACHE.md](CONVERSATION-CACHE.md).
+
 ## Behaviour
 
 - **Streaming**: with `"stream": true` the thinking, the answer and tool calls (name first, then the arguments piece by

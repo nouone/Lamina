@@ -18,7 +18,8 @@
 </script>
 </head>
 <body>
-<header class="st-header">
+<header class="app-header" id="app-header">
+  <div class="st-header">
   <span class="st-header__brand">Lamina</span>
   <nav class="st-tabs" role="tablist" aria-label="Views">
     <button class="st-tab" role="tab" id="tab-btn-chat" aria-controls="view-chat" aria-selected="true" data-tab="chat">
@@ -35,6 +36,29 @@
     <span class="st-pill__dot"></span><span id="pill-text">Connecting&hellip;</span></span>
   <button class="st-btn st-btn--icon" id="theme-btn" title="Light / dark" aria-label="Switch between light and dark">
     <svg class="st-icon"><use id="theme-icon" href="web/sprite.svg#i-moon"/></svg></button>
+  </div>
+  <div id="monitor-header-state" hidden>
+    <section class="st-card model-summary" aria-labelledby="monitor-model">
+      <div class="model-summary__identity">
+        <svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-layers"/></svg>
+        <div class="model-summary__head">
+        <h1 id="monitor-model">Model</h1>
+        <span class="model-summary__quant" id="monitor-quant" hidden></span>
+        <span class="muted small" id="monitor-model-info"></span>
+        </div>
+      </div>
+      <dl class="req-totals" id="req-totals"></dl>
+      <div id="state-live">
+        <div class="state-card__row">
+          <span id="state-label"></span>
+          <div class="st-progress" id="state-progress" role="progressbar" aria-labelledby="state-label" aria-describedby="state-detail">
+            <div class="st-progress__bar" id="state-bar"></div>
+          </div>
+          <span class="muted" id="state-detail"></span>
+        </div>
+      </div>
+    </section>
+  </div>
 </header>
 
 <main>
@@ -97,60 +121,59 @@
   <!-- ============================ Monitor ============================ -->
   <section class="view view--monitor" id="view-monitor" role="tabpanel" aria-labelledby="tab-btn-monitor" hidden>
     <div class="monitor">
-      <div class="st-card state-card">
-        <div class="state-card__head">
-          <span class="card-title">Model state</span>
-          <span class="badges" id="state-badges">
-            <span class="st-badge" data-s="idle">Idle</span>
-            <span class="st-badge st-badge--reading" data-s="reading">Reading</span>
-            <span class="st-badge st-badge--generating" data-s="generating">Generating</span>
-            <span class="st-badge st-badge--queued" data-s="queued">Queued</span>
-            <span class="st-badge st-badge--error" data-s="error">Error</span>
+      <section class="st-card hardware" aria-labelledby="hardware-title">
+        <h2 class="card-title" id="hardware-title"><svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-cpu"/></svg>Hardware
+          <span class="hardware-metrics" role="group" aria-label="System metrics">
+            <span class="hw-metric"><span class="hw-label">CPU</span><b id="hardware-cpu">–</b></span>
+            <span class="hw-metric"><span class="hw-label">RAM</span><b id="hardware-ram">–</b></span>
+            <span class="hw-metric"><span class="hw-label">Disk</span><b id="hardware-disk">–</b></span>
+            <span class="hw-metric"><span class="hw-label">Power</span><b id="hardware-power">–</b></span>
           </span>
+        </h2>
+        <!-- narrow containers swap the table for these GPU mini-cards (see the container query in app.css) -->
+        <div class="gpu-cards" id="gpu-cards" hidden></div>
+        <div class="table-wrap gpu-table-wrap">
+          <table class="st-table gpu-table" aria-label="GPU telemetry">
+            <thead><tr><th scope="col">GPU</th><th scope="col">VRAM</th><th scope="col" class="gpu-load-cell">Load</th><th scope="col" class="num">Temp</th><th scope="col" class="num">Power</th><th scope="col" class="num pcie">PCIe link</th><th scope="col" class="num pcie">PCIe Rx</th></tr></thead>
+            <tbody id="gpu-body"><tr><td colspan="7" class="muted">GPU telemetry unavailable</td></tr></tbody>
+          </table>
         </div>
-        <div class="state-card__row"><span id="state-label">Waiting for a request</span><span class="muted" id="state-detail"></span></div>
-        <div class="st-progress" id="state-progress"><div class="st-progress__bar" id="state-bar" style="width:0%"></div></div>
-      </div>
-
-      <div class="gpu-legend" id="gpu-legend" hidden></div>
-      <!-- filled by app.js: one dot + short name per GPU -->
-
-      <div class="metrics" id="metrics">
-        <!-- filled by app.js: Speed, GPU load, VRAM, GPU temp, Power, PCIe, CPU, Disk read -->
-      </div>
+      </section>
 
       <div class="monitor-row">
-        <div class="st-card ctx-card">
-          <span class="card-title">Context fill</span>
-          <div class="ctx-gauge">
-            <svg class="st-gauge" viewBox="0 0 120 120" aria-hidden="true">
-              <circle class="st-gauge__track" cx="60" cy="60" r="50" fill="none" stroke-width="10" stroke-linecap="round"
-                      stroke-dasharray="235.6 314.2" transform="rotate(135 60 60)"/>
-              <circle class="st-gauge__fill" id="ctx-fill" cx="60" cy="60" r="50" fill="none" stroke-width="10"
-                      stroke-linecap="round" stroke-dasharray="0 314.2" transform="rotate(135 60 60)"/>
-            </svg>
-            <div class="ctx-gauge__label"><span class="ctx-gauge__pct" id="ctx-pct">0%</span><span class="muted" id="ctx-sub">&ndash;</span></div>
+        <div class="monitor-left">
+          <div class="st-card ctx-card" id="cache-card" hidden>
+            <div class="monitor-heading"><svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-layers"/></svg><span>Conversation cache</span><span class="muted" id="cache-mode"></span></div>
+            <!-- one block per tier: its usage on one line, then the chats it holds (primary tier only);
+                 the whole block is #cache-hashes so hover, rename and evict work across the three lists -->
+            <div class="cache-tiers" id="cache-hashes" aria-label="Cached conversations">
+              <div class="cache-tier" data-tier="gpu">
+                <div class="cache-tier__head"><span class="cache-tier__name"><b>VRAM</b> <span class="muted">· active context</span></span><span class="cache-tier__used" id="cache-active"></span><span class="cache-tier__track" aria-hidden="true"><span class="cache-tier__fill" id="ctx-fill"></span></span></div>
+                <ul class="cache-group" id="cache-group-gpu"></ul>
+              </div>
+              <div class="cache-tier" data-tier="ram" id="cache-ram-tier" hidden>
+                <div class="cache-tier__head"><span class="cache-tier__name"><b>RAM</b> <span class="muted" id="cache-ram-label"></span></span><span class="cache-tier__used" id="cache-ram-used"></span><span class="cache-tier__track" aria-hidden="true"><span class="cache-tier__fill" id="cache-ram-fill"></span></span></div>
+                <ul class="cache-group" id="cache-group-ram"></ul>
+              </div>
+              <div class="cache-tier" data-tier="disk" id="cache-disk-tier" hidden>
+                <div class="cache-tier__head"><span class="cache-tier__name"><b>Disk</b> <span class="muted" id="cache-disk-label"></span></span><span class="cache-tier__used" id="cache-disk-used"></span><span class="cache-tier__track" aria-hidden="true"><span class="cache-tier__fill" id="cache-disk-fill"></span></span></div>
+                <ul class="cache-group" id="cache-group-disk"></ul>
+              </div>
+            </div>
+            <div class="muted small" id="cache-evictions" hidden></div>
           </div>
-          <div class="bar-row"><span>Experts in VRAM</span><span class="muted" id="slots-text">&ndash;</span></div>
-          <div class="st-progress"><div class="st-progress__bar" id="slots-bar" style="width:0%"></div></div>
-          <div class="bar-row"><span>System RAM</span><span class="muted" id="ram-text">&ndash;</span></div>
-          <div class="st-progress" id="ram-progress"><div class="st-progress__bar" id="ram-bar" style="width:0%"></div></div>
-          <div class="bar-row"><span>GPU temperature</span><span class="muted" id="temp-text">&ndash;</span></div>
-          <div class="st-progress" data-tone="warn"><div class="st-progress__bar" id="temp-bar" style="width:0%"></div></div>
-          <div class="bar-row" id="cache-row" hidden><span>Conversation cache</span><span class="muted" id="cache-text">&ndash;</span></div>
-          <div class="st-progress" id="cache-progress" hidden><div class="st-progress__bar" id="cache-bar" style="width:0%"></div></div>
         </div>
         <div class="st-card req-card">
-          <div class="req-head"><span class="card-title">Recent requests</span>
+          <div class="req-head">
+            <span class="card-title">Recent requests</span>
             <button class="st-btn st-btn--secondary" id="req-all" hidden>Show all</button></div>
           <div class="table-wrap" id="req-wrap">
             <table class="st-table">
-              <thead><tr><th>Time</th><th>Status</th><th class="num">Prompt</th><th class="num">Reused</th><th class="num">Output</th>
-                <th class="num" title="New prompt tokens per second, excluding reused cache tokens (engine prompt time)">Prefill t/s</th><th class="num">Decode t/s</th><th class="num" title="While writing the answer: the share of the experts looked up that were already in VRAM. Experts the GPU read over PCIe (--pcie-frac) are not counted in it; their share of all routed experts is shown after it (+N% PCIe)">VRAM hit rate</th><th class="num">Duration</th></tr></thead>
+              <thead><tr><th>Time</th><th class="num">Prompt</th><th class="num" title="Prompt tokens read this time: the prompt minus what the cache already held">New</th><th class="num">Reused</th><th class="num">Output</th>
+                <th class="num" title="New prompt tokens per second, excluding reused cache tokens (engine prompt time)">Prefill<br>t/s</th><th class="num">Decode<br>t/s</th><th class="num" title="While writing the answer: the share of the experts looked up that were already in VRAM. Experts the GPU read over PCIe (--pcie-frac) are not counted in it; their share of all routed experts is shown after it (+N% PCIe)">VRAM<br>hit rate</th><th class="num">Duration</th></tr></thead>
               <tbody id="req-body"><tr><td colspan="9" class="muted">No requests yet</td></tr></tbody>
             </table>
           </div>
-          <p class="muted req-totals" id="req-totals"></p>
         </div>
       </div>
 

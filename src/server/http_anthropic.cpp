@@ -2,6 +2,7 @@
 #include "http_exchange.hpp"
 
 #include "api.hpp"
+#include "conversation_titles.hpp"
 #include "frontend.hpp"
 
 namespace lamina::http {
@@ -42,6 +43,10 @@ void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
     check_lora(svc, req);   // a "lora" list the adapters do not take (the engine's)
     Cancel& cancel = x.watch_client();
     Prepared p = svc.prepare(messages, tools, kw, max_new, force, &req, &cancel);
+    // the Monitor's Recent Requests row carries the conversation's identity (prepare() gave a request without one
+    // the 8-character id of its first user turn after the instructions), so hovering a row can highlight its cache
+    // pill - as post_openai does
+    if (const auto id = conversation_hash(req); !id.empty() && x.record != nullptr) (*x.record)["conversation"] = id;
     debug_request("anthropic", req, messages, tools, p.max_new, p.thinking, p.ids.size());
     auto produce = [xp, req, p, tools, force](const EventSink& out) {
         Exchange& x = *xp;

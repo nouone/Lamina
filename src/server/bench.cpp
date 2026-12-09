@@ -1526,11 +1526,20 @@ json run_suite(const Target& t, int64_t ctx, const Options& o, const std::functi
 int run(const Target& t, const json& cfg, const Options& o, const std::string& log_file, uint64_t log_from,
         const std::function<bool()>& stopped) {
     const bool started = cfg.is_object();
-    if (!is_lamina(t)) {
-        say_err("No Lamina server answers at " + t.base + ".");
+    if (o.foreign) {
+        // Another program's OpenAI-compatible server (Basalt, llama.cpp, vLLM): the suite's chat requests are
+        // standard; the machine details read from Lamina's own endpoints simply come back empty.
+        if (!get_json(t, "/v1/models", 10)) {
+            say_err("No OpenAI-compatible server answers /v1/models at " + t.base + ".");
+            return 2;
+        }
+        say("Measuring the non-Lamina server at " + t.base + ": the timed chat requests only.");
+    } else if (!is_lamina(t)) {
+        say_err("No Lamina server answers at " + t.base + " (another program's server: add --foreign).");
         return 2;
+    } else if (!started) {
+        say("Using the Lamina server already running at " + t.base + ".");
     }
-    if (!started) say("Using the Lamina server already running at " + t.base + ".");
     const Redactor red = redactor({}, t.key);
     const auto t0 = std::chrono::steady_clock::now();
     const LocalGpus local = local_gpus();
@@ -1559,6 +1568,7 @@ int run(const Target& t, const json& cfg, const Options& o, const std::string& l
                         {"think", opts.think},
                         {"clients", opts.clients},
                         {"long", opts.long_prompt},
+                        {"foreign", opts.foreign},
                         {"started_server", started},
                         {"command", opts.command}}},
                       {"elapsed_s", seconds_since(t0)},

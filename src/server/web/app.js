@@ -7,7 +7,12 @@ const SPRITE = "web/sprite.svg";
 const icon = (name, cls = "st-icon") => `<svg class="${cls}" aria-hidden="true"><use href="${SPRITE}#i-${name}"/></svg>`;
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? "–" : Number(n).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d}));
-const kfmt = (n) => (n == null ? "–" : n >= 1000 ? `${fmt(n / 1000, n >= 10000 ? 0 : 1)}k` : fmt(n));
+// a token count, compact: 950, 12.3k -> 12k, 5,563,865 -> 5.6M, 1.2B (k alone made "5,563,865k")
+const kfmt = (n) => {
+  if (n == null) return "–";
+  const step = (v, unit) => `${fmt(v, v >= 10 ? 0 : 1)}${unit}`;
+  return n >= 1e9 ? step(n / 1e9, "B") : n >= 1e6 ? step(n / 1e6, "M") : n >= 1000 ? step(n / 1000, "k") : fmt(n);
+};
 // a context size: 32768 -> "32K" (powers of two), else like kfmt
 const ctxfmt = (n) => (n && n % 1024 === 0 ? `${fmt(n / 1024)}K` : kfmt(n));
 const gb = (b, d = 1) => (b == null ? "–" : fmt(b / 1073741824, d));   // memory: binary GB, as Windows shows it
@@ -74,10 +79,17 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", (e) => {
 });
 
 let tab = "chat";
+const appHeader = $("app-header");
+const syncHeader = () => document.documentElement.style.setProperty(
+  "--nav-glass-height", `${appHeader.offsetHeight}px`);
+new ResizeObserver(syncHeader).observe(appHeader);
+syncHeader();
 function showTab(name) {
   tab = ["chat", "images", "monitor", "about"].includes(name) ? name : "chat";
   for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
   for (const v of ["chat", "images", "monitor", "about"]) $(`view-${v}`).hidden = v !== tab;
+  $("monitor-header-state").hidden = tab !== "monitor";
+  syncHeader();
   if (tab === "images") $("img-prompt").focus();
   if (location.hash.slice(1) !== tab) history.replaceState(null, "", tab === "chat" ? location.pathname : `#${tab}`);
   if (tab === "chat") $("input").focus();
@@ -115,86 +127,41 @@ async function loadHealth() {
 }
 
 // ------------------------------------------------------------------ Monitor
-const METRICS = [
-  {key: "speed", label: "Speed", icon: "gauge", unit: "t/s", series: "tok_s"},
-  {key: "gpu", label: "GPU load", icon: "gpu", unit: "%", series: "gpu_util", max: 100},
-  {key: "vram", label: "VRAM", icon: "layers", unit: "GB", series: "gpu_mem_used"},
-  {key: "temp", label: "GPU temp", icon: "thermometer", unit: "°C", series: "gpu_temp", tone: "warn"},
-  {key: "power", label: "Power", icon: "bolt", unit: "W", series: "gpu_power"},
-  {key: "pcie", label: "PCIe", icon: "link", unit: "", series: "gpu_pcie_rx_mb", tone: "info"},
-  {key: "cpu", label: "CPU", icon: "cpu", unit: "%", series: "cpu", max: 100},
-  {key: "disk", label: "Disk read", icon: "disk", unit: "MB/s", series: "disk_read_mb", tone: "info"},
-];
-$("metrics").innerHTML = METRICS.map((m) => `
-  <div class="st-card metric-card"><div class="st-metric">
-    <span class="st-metric__label">${icon(m.icon, "st-icon st-icon--sm")}${esc(m.label)}</span>
-    ${m.key === "speed" ? `<div class="speed-values">
-      <div class="speed-prefill"><span class="st-metric__value" id="mv-prefill">-</span><span class="st-metric__sub" id="ms-prefill">Prefill</span></div>
-      <div><span class="st-metric__value" id="mv-speed">-</span><span class="st-metric__sub" id="ms-speed">Decode</span></div>
-    </div>` : `<span class="st-metric__value" id="mv-${m.key}">–</span>
-    <span class="st-metric__sub" id="ms-${m.key}"></span>`}
-    <svg class="st-metric__spark" id="sp-${m.key}" viewBox="0 0 100 32" preserveAspectRatio="none"${m.tone ? ` data-tone="${m.tone}"` : ""}>
-      <path class="area" fill="currentColor" opacity=".12"/><path class="line" fill="none" stroke="currentColor"
-      stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
-      ${m.key === "speed" ? `<g id="sp-prefill" class="speed-prefill"><path class="area" fill="currentColor" opacity=".12"/>
-        <path class="line" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"
-        stroke-linecap="round" vector-effect="non-scaling-stroke"/></g>` : ""}</svg>
-  </div></div>`).join("");
-
-function spark(id, values, max) {
-  const svg = $(id);
-  const v = (values || []).map((x) => (x == null ? 0 : x));
-  if (v.length < 2) { svg.querySelector(".line").setAttribute("d", ""); svg.querySelector(".area").setAttribute("d", ""); return; }
-  const top = Math.max(max || 0, ...v, 1);
-  const pts = v.map((x, i) => [(i / (v.length - 1)) * 100, 30 - (x / top) * 26]);
-  const line = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(2)},${p[1].toFixed(2)}`).join("");
-  svg.querySelector(".line").setAttribute("d", line);
-  svg.querySelector(".area").setAttribute("d", `${line}L100,32L0,32Z`);
-}
-// one colored line per series (the GPU cards' per-card graphs): no fill area, the single-line paths stay cleared
-function sparkLines(id, series, max) {
-  const svg = $(id);
-  svg.querySelectorAll("path:not(.line):not(.area)").forEach((p) => p.remove());   // the 1 s polls must not pile up
-  for (const c of ["line", "area"]) svg.querySelector(`.${c}`).setAttribute("d", "");
-  const each = series.filter((s) => (s.values || []).length > 1);
-  if (!each.length) return;
-  const top = Math.max(max || 0, ...each.flatMap((s) => s.values.map((x) => (x == null ? 0 : x))), 1);
-  for (const s of each) {
-    const v = s.values.map((x) => (x == null ? 0 : x));
-    const d = v.map((x, i) => `${i ? "L" : "M"}${((i / (v.length - 1)) * 100).toFixed(2)},${(30 - (x / top) * 26).toFixed(2)}`).join("");
-    const p = document.createElementNS("http://www.w3.org/2000/svg", "path");
-    p.setAttribute("d", d); p.setAttribute("fill", "none"); p.style.stroke = s.color;   // a style: the color may be a var()
-    p.setAttribute("stroke-width", "1.6"); p.setAttribute("stroke-linejoin", "round"); p.setAttribute("stroke-linecap", "round");
-    p.setAttribute("vector-effect", "non-scaling-stroke");
-    svg.appendChild(p);
-  }
-}
-// the i-th of n cards' color, the legend dot's and its graph lines' (by position, so two cards always differ): the
-// kit's four for a model's own split (at most four cards); past four every card a golden-angle
-// hue from the first one's blue, at least 32 degrees apart up to eight cards
-const gpuColor = (i, n) => (n <= 4 ? `var(--st-gpu-${i + 1})` : `hsl(${(217 + i * 137.508) % 360} 65% 58%)`);
-// the per-GPU split the GPU cards share: the headline goes, the sub slot becomes one line per card (its colored token
-// + the formatter's cells), and the graph one colored line per card. Used for any card count, so one card looks like
-// the first line of a multi-card split
-function splitCard(key, gpus, h, {series, line, max, cols}) {
-  $(`mv-${key}`).style.display = "none";
-  const sub = $(`ms-${key}`);
-  sub.classList.add("gpu-lines");
-  sub.classList.toggle("gpu-lines--3", cols === 3);
-  // the first cell is a colored dot (the same color as the legend and the graph line) + a muted "GPU N"; the value
-  // cells come from the card's own formatter and are the marquee, right-aligned. No card readable (no GPU, NVML
-  // down): one dash line keeps the card's shape
-  const rows = gpus.length ? gpus : [{}];
-  sub.innerHTML = rows.map((g, i) => `<span class="gpu-lines__k"><span class="gpu-dot" style="background:${gpuColor(i, rows.length)}"></span>GPU ${g.index != null ? esc(g.index) : "–"}</span>${line(g)}`).join("");
-  sparkLines(`sp-${key}`, rows.map((g, i) => ({values: h[`${series}_g${g.index}`], color: gpuColor(i, rows.length)})), max);
-}
-function setMetric(key, value, unit, sub) {
-  $(`mv-${key}`).innerHTML = value == null ? "–" : `${esc(value)}${unit ? `<small>${esc(unit)}</small>` : ""}`;
-  $(`ms-${key}`).textContent = sub || "";
-}
-
 let lastMetrics = null, metricsFailures = 0, keyWarned = false, mcpTick = 0;
-let reqShowAll = false;   // the Monitor's request table: the last 12, or every one the server keeps (issue #35)
+let reqShowAll = false;
+// the conversation under the pointer, in the requests table or the cache list: both lists mark it, and keep
+// marking it across the once-a-second re-render (a class set on the old elements would be gone a second later)
+let hotConv = "";
+let renaming = "";   // the conversation whose name is being edited in the cache list
+// one conversation, two spellings: a request carries its full hash, the cache card its short pill id (the
+// hash's first characters, as /api/cache-delete matches them); so a prefix either way is the same conversation
+const sameConv = (a, b) => a !== "" && b !== "" && (a.startsWith(b) || b.startsWith(a));
+function markHot() {
+  for (const li of $("cache-hashes").querySelectorAll("li[data-conversation]"))
+    li.classList.toggle("pill-hot", sameConv(hotConv, li.dataset.conversation));
+  for (const tr of $("req-body").querySelectorAll("tr[data-conversation]"))
+    tr.classList.toggle("req-hot", sameConv(hotConv, tr.dataset.conversation));
+}
+let monitorUptime = "";   // "2h 12m", from the totals: the idle pill shows it
+// a request that read most of a long prompt again. Under the cache's minimum (--conversation-cache-min-tokens,
+// on the CACHE line) the conversation is kept out on purpose: that is "not kept", not a miss
+let cacheMin = null;
+// the cache list's tier marks: a chip (VRAM), a RAM stick, a disk, drawn in the tier's color by CSS
+const TIER_ICON = {
+  gpu: '<svg class="cache-icon cache-icon--gpu" viewBox="0 0 24 24"><rect opacity="0.12" x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/></svg>',
+  ram: '<svg class="cache-icon cache-icon--ram" viewBox="0 0 24 24"><path opacity="0.12" d="M2 8C2 6.895 2.895 6 4 6H20C21.105 6 22 6.895 22 8V15H2V8Z" fill="currentColor"></path><path d="M2 8C2 6.895 2.895 6 4 6H20C21.105 6 22 6.895 22 8V15H2V8Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 9.5V11.5M10 9.5V11.5M14 9.5V11.5M18 9.5V11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M4 15V18M8 15V18M12 15V18M16 15V18M20 15V18" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>',
+  disk: '<svg class="cache-icon cache-icon--disk" viewBox="0 0 24 24"><path opacity="0.12" d="M2 9C2 7.343 3.343 6 5 6H19C20.657 6 22 7.343 22 9V15C22 16.657 20.657 18 19 18H5C3.343 18 2 16.657 2 15V9Z" fill="currentColor"></path><path d="M2 9C2 7.343 3.343 6 5 6H19C20.657 6 22 7.343 22 9V15C22 16.657 20.657 18 19 18H5C3.343 18 2 16.657 2 15V9Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M6 12H12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path><path d="M17.5 12H17.51" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path></svg>',
+};
+const rereadMost = (r) => r.prompt_tokens >= 4096 && (r.reused || 0) / r.prompt_tokens < 0.5;
+// what decided it is the conversation's length when it was last left: its previous request's prompt and answer
+// (requests come newest first); with no earlier request of it in the list, this prompt's length
+const belowCacheMin = (r, i, list) => {
+  if (cacheMin == null) return false;
+  const prev = r.conversation && list ? list.slice(i + 1).find((x) => x.conversation && sameConv(x.conversation, r.conversation)) : null;
+  const size = prev ? (prev.prompt_tokens || 0) + (prev.output_tokens || 0) : r.prompt_tokens;
+  return size < cacheMin;
+};
+const cacheMiss = (r, i, list) => rereadMost(r) && !belowCacheMin(r, i, list);
 async function poll() {
   try {
     const r = await fetch(reqShowAll ? "metrics?requests=all" : "metrics", {headers: headers()});
@@ -216,12 +183,12 @@ async function poll() {
 }
 
 function setPill(state, text) {
-  $("pill").dataset.state = state === "error" ? "queued" : state;
+  $("pill").dataset.state = state;
   $("pill-text").textContent = text;
 }
 
 function render(m) {
-  const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {}, h = m.history || {};
+  const live = m.live || {}, hw = m.hardware || {}, st = m.hardware_static || {}, eng = m.engine || {};
   const last = (m.requests || [])[0];
   // the header pill
   if (live.state === "reading") {
@@ -229,138 +196,286 @@ function render(m) {
     setPill("reading", pct != null ? `Reading prompt · ${pct}%` : "Reading prompt");
   } else if (live.state === "generating") {
     setPill("generating", `Generating · ${fmt(live.tok_s, 1)} tok/s`);
+  } else if (live.state === "error") {
+    setPill("error", "Error");
   } else {
-    setPill("idle", "Idle");
+    setPill("idle", monitorUptime ? `Idle · up ${monitorUptime}` : "Idle");
   }
-  if (live.queued > 0) setPill("queued", `${live.queued} queued`);
-  if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
+  if (live.state !== "error" && live.queued > 0) setPill("queued", `${live.queued} queued`);
+  if (tab === "monitor") renderMonitor(live, hw, st, eng, last, m.requests || [], m.totals, m.requests_kept, m.time);
   if (tab === "about") renderAbout(eng, hw, st);
 }
 
-function renderTotals(t) {
-  if (!t || !t.requests) return "";
-  const since = new Date(t.since * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit"});
-  const read = t.prompt_tokens - t.reused;
-  const pSpeed = t.prompt_ms > 0 && read > 0 ? ` at ${fmt(read / (t.prompt_ms / 1000))} tok/s` : "";
-  const oSpeed = t.decode_ms > 0 && t.output_tokens > 0 ? ` at ${fmt(t.output_tokens / (t.decode_ms / 1000), 1)} tok/s` : "";
-  return `Since ${since}: ${fmt(t.requests)} requests · ${fmt(read)} prompt tokens read${pSpeed} (${fmt(t.reused)} reused) · ` +
-         `${fmt(t.output_tokens)} written${oSpeed}`;
+function memoryReading(used, total, decimals = 1) {
+  if (used == null && total == null) return "–";
+  return total == null ? gb(used, decimals) + " GB" : gb(used, decimals) + " / " + gb(total, 0) + " GB";
 }
-function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
-  // model state
-  const on = live.queued > 0 ? "queued" : live.state;
-  for (const b of document.querySelectorAll("#state-badges .st-badge")) b.classList.toggle("on", b.dataset.s === on || b.dataset.s === live.state);
-  const prog = $("state-progress");
-  let label = "Waiting for a request", detail = "", pct = 0;
-  if (live.state === "reading") {
-    label = "Reading prompt";
-    prog.dataset.tone = "info";
-    if (live.prompt_total) {
-      pct = (100 * live.prompt_read) / live.prompt_total;
-      detail = `${fmt(live.prompt_read)} / ${fmt(live.prompt_total)} tokens · ${fmt(pct)}%`;
-    } else {
-      detail = `${fmt(live.prompt_tokens)} tokens`;
-    }
-  } else if (live.state === "generating") {
-    label = live.phase ? live.phase[0].toUpperCase() + live.phase.slice(1) : "Generating";
-    delete prog.dataset.tone;
-    pct = live.max_tokens ? Math.min(100, (100 * live.generated) / live.max_tokens) : 0;
-    detail = `${fmt(live.generated)} tokens · ${fmt(live.tok_s, 1)} tok/s`;
-  } else if (last) {
-    delete prog.dataset.tone;
-    detail = `last: ${fmt(last.output_tokens)} tokens${last.decode_tok_s ? ` at ${fmt(last.decode_tok_s, 1)} tok/s` : ""}`;
-  }
-  $("state-label").textContent = label;
-  $("state-detail").textContent = detail;
-  $("state-bar").style.width = `${pct}%`;
 
-  // the eight cards
-  const speed = live.state === "generating" ? live.tok_s : last ? last.decode_tok_s : null;
-  setMetric("speed", speed == null ? null : fmt(speed, 1), "t/s",
-            live.state === "generating" ? "Decode now" : last ? "Decode last request" : "Decode");
-  const prefill = live.state !== "idle" ? live.prefill_tok_s_mean
-                : last && last.prompt_ms > 0 ? Math.max(0, last.prompt_tokens - (last.reused || 0)) / (last.prompt_ms / 1000) : null;
-  setMetric("prefill", prefill == null ? null : fmt(prefill), "t/s",
-            live.state === "reading" ? "Prefill now" : live.state === "generating" ? "Prefill this request" : last ? "Prefill last request" : "Prefill");
-  spark("sp-speed", h.tok_s);
-  spark("sp-prefill", h.prefill_tok_s_mean);
-  // the GPU cards always draw one line per card, so a single card looks like the first line of a multi-card split; the
-  // cards by NVML index (nvidia-smi's numbers), not in the server's order (the engine's own card first)
+function withUnit(value, unit, decimals = 0) {
+  return Number.isFinite(value) ? fmt(value, decimals) + unit : "–";
+}
+
+function diskRate(value) {
+  return value >= 1000 ? withUnit(value / 1024, " GB/s", 2) : withUnit(value, " MB/s", 1);
+}
+
+// a figure for the hardware card: the number in ink, its unit muted and smaller in the text face, so a row of
+// figures reads as numbers first (a mono "GB" or "MB/s" at full weight made the row hard to scan)
+function figure(value, unit, decimals = 0) {
+  return Number.isFinite(value) ? esc(fmt(value, decimals)) + '<span class="u">' + esc(unit) + '</span>' : "–";
+}
+function rateFigure(mb) {
+  return !Number.isFinite(mb) ? "–" : mb >= 1000 ? figure(mb / 1024, "GB/s", 2) : figure(mb, "MB/s", 1);
+}
+function memoryFigure(used, total, decimals = 1) {
+  if (!Number.isFinite(used)) return "–";
+  const share = total > 0 ? " · " + fmt(100 * used / total) + "%" : "";
+  return esc(gb(used, decimals)) + '<span class="u">' + (total > 0 ? "/ " + esc(gb(total, 0)) + " GB" : "GB") + esc(share) + '</span>';
+}
+
+function renderHardware(hw, st) {
+  $("hardware-cpu").innerHTML = figure(hw.cpu, "%");
+  $("hardware-cpu").title = [st.cpu_name, st.cores && fmt(st.cores) + " cores",
+    st.threads && fmt(st.threads) + " threads"].filter(Boolean).join(" · ");
+  $("hardware-ram").innerHTML = memoryFigure(hw.ram_used, hw.ram_total, 0);
+  $("hardware-disk").innerHTML = rateFigure(hw.disk_read_mb);
+  $("hardware-disk").title = "Read " + diskRate(hw.disk_read_mb) + " · Write " + diskRate(hw.disk_write_mb);
+
   const gpus = [...(hw.gpus || [])].sort((a, b) => a.index - b.index);
-  // the legend above the grid: what each GPU 0/1 is, shown whenever there is a card to name (a single card gets one entry)
-  const legend = $("gpu-legend");
-  legend.hidden = gpus.length === 0;
-  legend.innerHTML = gpus.map((g, i) =>
-    `<span class="gpu-legend__item"><span class="gpu-dot" style="background:${gpuColor(i, gpus.length)}"></span>GPU ${esc(g.index)}` +
-    (g.name ? ` <span class="muted">${esc(shortGpu(g.name))}</span>` : "") + `</span>`).join("");
-  const num = (v) => (v == null ? "–" : fmt(v, v < 10 ? 1 : 0));
-  // load, vram, temp, power and PCIe: one line per card, on a shared scale so the cards read against each other
-  splitCard("gpu", gpus, h, {series: "gpu_util", max: 100, line: (g) => `<span class="gpu-lines__v">${g.util == null ? "–" : `${fmt(g.util)}<span class="u">%</span>`}</span>`});
-  // each card's used memory of its own total; the graph on a shared scale (the widest card's total), so the lines are
-  // comparable
-  splitCard("vram", gpus, h, {series: "gpu_mem_used", max: Math.max(0, ...gpus.map((g) => (g.mem_total == null ? 0 : g.mem_total))),
-    line: (g) => `<span class="gpu-lines__v">${g.mem_used == null ? "–" : `${gb(g.mem_used)}<span class="u">${g.mem_total ? `/ ${gb(g.mem_total, 0)} ` : ""}GB</span>`}</span>`});
-  splitCard("temp", gpus, h, {series: "gpu_temp", max: 90, line: (g) => `<span class="gpu-lines__v">${g.temp == null ? "–" : `${fmt(g.temp)}<span class="u">°C</span>`}</span>`});
-  splitCard("power", gpus, h, {series: "gpu_power", line: (g) => `<span class="gpu-lines__v"${g.power_limit == null ? "" : ` title="Power limit: ${fmt(g.power_limit)} W"`}>${num(g.power)}${g.power == null ? "" : `<span class="u">W</span>`}</span>`});
-  // the middle column is the card's link capability: the only row with three columns, the one a narrow card cuts
-  // (its whole text in the tooltip); the rate in GB/s, the natural unit for a link
-  splitCard("pcie", gpus, h, {series: "gpu_pcie_rx_mb", cols: 3, line: (g) => {
-    const gen = g.pcie_gen_max ?? g.pcie_gen;
-    const v = g.pcie_rx_mb;
-    const link = `${gen ? `Gen${gen}` : "–"} x${g.pcie_width ?? "–"}`;
-    return `<span class="gpu-lines__gen" title="${link}">${link}</span>` +
-           `<span class="gpu-lines__v" title="Rx: data received by the GPU (host to GPU)">${v == null ? "–" : `${fmt(v / 1024, 1)}<span class="u">GB/s</span>`}</span>`;
-  }});
-  setMetric("cpu", hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : "");
-  spark("sp-cpu", h.cpu, 100);
-  if (hw.disk_read_mb == null) {
-    setMetric("disk", null, "", "");
-  } else {
-    const big = hw.disk_read_mb >= 1000;
-    setMetric("disk", big ? fmt(hw.disk_read_mb / 1024, 2) : fmt(hw.disk_read_mb, hw.disk_read_mb < 10 ? 1 : 0), big ? "GB/s" : "MB/s",
-              hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`);
+  // each GPU row names its card, so no color key: VRAM is text (bars sat at 95% all day and said nothing)
+  const gpuFacts = (g) => {
+    const link = [g.pcie_gen && "Gen" + fmt(g.pcie_gen), g.pcie_width && "×" + fmt(g.pcie_width)].filter(Boolean).join(" ");
+    const rx = g.pcie_rx_mb == null ? "" : diskRate(g.pcie_rx_mb) + " Rx";
+    return {
+      name: esc(shortGpu(g.name) || "–"),
+      memory: memoryFigure(g.mem_used, g.mem_total),
+      link: esc(link || "–"), rx: esc(rx || "–"), pcie: esc([link, rx].filter(Boolean).join(" · ") || "–"),
+      // load moves (VRAM sits near full all day): a short bar and the figure, both in the card's color
+      load: Number.isFinite(g.util) ? '<span class="gpu-load"><span class="gpu-load__track"><span class="gpu-load__fill" style="width:' +
+        Math.min(100, Math.max(0, g.util)) + '%"></span></span><span class="gpu-load__pct">' + figure(g.util, "%") + '</span></span>' : "–",
+    };
+  };
+  $("gpu-body").innerHTML = gpus.map((g) => {
+    const f = gpuFacts(g);
+    return '<tr style="--gpu-color: var(--st-gpu-' + ((g.index % 4) + 1) + ')"><td><span class="gpu-ident"><span class="gpu-name"><span class="gpu-dot"></span><span class="gpu-model">' + f.name + '</span></span>' +
+      '<span class="gpu-sub">' + f.pcie + '</span></span></td>' +
+      '<td><span class="hardware-memory">' + f.memory + '</span></td>' +
+      '<td class="gpu-load-cell">' + f.load + '</td><td class="num">' + figure(g.temp, "°C") + '</td>' +
+      '<td class="num">' + figure(g.power, "W") + '</td><td class="num pcie">' + f.link + '</td><td class="num pcie">' + rateFigure(g.pcie_rx_mb) + '</td></tr>';
+  }).join("") || '<tr><td colspan="7" class="muted">GPU telemetry unavailable</td></tr>';
+  $("hardware-power").innerHTML = figure(hw.gpu_power, "W");
+
+  // the narrow-container mini-cards mirror the same telemetry; the container query picks which one shows
+  $("gpu-cards").innerHTML = gpus.map((g) => {
+    const f = gpuFacts(g);
+    return '<div class="gpu-card" style="--gpu-color: var(--st-gpu-' + ((g.index % 4) + 1) + ')">' +
+      '<div class="gpu-card__head"><span class="gpu-name"><span class="gpu-dot"></span><span class="gpu-model">' + f.name + '</span></span>' +
+      '<span class="gpu-card__nums"><span>' + figure(g.temp, "°C") + '</span><span>' + figure(g.power, "W") + '</span></span></div>' +
+      '<div class="gpu-card__row"><span class="hw-label">VRAM</span><span class="gpu-card__val">' + f.memory + '</span></div>' +
+      '<div class="gpu-card__row"><span class="gpu-card__muted">' + f.pcie + '</span>' +
+      '<span class="gpu-card__nums"><span class="hw-label">Load</span> ' + f.load + '</span></div>' +
+      '</div>';
+  }).join("") || '<div class="gpu-card muted">GPU telemetry unavailable</div>';
+}
+
+// Prefill's caption: the latest request that actually read something (1,024+ new tokens): a rate measured on a
+// cached turn's few dozen tokens is mostly overhead, so those are skipped rather than shown
+function lastLongRead(requests) {
+  for (const r of requests || []) {
+    const fresh = Math.max(0, (r.prompt_tokens || 0) - (r.reused || 0));
+    if (fresh >= 1024 && r.prompt_ms > 0) return `Last read ${fmt(fresh * 1000 / r.prompt_ms)} (${fmt(fresh)} new)`;
   }
-  spark("sp-disk", h.disk_read_mb);
+  return "No long reads yet";
+}
 
-  // context fill: the running request, else the last one
+function renderModelSummary(live, eng, last, totals, now, misses, requests) {
+  const model = String(eng.model || health.model || "Model");
+  // Lamina model IDs can carry a weight quantization suffix. File names and KV types
+  // do not establish the execution precision of the model's kernels.
+  const quant = model.match(/[-_](?<quant>(?:UD[-_])?I?Q[1-8](?:[-_](?:K|KS|KL|XS|XXS|XL|S|M|L|NL|0|1))*)(?:[-_](?:BF16|FP16|FP32|F16|F32))?$/i);
+  $("monitor-model").textContent = quant ? model.slice(0, quant.index).split(/([ .-])/).map((word) =>
+    /^[a-z0-9]{1,4}$/i.test(word) ? word.toUpperCase() : word.charAt(0).toUpperCase() + word.slice(1)
+  ).join("") : model;
+  $("monitor-quant").textContent = quant ? quant.groups.quant.toUpperCase().replace(/[-_]/g, "_").replace(/^UD_/, "UD-") : "";
+  $("monitor-quant").hidden = !quant;
+  // context size and KV type: two facts, value in ink, label muted (they define how the model runs)
+  $("monitor-model-info").innerHTML = [
+    eng.max_context > 0 && '<span>Context <b class="num">' + esc(fmt(eng.max_context)) + '</b></span>',
+    eng.kv && '<span>KV <b class="num">' + esc(eng.kv) + '</b></span>',
+  ].filter(Boolean).join("");
+
+  // the status bar stays visible: it reads as the model's thinking state while a request runs
+  // and falls back to a calm idle line between requests (nothing hidden)
+  const reading = live.state === "reading", generating = live.state === "generating";
+  const active = reading || generating;
+  const prog = $("state-progress");
+  const used = reading ? live.prompt_read : live.generated;
+  const limit = reading ? live.prompt_total : live.max_tokens;
+  const pct = limit > 0 && Number.isFinite(used) ? Math.min(100, Math.max(0, 100 * used / limit)) : null;
+  prog.dataset.tone = reading ? "info" : "";
+  // reading a prompt has a real total: a filling bar. Writing has none worth drawing (its limit is max_tokens,
+  // often the rest of the context, so the fill stayed a sliver): a segment that flows across instead, to say
+  // the model is working. Idle hides the track.
+  prog.dataset.mode = generating ? "flow" : "";
+  if (reading && pct != null) prog.setAttribute("aria-valuenow", Math.round(pct));
+  else prog.removeAttribute("aria-valuenow");
+  $("state-bar").style.width = reading && pct != null ? pct + "%" : "";
+  $("state-label").textContent = reading ? "Reading prompt" : generating ? (live.phase ? live.phase.charAt(0).toUpperCase() + live.phase.slice(1) : "Generating") : "Idle";
+  $("state-detail").textContent = active
+    ? (reading && pct != null ? fmt(used) + " / " + fmt(limit) + " tokens"
+      : [withUnit(used ?? live.prompt_tokens, " tokens"), generating && withUnit(live.tok_s, " tok/s", 1)]
+        .filter(Boolean).join(" · "))
+    : live.state === "error" ? "Last request failed" : "Ready for the next request";
+
+  const t = totals || {};
+  const prompt = t.prompt_tokens, reused = t.reused;
+  const read = prompt - reused;
+  const rate = (tokens, ms) => ms > 0 && tokens > 0 ? tokens * 1000 / ms : null;
+  const elapsed = Number.isFinite(t.since)
+    ? Math.max(0, Math.floor((Number.isFinite(now) ? now : Date.now() / 1000) - t.since)) : null;
+  const uptime = elapsed == null ? "" : elapsed < 60 ? elapsed + "s uptime"
+    : [Math.floor(elapsed / 86400) && Math.floor(elapsed / 86400) + "d",
+       Math.floor(elapsed / 3600) % 24 && Math.floor(elapsed / 3600) % 24 + "h",
+       Math.floor(elapsed / 60) % 60 + "m"].filter(Boolean).join(" ") + " uptime";
+  // the average leads (a cached prompt's few new tokens make the last prefill rate noise); the last or live
+  // request's rate sits under it, its new-token count beside it so a low figure explains itself
+  // "Now" only for the phase that is running (prefill while reading, decode while generating); the other shows
+  // the last finished request's rate; a live rate that has not started yet (0) shows nothing
+  const latest = (value, live, decimals) => !Number.isFinite(value) || (live && !(value > 0)) ? ""
+    : (live ? "Now " : "Last ") + fmt(value, decimals);
+  const stats = [
+    ["Prefill · avg", withUnit(rate(read, t.prompt_ms), " tok/s"),
+      reading ? latest(live.prefill_tok_s_mean, true, 0)
+        : lastLongRead(requests),
+      Number.isFinite(read) ? fmt(read) + " prompt tokens read" : ""],
+    ["Decode · avg", withUnit(rate(t.output_tokens, t.decode_ms), " tok/s", 1),
+      generating ? latest(live.tok_s, true, 1) : latest(last?.decode_tok_s, false, 1), withUnit(t.output_tokens, " output tokens")],
+    ["Cache reuse", prompt > 0 ? withUnit(100 * reused / prompt, "%", 1) : "–",
+      Number.isFinite(reused) && prompt > 0 ? kfmt(reused) + " of " + kfmt(prompt) + " tokens" : "", withUnit(reused, " tokens reused")],
+    // its caption: what the model wrote, unless something needs attention (then the cache misses, in orange)
+    ["Requests", fmt(t.requests), misses ? fmt(misses) + (misses === 1 ? " cache miss" : " cache misses")
+      : Number.isFinite(t.output_tokens) ? kfmt(t.output_tokens) + " tokens generated" : "",
+      Number.isFinite(t.since) ? "Since " + new Date(t.since * 1000).toLocaleString() : ""],
+  ];
+  monitorUptime = uptime.replace(/ uptime$/, "");
+  // no sparklines: stretched to fill their box, small steady changes read as big swings (Dec 2026 review);
+  // the color stays in the figures instead (prefill blue, decode green, reuse violet)
+  $("req-totals").innerHTML = stats.map(([label, value, detail, title]) =>
+    '<div class="req-total" title="' + esc(title) + '"><dt>' + esc(label) + '</dt><dd>' +
+    // the figure in the mono face, its unit in the text face and smaller (the mono "tok/s" crowded the columns)
+    esc(String(value).replace(/ [^ ]+$/, "")) + (/ [^ ]+$/.test(value) ? '<span class="req-unit">' + esc(String(value).match(/ ([^ ]+)$/)[1]) + '</span>' : "") +
+    (detail ? '<small class="' + (/cache miss/.test(detail) ? "req-flag--warn" : "muted") + '">' + esc(detail) + '</small>' : '') + '</dd></div>').join("");
+}
+
+function renderMonitor(live, hw, st, eng, last, requests, totals, kept, now) {
+  const minTokens = live.cache?.min_tokens;   // before the counts below use it
+  cacheMin = Number.isFinite(minTokens) && minTokens > 0 ? minTokens : null;
+  renderModelSummary(live, eng, last, totals, now, requests.filter(cacheMiss).length, requests);
+  renderHardware(hw, st);
   const ctx = eng.max_context || 0;
-  let used = 0;
-  if (live.state !== "idle") used = (live.prompt_tokens || 0) + (live.generated || 0);
-  else if (last) used = (last.prompt_tokens || 0) + (last.output_tokens || 0);
-  const frac = ctx ? Math.min(1, used / ctx) : 0;
-  $("ctx-fill").setAttribute("stroke-dasharray", `${(235.6 * frac).toFixed(1)} 314.2`);
-  $("ctx-fill").style.opacity = 235.6 * frac >= 3 ? "1" : "0";         // a near-zero arc would draw just its round cap
-  $("ctx-pct").textContent = `${Math.round(frac * 100)}%`;
-  $("ctx-sub").textContent = ctx ? `${kfmt(used)} / ${ctxfmt(ctx)}` : "–";
-  const cacheBytes = (eng.expert_cache_mib || 0) * 1048576;
-  $("slots-text").textContent = eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(cacheBytes)} GB` : "–";
-  $("slots-bar").style.width = hw.gpu_mem_total ? `${Math.min(100, (100 * cacheBytes) / hw.gpu_mem_total)}%` : "0%";
-  $("ram-text").textContent = hw.ram_total ? `${gb(hw.ram_used)} / ${gb(hw.ram_total, 0)} GB` : "–";
-  const ramPct = hw.ram_total ? (100 * hw.ram_used) / hw.ram_total : 0;
-  $("ram-bar").style.width = `${ramPct}%`;
-  if (ramPct > 92) $("ram-progress").dataset.tone = "danger"; else delete $("ram-progress").dataset.tone;
-  $("temp-text").textContent = hw.gpu_temp == null ? "–" : `${fmt(hw.gpu_temp)} °C`;
-  $("temp-bar").style.width = hw.gpu_temp == null ? "0%" : `${Math.min(100, hw.gpu_temp)}%`;
-
-  // the prompt cache: the conversations parked in RAM against its budget, and those on its disk tier (the engine's
-  // CACHE line; none: no card)
-  const c = live.cache, cacheRow = $("cache-row"), cacheProg = $("cache-progress");
-  cacheRow.hidden = cacheProg.hidden = c == null;
-  if (c) {
-    const onDisk = c.disk_budget > 0;
-    $("cache-text").textContent = `${fmt(c.parked)}${c.slots ? `/${fmt(c.slots)}` : ""} parked · ${fmt(c.active)} active · ` +
-      `${gb(c.parked_bytes)} GB` + (onDisk ? ` · ${fmt(c.disk)} on disk, ${gb(c.disk_bytes)} GB` : "") +
-      (c.evictions > 0 ? ` · ${fmt(c.evictions)} eviction${c.evictions === 1 ? "" : "s"}` : "");
-    $("cache-text").title = `parked: conversations kept ${onDisk ? "in RAM or on disk" : "in RAM"}, each continuing where it ` +
-      `was at its next request; ` +
-      (c.sessions > 1 ? `active: the ones in the engine's ${fmt(c.sessions)} sessions, one for each request running at once `
-                      : `active: the one in the engine's session `) + `(${fmt(c.live)} cells, ${fmt(c.checkpoints)} checkpoints). ` +
-      `The parked ones take ${gb(c.parked_bytes)} of ${gb(c.parked_budget, 0)} GB of RAM` +
-      (c.slots ? `, at most ${fmt(c.slots)} of them there` : "") +
-      (onDisk ? `; ${fmt(c.disk)} of them are in files of ${gb(c.disk_bytes)} of ${gb(c.disk_budget, 0)} GB` : "") +
-      `; ${fmt(c.evictions)} evicted to make room`;
-    $("cache-bar").style.width = c.parked_budget ? `${Math.min(100, (100 * c.parked_bytes) / c.parked_budget)}%` : "0%";
-    if (c.evictions > 0) cacheProg.dataset.tone = "warn"; else delete cacheProg.dataset.tone;   // a conversation lost its cache
+  function cacheGauge(id, used, total) {   // a tier bar: its fill's width
+    const fraction = total > 0 ? Math.min(1, Math.max(0, used / total)) : 0;
+    $(`${id}-fill`).style.width = `${(100 * fraction).toFixed(1)}%`;
+  }
+  const c = live.cache || {};
+  $("cache-card").hidden = !live.cache && !ctx;
+  if (live.cache || ctx) {
+    const ram = c.parked_budget > 0, disk = c.disk_budget > 0;
+    const mode = ram && disk ? "Hybrid" : disk ? "NVMe-only" : ram ? "RAM only" : "Live only";
+    $("cache-mode").textContent = `· ${mode}${ram && disk ? " mode" : ""}`;
+    // while a request runs the engine's CACHE line (sent only between requests) lags: the live figures lead
+    const working = live.state === "reading" || live.state === "generating";
+    const running = live.state === "reading" ? (live.prompt_read || 0) : (live.prompt_tokens || 0) + (live.generated || 0);
+    const active = working ? Math.max(running, live.state === "reading" ? 0 : c.live || 0) : c.live ?? 0;
+    const capacity = c.sessions > 1 ? 0 : ctx;
+    cacheGauge("ctx", active, capacity);
+    // the VRAM tier pulses while the model works (reading the prompt or writing)
+    document.querySelector('.cache-tier[data-tier="gpu"]').classList.toggle("is-busy",
+      live.state === "reading" || live.state === "generating");
+    // the figure that moves in ink and bold, the capacity muted after it (as the hardware card's figures)
+    $("cache-active").innerHTML = `<b>${esc(kfmt(active))}</b>` + (capacity ? `<span class="u">/ ${esc(ctxfmt(capacity))}</span>` : "");
+    $("cache-active").title = capacity ? `${fmt(active)} of ${fmt(capacity)} tokens` : `${fmt(active)} tokens`;
+    $("cache-ram-tier").hidden = !ram;
+    if (ram) {
+      const ramIds = c.ram_ids || [];
+      const ramChats = new Set(ramIds).size;
+      const ramEntries = Math.max(0, c.parked - c.disk);
+      cacheGauge("cache-ram", c.parked_bytes, c.parked_budget);
+      $("cache-ram-label").innerHTML = `· <b>${fmt(ramChats)}</b> ${ramChats === 1 ? "chat" : "chats"}${ramIds.length < ramEntries ? " shown" : ""}`;
+      $("cache-ram-used").innerHTML = `<b>${esc(gb(c.parked_bytes))}</b><span class="u">/ ${esc(gb(c.parked_budget, 0))} GiB</span>`;
+    }
+    $("cache-disk-tier").hidden = !disk;
+    if (disk) {
+      const spillCount = (c.spill_ids || []).length;
+      const spillBytes = c.spill_bytes || 0;
+      const spillCap = c.spill_cap || 0;
+      const totalParked = c.disk + spillCount;
+      const totalBytes = c.disk_bytes + spillBytes;
+      cacheGauge("cache-disk", totalBytes, spillCap || c.disk_budget);
+      $("cache-disk-label").innerHTML = `· <b>${fmt(totalParked)}</b> ${totalParked === 1 ? "chat" : "chats"}`;
+      $("cache-disk-used").innerHTML = `<b>${esc(gb(totalBytes))}</b><span class="u">/ ${esc(gb(spillCap || c.disk_budget, 0))} GiB</span>`;
+    }
+    // Insert GPU first so it remains the primary tier whenever the conversation is live. While a request runs,
+    // its conversation (live.conversation) is the one in VRAM, ahead of the next CACHE line saying so; the chat
+    // that was there keeps only its other tiers.
+    // When the engine holds context in VRAM but names no chat for it (its gpu_ids can be empty), the latest
+    // request's conversation is the one there.
+    const latestConv = !(c.gpu_ids || []).length && (c.live || 0) > 0 ? (requests[0]?.conversation || "") : "";
+    const liveConv = working && live.conversation ? live.conversation : latestConv;
+    const locations = new Map();
+    if (liveConv) locations.set(liveConv, new Set(["GPU"]));
+    // spill_ids: the persistent tier's on-disk snapshots, each its own pill with the disk icon
+    for (const [tier, ids] of [["GPU", c.gpu_ids], ["RAM", c.ram_ids], ["Disk", c.disk_ids], ["Disk", c.spill_ids]]) {
+      for (const id of ids || []) {
+        if (liveConv && tier === "GPU" && !sameConv(id, liveConv)) continue;   // replaced by the running request
+        const key = liveConv && sameConv(id, liveConv) ? liveConv : id;
+        if (!locations.has(key)) locations.set(key, new Set());
+        locations.get(key).add(tier);
+      }
+    }
+    const omitted = (c.parked || 0) - ((c.ram_ids || []).length + (c.disk_ids || []).length);
+    // each chat is listed once, under the fastest tier holding it (GPU, then RAM, then disk); the tooltip
+    // names every tier it is on. Left alone while a chat is being renamed (the rebuild would take the input).
+    if (!renaming) {
+      const groups = {GPU: [], RAM: [], Disk: []};
+      // when each saved chat was last used (the engine's spill_used: id -> unix seconds), shown as "4m" / "3d";
+      // a chat with no saved copy yet has no age
+      const usedAt = c.spill_used || {};
+      const clock = Number.isFinite(now) ? now : Date.now() / 1000;
+      const ago = (at) => {
+        const s = Math.max(0, clock - at);
+        return s < 60 ? "<1m" : s < 3600 ? `${Math.floor(s / 60)}m` : s < 86400 ? `${Math.floor(s / 3600)}h` : `${Math.floor(s / 86400)}d`;
+      };
+      const rows = [...locations].map(([id, tiers]) => ({id, tiers, tier: tiers.values().next().value, at: usedAt[id]}));
+      rows.sort((a, b) => (b.at || 0) - (a.at || 0));   // newest first within each tier (the stale ones last)
+      for (const {id, tiers, tier, at} of rows) {
+        const title = c.titles?.[id];
+        const label = title || id.slice(0, 8);
+        const age = tier === "GPU" ? "" : Number.isFinite(at) ? ago(at) : "";   // the VRAM chat needs none: it is the live one
+        const when = Number.isFinite(at) ? ` · last used ${new Date(at * 1000).toLocaleString()}` : "";
+        groups[tier].push(`<li${evictArmed === id ? ' class="is-armed"' : ""} data-location="${tier.toLowerCase()}" data-conversation="${esc(id)}" title="${esc(label)} · ${esc(id)} · ${[...tiers].join(" · ")}${esc(when)} · double-click to rename">` +
+          // the tier's icon; a chat listed under VRAM or RAM that also has a copy on disk gets a disk icon beside
+          // it (the Disk count includes it); both sit in a fixed slot so the names stay aligned
+          `<span class="cache-dots" aria-hidden="true">` +
+          (tier === "Disk" ? TIER_ICON.disk : (tiers.has("Disk") ? TIER_ICON.disk : "") + TIER_ICON[tier.toLowerCase()]) + `</span>` +
+          (title ? `<span class="cache-pill-title">${esc(title)}</span>` : `<code>${esc(label)}</code>`) +
+          `<button class="cache-pill-rename-btn" data-rename="${esc(id)}" aria-label="Rename ${esc(label)}" title="Rename">` +
+          `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="M13.5 6.5l4 4"/></svg></button>` +
+          (evictArmed === id
+            ? `<button class="cache-pill-evict is-armed" data-evict="${esc(id)}" data-label="${esc(label)}" aria-label="Confirm: evict ${esc(label)} for good">Confirm?</button>`
+            : `<button class="cache-pill-evict" data-evict="${esc(id)}" data-label="${esc(label)}" aria-label="Evict ${esc(label)} from the cache">Evict</button>`) +
+          (age ? `<span class="cache-age">${esc(age)}</span>` : "") +
+          `</li>`);
+      }
+      if (omitted > 0) groups.Disk.push(`<li class="muted">${fmt(omitted)} more snapshots</li>`);
+      // an empty tier: its icon greyed and "–", the UI's empty value (VRAM keeps its room, so nothing below moves)
+      const none = (what, tier) => `<li class="cache-empty" aria-label="${what}"><span class="cache-dots" aria-hidden="true">${TIER_ICON[tier]}</span><span class="cache-pill-title" aria-hidden="true">–</span></li>`;
+      $("cache-group-gpu").innerHTML = groups.GPU.join("") || none("No chat loaded", "gpu");
+      $("cache-group-ram").innerHTML = groups.RAM.join("") || none("No chats in RAM", "ram");
+      $("cache-group-disk").innerHTML = groups.Disk.join("") || none("No chats on disk", "disk");
+    }
+    $("cache-evictions").hidden = !(c.evictions > 0);
+    $("cache-evictions").textContent = c.evictions > 0 ? `${fmt(c.evictions)} eviction${c.evictions === 1 ? "" : "s"}` : "";
   }
 
   // recent requests
@@ -368,28 +483,54 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   if (!requests.length) {
     body.innerHTML = `<tr><td colspan="9" class="muted">No requests yet</td></tr>`;
   } else {
-    const badge = {stop: ["", "Done"], length: ["", "Max tokens"], cancel: ["st-badge--queued", "Stopped"],
-                   disconnect: ["st-badge--queued", "Closed"], error: ["st-badge--error", "Error"]};
-    body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r) => {
-      const [cls, text] = badge[r.finish] || ["", r.finish || "–"];
+    // a finished request needs no badge: only the ones that ended otherwise say so, under the time
+    const badge = {length: ["", "Max tokens"], cancel: ["req-flag--warn", "Stopped"],
+                   disconnect: ["req-flag--warn", "Closed"], error: ["req-flag--error", "Error"]};
+    body.innerHTML = requests.slice(0, reqShowAll ? requests.length : 12).map((r, i) => {
+      const b = r.finish && r.finish !== "stop" ? badge[r.finish] || ["", r.finish] : null;
+      const miss = cacheMiss(r, i, requests);   // a short chat under the minimum is no miss: no flag at all
       const t = new Date(r.time * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"});
       // #588: the VRAM share; the PCIe share (--pcie-frac) beside it when there is one
       const hit = r.hit_rate == null ? "–" : `${(r.hit_rate * 100).toFixed(1)}%` +
         (r.pcie_share ? ` <span class="muted" title="routed experts the GPU read over PCIe (--pcie-frac) or another GPU computed">+${(r.pcie_share * 100).toFixed(1)}% PCIe</span>` : "");
       // Reused tokens are not prefetched again. Match the Monitor's existing Prefill metric.
       const fresh = r.prompt_tokens == null ? null : Math.max(0, r.prompt_tokens - (r.reused || 0));
-      const prefillRate = fresh > 0 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
-      return `<tr><td>${esc(t)}</td><td><span class="st-badge ${cls}">${esc(text)}</span></td><td class="num">${fmt(r.prompt_tokens)}</td>
-        <td class="num">${fmt(r.reused)}</td><td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
-        <td class="num">${hit}</td><td class="num">${fmt(r.duration_s, 1)} s</td></tr>`;
+      // a few hundred new tokens make a rate that is mostly overhead: shown as a dash, its time is in Duration
+      const prefillRate = fresh >= 1024 && r.prompt_ms > 0 ? fresh / (r.prompt_ms / 1000) : null;
+      const reusePct = r.prompt_tokens > 0 ? `${fmt(100 * (r.reused || 0) / r.prompt_tokens, 1)}%` : "–";
+      // Duration: the prompt's time and the answer's, measured (prompt_ms; the rest of duration_s is the answer)
+      const total = r.duration_s, promptS = r.prompt_ms > 0 ? r.prompt_ms / 1000 : 0;
+      const genS = Number.isFinite(total) ? Math.max(0, total - promptS) : null;
+      const conv = r.conversation ? ` data-conversation="${esc(r.conversation)}"` : "";
+      const parts = genS != null ? `${fmt(promptS, 1)} s prefill · ${fmt(genS, 1)} s generation` : "";
+      return `<tr${conv}${miss ? ' class="req-miss"' : ""}><td>${esc(t)}` +
+        (miss ? `<div class="req-flag req-flag--warn">Cache miss</div>` : "") +
+        (b ? `<div class="req-flag ${b[0]}">${esc(b[1])}</div>` : "") + `</td>
+        <td class="num">${fmt(r.prompt_tokens)}</td><td class="num req-new">${fmt(fresh)}</td><td class="num">${reusePct}</td>
+        <td class="num">${fmt(r.output_tokens)}</td><td class="num">${fmt(prefillRate)}</td><td class="num">${fmt(r.decode_tok_s, 1)}</td>
+        <td class="num">${hit}</td>
+        <td class="num" title="${parts}">${Number.isFinite(total) ? fmt(total, 1) + " s" : "–"}</td></tr>`;
     }).join("");
   }
+  // hovering a request row marks its chat in the cache list; hovering a chat marks its requests (markHot)
+  $("req-body").onmouseover = (e) => {
+    const row = e.target.closest("tr[data-conversation]");
+    const id = row ? row.dataset.conversation : "";
+    if (id !== hotConv) { hotConv = id; markHot(); }
+  };
+  $("req-body").onmouseleave = () => { hotConv = ""; markHot(); };
+  $("cache-hashes").onmouseover = (e) => {
+    const li = e.target.closest("li[data-conversation]");
+    const id = li ? li.dataset.conversation : "";
+    if (id !== hotConv) { hotConv = id; markHot(); }
+  };
+  $("cache-hashes").onmouseleave = () => { hotConv = ""; markHot(); };
+  markHot();
   const all = $("req-all");
   kept = kept == null ? requests.length : kept;
   all.hidden = kept <= 12;
   all.textContent = reqShowAll ? "Show fewer" : `Show all (${kept})`;
   $("req-wrap").classList.toggle("all", reqShowAll);
-  $("req-totals").textContent = renderTotals(totals);
 }
 
 function facts(el, rows) {
@@ -424,6 +565,81 @@ document.addEventListener("click", (e) => {
   if (b) copyText(b.dataset.copy, b);
 });
 $("req-all").addEventListener("click", () => { reqShowAll = !reqShowAll; if (lastMetrics) render(lastMetrics); });
+// Evict on a cache pill: the server's permanent deletion (POST /api/cache-delete) - RAM, disk and the chat's
+// title record go, and the deletion list keeps it from being cached again; asked once in a toast first
+// double-click a chat's name to rename it: the server's POST /api/prompt-title {hash, title}; a set name is
+// kept ahead of a generated title. Enter or leaving the field saves, Escape cancels, an empty name clears it.
+$("cache-hashes").addEventListener("dblclick", (e) => {
+  const li = e.target.closest("li[data-conversation]");
+  if (li && !e.target.closest("button")) startRename(li);
+});
+$("cache-hashes").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-rename]");
+  if (b) startRename(b.closest("li[data-conversation]"));
+});
+function startRename(li) {
+  if (!li || renaming) return;
+  const id = li.dataset.conversation;
+  const shown = li.querySelector(".cache-pill-title, code");
+  if (!shown) return;
+  renaming = id;
+  const before = shown.classList.contains("cache-pill-title") ? shown.textContent : "";
+  const input = document.createElement("input");
+  input.className = "cache-pill-rename";
+  input.value = before;
+  input.placeholder = "Name this chat";
+  input.setAttribute("aria-label", "Chat name");
+  shown.replaceWith(input);
+  input.focus();
+  input.select();
+  let done = false;
+  const finish = async (save) => {
+    if (done) return;
+    done = true;
+    const name = input.value.trim();
+    if (save && name !== before) {
+      try {
+        const r = await fetch("api/prompt-title", {method: "POST", headers: headers(true), body: JSON.stringify({hash: id, title: name})});
+        if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j?.error?.message || (typeof j?.error === "string" ? j.error : "") || `HTTP ${r.status}`); }
+        const titles = lastMetrics?.live?.cache?.titles;
+        if (titles) { if (name) titles[id] = name; else delete titles[id]; }
+      } catch (err) {
+        toast("error", "Could not rename", err.message || String(err), 6000);
+      }
+    }
+    renaming = "";
+    if (lastMetrics) render(lastMetrics);
+  };
+  input.addEventListener("keydown", (k) => {
+    if (k.key === "Enter") { k.preventDefault(); finish(true); }
+    else if (k.key === "Escape") { k.preventDefault(); finish(false); }
+  });
+  input.addEventListener("blur", () => finish(true));
+}
+// Evict asks in place: the first click turns the button into "Confirm?" for 4 s, a second click evicts (the
+// server's permanent deletion, POST /api/cache-delete: RAM, disk and the chat's title; it is not cached again).
+// The armed id survives the once-a-second rebuild of the list.
+let evictArmed = "", evictTimer = null;
+function disarmEvict() { evictArmed = ""; clearTimeout(evictTimer); if (lastMetrics) render(lastMetrics); }
+$("cache-hashes").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-evict]");
+  if (!b) return;
+  const id = b.dataset.evict, label = b.dataset.label;
+  if (evictArmed !== id) {
+    evictArmed = id;
+    clearTimeout(evictTimer);
+    evictTimer = setTimeout(disarmEvict, 4000);
+    if (lastMetrics) render(lastMetrics);
+    return;
+  }
+  disarmEvict();
+  try {
+    const r = await fetch("api/cache-delete", {method: "POST", headers: headers(true), body: JSON.stringify({hash: id})});
+    if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j?.error?.message || (typeof j?.error === "string" ? j.error : "") || `HTTP ${r.status}`); }
+  } catch (err) {
+    toast("error", "Could not evict", `${label}: ${err.message || String(err)}`, 6000);
+  }
+});
 
 // ------------------------------------------------------------------ MCP servers (GET /mcp)
 // Tools from the MCP servers in the run config: the chat offers them to the model (opt-in per request,
@@ -635,6 +851,10 @@ function samplingUntouched(s) {
 let settings = {...DEFAULTS, ...store.get("sampling", {})};
 if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
 let messages = store.get("chat", []);
+const newConversationId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)),
+  byte => byte.toString(16).padStart(2, "0")).join("");
+let conversationId = store.get("conversationId", "") || newConversationId();
+store.set("conversationId", conversationId);
 // {kind: image | video | file, name, and a picture's or video's file, its object URL (shown) and its upload ({id,
 // url}: the server's reference, once sent), or its link (a remote http(s) URL: shown and sent as it is, the browser's
 // cache its own), or a text file's text}
@@ -921,7 +1141,7 @@ async function send() {
   try {
     await uploadMedia(controller.signal);
     const body = {model: health.model, messages: apiMessages(), stream: true,
-                  reasoning_effort: settings.thinking};
+                  reasoning_effort: settings.thinking, lamina_conversation_id: conversationId};
     if (!(settings.temperature > 0)) {
       body.temperature = 0;
     } else if (!samplingUntouched(settings)) {
@@ -1004,13 +1224,19 @@ $("new-btn").onclick = () => {
   if (busy) { toast("warn", "Still writing", "Stop the answer first."); return; }
   if (!messages.length) return;
   const backup = messages;
+  const backupId = conversationId;
   messages = [];
+  conversationId = newConversationId();
+  store.set("conversationId", conversationId);
   saveChat();
   renderChat();
   toast("info", "New chat", "The last one was cleared.", 6000, {label: "Undo", run: () => {
     // a new chat begun (an answer may be streaming into it) is not thrown away for the old one
     if (messages.length) { toast("warn", "Not undone", "The new chat has begun; the last one stays cleared."); return; }
-    messages = backup; saveChat(); renderChat();
+    messages = backup;
+    conversationId = backupId;
+    store.set("conversationId", conversationId);
+    saveChat(); renderChat();
   }});
 };
 $("export-btn").onclick = () => {
@@ -1250,6 +1476,23 @@ if (startQuestion) history.replaceState(null, "", location.pathname + location.h
 loadHealth().then(loadMcp).then(() => { if (startQuestion) { $("input").value = startQuestion; autosize(); $("input").focus(); } });
 showTab(location.hash.slice(1) || "chat");
 poll();
+
+// the Hardware panel's mini-cards take over below a 700px-wide container (the same threshold the CSS
+// container query uses to hide the table). matchMedia would track the window, but the panel lives in a
+// grid column, so a ResizeObserver on the card itself is the faithful signal; the hidden attribute
+// outranks class rules, so JS flips both
+// The CSS container query is the single source of truth for when the table hides; JS only mirrors its
+// state so the mini-cards appear in the same frame (the hidden attribute outranks class rules, so the
+// class toggle carries the display). A ResizeObserver on the card re-checks after every layout change.
+const hwCard = $("hardware-title").closest(".hardware");
+const hwTableWrap = document.querySelector(".gpu-table-wrap");
+function syncHwCards() {
+  const narrow = getComputedStyle(hwTableWrap).display === "none";
+  $("gpu-cards").hidden = !narrow;
+  $("gpu-cards").classList.toggle("on", narrow);
+}
+new ResizeObserver(syncHwCards).observe(hwCard);
+syncHwCards();
 
 // ------------------------------------------------------------------ images (POST /v1/images/generations)
 $("img-form").onsubmit = async (ev) => {

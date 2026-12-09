@@ -72,7 +72,7 @@ void Engine::count_rows(int n) {
 }
 
 void Engine::after_rows(int n) {   // a decode step / verify window kept n rows: count them, rebalance at the boundary
-    if (!m->hybrid) return;
+    if (!m->hybrid || title_sequence) return;
     count_rows(n);
     if (pos() % kRebalanceEvery == 0) {
         CK(cudaStreamSynchronize(st));
@@ -110,6 +110,109 @@ void Engine::alloc_session(Sess& ss) const {
 
 void Engine::select(int i) {
     for_each([&](Engine& e) { e.select_own(i); });
+}
+
+std::vector<int32_t> Engine::title_tokens(const std::vector<int32_t>& prompt, int limit) {
+    const int capacity = std::min(ctx, 512);
+    if (n_sess != 1 || prompt.empty() || limit < 1 || limit > 48 ||
+        prompt.size() + static_cast<size_t>(limit) > static_cast<size_t>(capacity)) return {};
+    for (Engine* e = this; e != nullptr; e = e->nxt)
+        if (e->img_active) return {};
+
+    struct Scratch {
+        Engine* engine;
+        int chat_ctx;
+        int chat_mtp;
+        uint64_t clock;
+        bool active = false;
+        Sess state;
+        float* logits = nullptr;
+        int32_t* pick = nullptr;
+    };
+    std::vector<Scratch> stages;
+    for (Engine* e = this; e != nullptr; e = e->nxt)
+        stages.push_back({e, e->ctx, e->mtp_d, e->use_clock, false, {}});
+    const auto restore = [&] {
+        for (auto& scratch : stages) {
+            auto& e = *scratch.engine;
+            e.on();
+            if (scratch.active) {
+                CK(cudaStreamSynchronize(e.st));
+                e.ctx = scratch.chat_ctx;
+                e.mtp_d = scratch.chat_mtp;
+                e.title_sequence = false;
+                if (scratch.logits) std::swap(e.logits, scratch.logits);
+                if (scratch.pick) std::swap(e.pick, scratch.pick);
+                auto& chat = e.sess[(size_t) e.cur];
+                std::swap(chat, scratch.state);
+                const uint64_t used = chat.used;
+                e.load_cur();
+                chat.used = used;
+                e.use_clock = scratch.clock;
+            }
+            for (auto* ptr : scratch.state.conv) if (ptr) (void) lamina::core::dfree(ptr);
+            for (auto* ptr : scratch.state.S) if (ptr) (void) lamina::core::dfree(ptr);
+            for (auto* ptr : scratch.state.kc) if (ptr) (void) lamina::core::dfree(ptr);
+            for (auto* ptr : scratch.state.vc) if (ptr) (void) lamina::core::dfree(ptr);
+            if (scratch.state.hlast) (void) lamina::core::dfree(scratch.state.hlast);
+            if (scratch.logits) (void) lamina::core::dfree(scratch.logits);
+            if (scratch.pick) (void) lamina::core::dfree(scratch.pick);
+            e.ctx = scratch.chat_ctx;
+        }
+        on();
+    };
+    snap_wait();
+    sync_all();
+    try {
+        for (auto& scratch : stages) {
+            auto& e = *scratch.engine;
+            e.on();
+            e.ctx = capacity;
+            const size_t layers = m->layers.size() + 1;
+            scratch.state.conv.reserve(layers);
+            scratch.state.S.reserve(layers);
+            scratch.state.kc.reserve(layers);
+            scratch.state.vc.reserve(layers);
+            e.alloc_session(scratch.state);
+            if (&e == lst) {
+                scratch.logits = dzero<float>((size_t) m->g.n_vocab);
+                scratch.pick = dzero<int32_t>(1);
+            }
+            CK(cudaDeviceSynchronize());
+        }
+    } catch (...) {
+        restore();
+        return {};
+    }
+    std::vector<int32_t> result;
+    try {
+        for (auto& scratch : stages) {
+            auto& e = *scratch.engine;
+            e.on();
+            std::swap(e.sess[(size_t) e.cur], scratch.state);
+            scratch.active = true;
+            if (scratch.logits) std::swap(e.logits, scratch.logits);
+            if (scratch.pick) std::swap(e.pick, scratch.pick);
+            e.title_sequence = true;
+            e.mtp_d = 0;
+            e.load_cur();
+        }
+        on();
+        process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
+        for (int i = 0; i < limit; ++i) {
+            const int32_t token = greedy();
+            if (token < 0 || token >= m->g.n_vocab ||
+                std::find(m->end_ids.begin(), m->end_ids.end(), token) != m->end_ids.end()) break;
+            result.push_back(token);
+            if (i + 1 < limit) process(&token, 1, [](int64_t) {});
+        }
+    } catch (...) {
+        restore();
+        throw;
+    }
+    restore();
+    lora_rows(nullptr, 0);
+    return result;
 }
 
 void Engine::select_own(int i) {

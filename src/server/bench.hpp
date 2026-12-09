@@ -25,6 +25,7 @@ struct Options {
     int clients = 0;            ///< N requests at once (0: that test is left out)
     bool long_prompt = false;   ///< also ~32K tokens
     bool think = false;         ///< thinking on
+    bool foreign = false;       ///< the --url server is not Lamina: no /health check, only the chat requests
     std::string out;            ///< the reports' folder ("": bench-results beside the program)
     std::string compare;        ///< an earlier report (its folder or results.json) to print beside this run's
     std::string command;        ///< the command line as the report names it

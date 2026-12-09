@@ -110,6 +110,7 @@ struct CommandLine {
     int bench_clients = 0;                    ///< bench --clients
     bool bench_long = false;                  ///< bench --long
     bool bench_think = false;                 ///< bench --think
+    bool bench_foreign = false;               ///< bench --foreign (--url is not a Lamina server)
     std::string bench_out;                    ///< bench --out (made absolute)
     std::vector<std::string> bench_compare;   ///< bench --compare OLD [NEW] (made absolute)
     bool bench_options = false;               ///< any of bench's options but --url and --compare

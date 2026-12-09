@@ -422,7 +422,7 @@ CommandLine parse_command_line(int argc, char** argv) {
             continue;
         }
         static const char* const bench_flags[] = {"--url",   "--runs", "--clients", "--long",
-                                                  "--think", "--out",  "--compare"};
+                                                  "--think", "--out",  "--compare", "--foreign"};
         if (bench && std::find(std::begin(bench_flags), std::end(bench_flags), o) != std::end(bench_flags)) {
             // the benchmark's (src/server/bench.hpp): command-line options, no config keys
             auto whole = [&](int lo, int hi) {
@@ -438,9 +438,9 @@ CommandLine parse_command_line(int argc, char** argv) {
             auto absolute = [](const std::string& p) {
                 return u8_str(std::filesystem::absolute(u8_path(p)).lexically_normal());
             };
-            if (o == "--long" || o == "--think") {
+            if (o == "--long" || o == "--think" || o == "--foreign") {
                 if (inline_value) bad(o, "takes no value");
-                (o == "--long" ? cl.bench_long : cl.bench_think) = true;
+                (o == "--long" ? cl.bench_long : o == "--think" ? cl.bench_think : cl.bench_foreign) = true;
                 cl.bench_options = true;
                 continue;
             }
@@ -607,6 +607,8 @@ std::string command_help(std::string_view command) {
              {"--clients N", "also test N simultaneous requests"},
              {"--long", "also test a prompt of about 32K tokens"},
              {"--think", "enable thinking (off by default for short, comparable answers)"},
+             {"--foreign", "with --url: the server is not Lamina (another OpenAI-compatible server); only the timed "
+                           "chat requests run, Lamina's machine details are left out"},
              {"--out DIR", "where the report's folder goes (default: bench-results beside the program)"},
              {"--compare OLD [NEW]", "compare this run with OLD, or compare OLD with NEW without running tests"}});
     if (command == "write-config")

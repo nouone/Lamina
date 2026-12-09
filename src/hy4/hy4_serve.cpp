@@ -193,6 +193,7 @@ struct Serve {
         if (!parse(line, r)) return;
         resume(r);
         if (!read(r)) return;
+        if (cache) print_cache();   // publish the GPU conversation before decoding
         decode(r);
         answer(r);
     }
@@ -242,7 +243,8 @@ struct Serve {
             }
             std::vector<lamina::core::ImgKey> keys;   // each picture's first cell, its key and its cells
             for (const auto& pc : r.ir.pictures) keys.push_back({pc.cell, lamina::core::picture_key(pc.key, pc.n)});
-            const int64_t held = cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), keys);
+            const int64_t held = cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), keys, 0, 0, nullptr,
+                                              r.rq.conversation_hash);
             r.reuse = (size_t) std::max<int64_t>(0, held);
             if (r.reuse == ids.size() && !E.logits_held) {   // (a whole prompt without its logits: read again)
                 cache->set(0, static_cast<const int32_t*>(nullptr), 0);

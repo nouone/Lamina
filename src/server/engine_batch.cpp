@@ -288,9 +288,6 @@ void LaminaEngine::control(Cancel& cancel, const std::function<void(int32_t)>& o
             const std::vector<std::string> f = split_ws(line);
             ctl_result_ = f.size() > proto::kBadmAdmitted && f[proto::kBadmAdmitted] == "1";
             return;
-        } else if (proto::has_fields(line, proto::kCache)) {   // the prompt cache's state: the Monitor's Conversation
-                                                               // cache card
-            cache_line(line);
         } else if (proto::is_line(line, proto::kErr)) {
             ctl_erred_ = true;   // #1059: the engine refused it and is idle: no DONE follows
             throw EngineError(std::string(strip(line.substr(std::min<size_t>(4, line.size())))));
@@ -320,8 +317,6 @@ std::string LaminaEngine::drain_control(std::string_view until, int born, double
         if (got == 0) continue;
         if (got < 0) return "";
         if (proto::is_line(line, proto::kDone)) parse_done(line);
-        if (proto::has_fields(line, proto::kCache))
-            cache_line(line);   // the card keeps the state a left-early request left
         if (proto::is_line(line, until) || proto::is_line(line, proto::kErr)) return line;
     }
     return "";

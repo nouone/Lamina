@@ -40,6 +40,19 @@ struct ServeIo {
 /// the channels the next run() uses (default: stdin and stdout)
 void set_serve_io(ServeIo io);
 const ServeIo& serve_io();
+/// The persistent tier's shutdown report resolves a conversation's title through this: its chat hash and the
+/// client's id, to the title to show ("": none, the report falls back to the id).  Registered by the host that owns
+/// the conversation metadata (the server's conversation titles); the engine binary never registers one and its
+/// report shows the conversation's id.  A function in lamina_serve_io, which both the engine and the server link,
+/// keeps the engine free of any dependency on the server's title files.
+void set_spill_title_resolver(std::function<std::string(const std::string&, const std::string&)> resolver);
+std::function<std::string(const std::string&, const std::string&)> spill_title_resolver();
+/// The conversation cache's shutdown report lines (without their "lamina serve: conversation cache: " prefix),
+/// one callback per line.  Registered by the server when it redirects the engine's stderr to a log file, to echo
+/// the report to the preserved console as well (the report then lands in the log and the console both); empty
+/// otherwise, and the engine's own stderr copy is all there is.
+void set_shutdown_notice(std::function<void(const std::string&)> notice);
+std::function<void(const std::string&)> shutdown_notice();
 /// printf through serve_io().write
 void serve_print(const char* fmt, ...)
 #if defined(__GNUC__)
@@ -139,6 +152,13 @@ struct ImageCells {
 };
 /// A GEN / GENI request's parts: max_new, the sampler's keys, the pictures' keys, GENI's file of picture rows, the ids
 struct GenRequest {
+    std::string conversation_hash;
+    /// utility=1: an internal, non-cacheable request (the title's GEN, a utility turn).  It reads the
+    /// session's state and writes no cache entry of its own - no identity lands, no cells or checkpoints
+    /// are recorded, no snapshot is queued - whatever its size or prompt matches (the explicit flag
+    /// replaces every heuristic: size, depth, identity).  The serve loop turns the request's cache
+    /// tracking off with it.
+    bool utility = false;
     long long max_new = 0;
     Sampling smp;
     std::vector<uint64_t> img_keys;   ///< img_keys=<hex>,..: each picture's key from the server, in prompt order

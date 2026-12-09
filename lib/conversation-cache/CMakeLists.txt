@@ -1,0 +1,25 @@
+cmake_minimum_required(VERSION 3.20)
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+  project(lamina_conversation_cache LANGUAGES CXX)
+  include(CTest)
+endif()
+
+add_library(lamina_conversation_cache STATIC provider.cpp)
+target_include_directories(lamina_conversation_cache PUBLIC include)
+target_compile_features(lamina_conversation_cache PUBLIC cxx_std_17)
+
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR AND BUILD_TESTING)
+  add_executable(cache_provider_test tests/provider_test.cpp)
+  target_link_libraries(cache_provider_test PRIVATE lamina_conversation_cache)
+  add_test(NAME cache_provider_test COMMAND cache_provider_test)
+
+  add_executable(cache_provider_integration_test tests/integration_test.cpp)
+  target_include_directories(cache_provider_integration_test PRIVATE ../../include)
+  target_link_libraries(cache_provider_integration_test PRIVATE lamina_conversation_cache)
+  add_test(NAME cache_provider_integration_test COMMAND cache_provider_integration_test)
+
+  add_executable(native_conversation_cache_test ../../tests/core/conversation_cache_test.cpp)
+  target_include_directories(native_conversation_cache_test PRIVATE ../../include)
+  target_compile_features(native_conversation_cache_test PRIVATE cxx_std_17)
+  add_test(NAME native_conversation_cache_test COMMAND native_conversation_cache_test)
+endif()

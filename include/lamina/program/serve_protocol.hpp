@@ -10,6 +10,12 @@
 
 namespace lamina::program::proto {
 
+inline bool valid_conversation_id(std::string_view id) {
+    return !id.empty() && id.size() <= 128 &&
+           id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~") ==
+               std::string_view::npos;
+}
+
 // ---- the requests, to the engine
 inline constexpr std::string_view kGen = "GEN";     // GEN <max_new> [key=value ...] <id> ... (parse_gen)
 inline constexpr std::string_view kGenI = "GENI";   // GENI <max_new> [key=value ...] <rows file> <id> ...: pictures
