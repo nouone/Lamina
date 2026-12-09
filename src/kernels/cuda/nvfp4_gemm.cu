@@ -1,6 +1,7 @@
 // src/kernels/cuda/nvfp4_gemm.cu - see include/lamina/kernels/nvfp4_gemm.hpp.
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fp4_bits.cuh"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/nvfp4_gemm.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -164,8 +165,7 @@ __global__ void __launch_bounds__(512) nvfp4_gemm_kernel(const unsigned long lon
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("%s: %s", what, cudaGetErrorString(e));
     }
 }
 
@@ -174,8 +174,7 @@ void check(const char* what) {
 void nvfp4_gemm_halves(const float* src, const int32_t* map, void* dst, int64_t rows, int cols, void* stream) {
     if (rows <= 0) return;
     if (cols <= 0 || cols % 16 != 0) {
-        std::fprintf(stderr, "nvfp4_gemm_halves: %d columns, not a multiple of 16\n", cols);
-        std::exit(1);
+        refuse("nvfp4_gemm_halves: %d columns, not a multiple of 16", cols);
     }
     const long long n = rows * (cols / 8);
     halves_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(src, map, (uint4*) dst, rows, cols);
@@ -185,9 +184,8 @@ void nvfp4_gemm_halves(const float* src, const int32_t* map, void* dst, int64_t 
 void nvfp4_gemm(const Nvfp4Gemm& p, void* stream) {
     if (p.n_tiles <= 0) return;
     if (!nvfp4_gemm_fits(p.w_rows, p.w_cols) || p.row_bytes != (size_t) (p.w_cols / 64) * 36) {
-        std::fprintf(stderr, "nvfp4_gemm: a matrix of %d rows of %d values (%zu bytes) is not its blocks' shape\n",
-                     p.w_rows, p.w_cols, p.row_bytes);
-        std::exit(1);
+        refuse("nvfp4_gemm: a matrix of %d rows of %d values (%zu bytes) is not its blocks' shape", p.w_rows, p.w_cols,
+               p.row_bytes);
     }
     if (cudaFuncSetAttribute(nvfp4_gemm_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem) != cudaSuccess)
         check("nvfp4_gemm: its shared memory");

@@ -56,7 +56,8 @@ def tracked_sources() -> list[str]:
     except (OSError, subprocess.CalledProcessError) as e:
         sys.exit(f"format: the tracked files need git: {e}")
     names = [n.decode("utf-8", "surrogateescape") for n in out.split(b"\0") if n]
-    return sorted(n for n in names if n.endswith(SUFFIXES))
+    # a tracked file the working tree deleted (a rename not yet staged) has nothing to format
+    return sorted(n for n in names if n.endswith(SUFFIXES) and (ROOT / n).is_file())
 
 
 def formatted(exe: str, path: Path) -> tuple[bytes, bytes]:

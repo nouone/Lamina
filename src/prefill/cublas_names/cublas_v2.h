@@ -1,7 +1,7 @@
 // cublas_v2.h - the names of cuBLAS that llama.cpp's ggml-cuda headers mention (common.cuh: a context's handle, made
 // on demand, and an error's text), for a CUDA toolkit installed without cuBLAS.  The engine calls none of them and
 // links no cuBLAS: CMakeLists.txt puts this folder on the MMQ library's include path only where the toolkit has no
-// cublas_v2.h of its own.  Declarations alone, as far as those headers go at the pinned llama.cpp commit.
+// cublas_v2.h of its own.  Declarations alone, as far as those headers go at the pinned ggml (cublasLt.h beside it).
 #pragma once
 
 #include <cuda_runtime.h>

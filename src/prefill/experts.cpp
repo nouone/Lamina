@@ -1,7 +1,7 @@
 // src/prefill/experts.cpp - see include/lamina/prefill/experts.hpp.
 #include "lamina/prefill/experts.hpp"
 
-#include "lamina/core/cuda_host.hpp"
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -17,8 +17,9 @@
 namespace lamina::prefill {
 namespace {
 
-// a remote runner's GPU current for one call (`m.remote`), the caller's again afterwards (`m.main` where it cannot be
-// read): the main GPU's for the prompt path's thread, a later stage's own on its thread (prefill/split.hpp)
+// a remote runner's GPU current for one call (`m.remote`), the caller's again afterwards: the main GPU's for the prompt
+// path's thread, a later stage's own on its thread (prefill/split.hpp)
+using lamina::core::device_refused;
 using lamina::core::OnDevice;
 
 /// A token's routed experts at most, of any compiled shape (core::kCompiledShapes): the capacity of a chunk's (token,
@@ -35,8 +36,7 @@ struct Widths {
     int64_t N, FF, FF2;
 };
 Widths widths(const lamina::kernels::cpu::ExpertLayout& lay) {
-    const int64_t ff = lay.fmt.empty() ? lamina::kernels::cpu::FF : lay.fmt[0].n_ff;
-    return {lay.fmt.empty() ? lamina::kernels::cpu::H : lay.fmt[0].n_embd, ff, 2 * ff};
+    return {lay.fmt[0].n_embd, lay.fmt[0].n_ff, 2 * lay.fmt[0].n_ff};
 }
 // Batches of consecutive ids, at most G experts and ROWS rows (an expert with more rows is a batch of its own, in
 // pieces of ROWS).  Per-expert launches made the host, not the GPU, the limit (~10 calls for each of ~500 experts a
@@ -52,21 +52,9 @@ constexpr size_t GEMM_WS = 8u << 20;                        // the FP16 products
                                                             // in pieces: its last, short piece)
 constexpr int NPTR = 7;                                     // per-expert device pointers: blob,
                                                             // xs, gate/up, gu, h, down, d
-constexpr size_t MMQ_TAIL = 4096;                           // zeroed after a batch's gathered
-                                                            // experts: MMQ reads past the last one
 
 // Bump allocation from a region; without one it only counts (bytes_needed).
-struct Alloc {
-    uint8_t* base = nullptr;
-    uint64_t cap = 0, used = 0;
-    template <typename T> T* take(size_t n, bool& ok) {
-        const uint64_t bytes = ((uint64_t) n * sizeof(T) + 255) & ~255ull;
-        T* p = base != nullptr ? (T*) (base + used) : nullptr;
-        used += bytes;
-        if (base != nullptr && used > cap) ok = false;
-        return p;
-    }
-};
+using Alloc = core::Bump;   // (its cap set where it carves)
 
 size_t blob_cap(const lamina::kernels::cpu::ExpertLayout& lay) { return ((size_t) lay.max_blob + 255) & ~(size_t) 255; }
 // a blob's bytes in the copy-ahead area: the cache slots' stride, the room after it for the bytes the down product
@@ -111,14 +99,15 @@ struct ExpertRunner::Impl {
     const core::ExpertCache* cache = nullptr;
     const int32_t* res = nullptr;
     int64_t n_expert = 0, max_chunk = 0, T = 0;   // T: the chunk the buffers are bound for
-    cudaStream_t s = nullptr, copy = nullptr;
-    cudaEvent_t copied[SLOTS] = {}, used[SLOTS] = {};
-    std::vector<cudaEvent_t> piece_ev;        // remote: a piece of the sums is in host_sum
-    cudaEvent_t t0 = nullptr, t1 = nullptr;   // the previous layer's GPU time (remote), read at the next one
+    cudaStream_t s = nullptr;                     // its products': the caller's, or (remote) own_s
+    core::Stream own_s, copy;
+    core::Event copied[SLOTS], used[SLOTS];
+    std::vector<core::Event> piece_ev;   // remote: a piece of the sums is in host_sum
+    core::Event t0, t1;                  // the previous layer's GPU time (remote), read at the next one
     bool timed = false, live[SLOTS] = {};
     Gemm gemm;
     std::unique_ptr<mmq::Context> mmq_ctx;   // the MMQ layers' launches (null: none)
-    void* owned = nullptr;                   // the buffers' own allocation (no region)
+    core::DeviceBuffer owned;                // the buffers' own allocation (no region)
     uint64_t owned_bytes = 0;
     uint16_t *input = nullptr, *xs = nullptr, *hh = nullptr, *dq_gu = nullptr, *dq_d = nullptr;
     float *sum = nullptr, *w = nullptr, *gu = nullptr, *d = nullptr;
@@ -127,18 +116,20 @@ struct ExpertRunner::Impl {
                                 // starts, the row lists (moe_gather_add), bounds
     uint8_t* xq = nullptr;      // MMQ: a batch's rows as q8_1 (gate/up's input, then down's)
     int32_t* ident = nullptr;   // MMQ: the identity row map
+    // the rotated experts' sign vectors on this GPU, n_embd and n_ff floats (null: identity, none)
+    core::DeviceBuffer had_sx, had_sh;
     std::vector<int32_t> mark, first, count;
     uint8_t* stage[SLOTS] = {};
     void** ptrs = nullptr;   // NPTR arrays of n_expert device pointers
     // a call's uploads, staged in pinned memory (a pageable copy blocks the host behind queued expert copies):
     // [pointers | adds | rows | weights], for chunks of up to max_chunk tokens; two blocks, calls alternating (a
     // layer's second pass would wait on the host for the first one's upload)
-    uint8_t* h_up[2] = {};
-    cudaEvent_t up_done[2] = {};   // the block's uploads have been read
+    core::HostAlloc h_up[2];
+    core::Event up_done[2];   // the block's uploads have been read
     bool up_live[2] = {};
     int up_cur = 0;
-    uint16_t *h_input = nullptr, *h_sum = nullptr;
-    bool own_input = true;   // h_input is its own (set_host_input: another runner's)
+    uint16_t* h_input = nullptr;   // its own (h_input_own) or another runner's (set_host_input)
+    core::HostAlloc h_input_own, h_sum;
     // set_peer: the caller's input rows and sums buffer on its GPU (`main`), crossed by peer copies (null: through
     // h_input and h_sum), each way on a stream of its own (made at the first set_peer): over the slower link a copy
     // takes ~8x the staging's leg on this GPU's, and on `s` the two ways and the products would run one after the
@@ -146,8 +137,8 @@ struct ExpertRunner::Impl {
     // sum_ev[k]: piece k of the sums is in `input` (in FP16), and piece_ev[k] then after their copy out
     const uint16_t* peer_in = nullptr;
     uint16_t* peer_sum = nullptr;
-    cudaStream_t px_in = nullptr, px_out = nullptr;
-    std::vector<cudaEvent_t> in_ev, sum_ev;
+    core::Stream px_in, px_out;
+    std::vector<core::Event> in_ev, sum_ev;
     // a layer's blobs copied ahead: at pre_off[e] in `pre` (-1: not there), covered by event pre_ev[pre_grp[e]] (its
     // piece); pre_list the experts to copy in order, pre_next the next one, pre_at the area's next free byte
     uint8_t* pre = nullptr;
@@ -161,34 +152,46 @@ struct ExpertRunner::Impl {
     // batch's staging copies have yet to copy there (pre_due), then covered by pre_ev[pre_grp[e]]
     std::vector<uint8_t> keep, pre_due;
     bool pre_gate = false;   // the layer's first piece waits for the area's last reader
-    std::vector<cudaEvent_t> pre_ev;
-    cudaEvent_t pre_used = nullptr;   // the last read of the area
+    std::vector<core::Event> pre_ev;
+    core::Event pre_used;   // the last read of the area
     bool pre_live = false;
+
+    Impl() = default;
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
+    // its streams' work done and the MMQ context ended (a legacy pool's end makes its GPU current) with its GPU
+    // current, before its owners give back what they read
+    ~Impl() {
+        const OnDevice on(dev, remote);
+        for (cudaStream_t x : {s, copy.get(), px_in.get(), px_out.get()})
+            if (x != nullptr) cudaStreamSynchronize(x);
+        mmq_ctx.reset();
+    }
 
     // the same sequence counted (bytes_needed) or carved
     static void carve(Alloc& a, const lamina::kernels::cpu::ExpertLayout& lay, int64_t T, int64_t n_expert, bool remote,
-                      bool streams, Impl* m, void** ws, bool& ok) {
+                      bool streams, Impl* m, void** ws) {
         const auto [N, FF, FF2] = widths(lay);
         const size_t t = (size_t) T;
-        uint16_t* input = remote ? a.take<uint16_t>(t * N, ok) : nullptr;
-        float* sum = remote ? a.take<float>(t * N, ok) : nullptr;
-        int32_t* rows_src = a.take<int32_t>(t * K, ok);
-        float* w = a.take<float>(t * K, ok);
-        int32_t* adds = a.take<int32_t>(adds_cap(T, n_expert), ok);
-        uint16_t* xs = a.take<uint16_t>((size_t) ROWS * N, ok);
-        float* gu = a.take<float>((size_t) ROWS * FF2, ok);
-        uint16_t* hh = a.take<uint16_t>((size_t) ROWS * FF, ok);
-        float* d = a.take<float>((size_t) ROWS * N, ok);
-        uint16_t* dq_gu = a.take<uint16_t>((size_t) G * FF2 * N, ok);
-        uint16_t* dq_d = a.take<uint16_t>((size_t) G * N * FF, ok);
+        uint16_t* input = remote ? a.take<uint16_t>(t * N) : nullptr;
+        float* sum = remote ? a.take<float>(t * N) : nullptr;
+        int32_t* rows_src = a.take<int32_t>(t * K);
+        float* w = a.take<float>(t * K);
+        int32_t* adds = a.take<int32_t>(adds_cap(T, n_expert));
+        uint16_t* xs = a.take<uint16_t>((size_t) ROWS * N);
+        float* gu = a.take<float>((size_t) ROWS * FF2);
+        uint16_t* hh = a.take<uint16_t>((size_t) ROWS * FF);
+        float* d = a.take<float>((size_t) ROWS * N);
+        uint16_t* dq_gu = a.take<uint16_t>((size_t) G * FF2 * N);
+        uint16_t* dq_d = a.take<uint16_t>((size_t) G * N * FF);
         uint8_t* stage[SLOTS] = {};   // G blobs and the room after the last for down's over-read (run_layer)
         if (streams)
-            for (auto& p : stage) p = a.take<uint8_t>((size_t) G * blob_cap(lay) + core::ExpertCache::kSlotGuard, ok);
-        void** ptrs = a.take<void*>((size_t) NPTR * (size_t) n_expert, ok);
-        *ws = a.take<uint8_t>(GEMM_WS, ok);
+            for (auto& p : stage) p = a.take<uint8_t>((size_t) G * blob_cap(lay) + core::ExpertCache::kSlotGuard);
+        void** ptrs = a.take<void*>((size_t) NPTR * (size_t) n_expert);
+        *ws = a.take<uint8_t>(GEMM_WS);
         const bool q = mmq_any(lay);
-        uint8_t* xq = q ? a.take<uint8_t>(mmq::q8_bytes(ROWS, N), ok) : nullptr;
-        int32_t* ident = q ? a.take<int32_t>((size_t) IDENT_ROWS, ok) : nullptr;
+        uint8_t* xq = q ? a.take<uint8_t>(mmq::q8_bytes(ROWS, N)) : nullptr;
+        int32_t* ident = q ? a.take<int32_t>((size_t) IDENT_ROWS) : nullptr;
         if (m == nullptr) return;
         m->xq = xq;
         m->ident = ident;
@@ -210,45 +213,15 @@ struct ExpertRunner::Impl {
 
 ExpertRunner::ExpertRunner() : impl_(new Impl) {}
 
-ExpertRunner::~ExpertRunner() {
-    Impl& m = *impl_;
-    if (m.dev < 0) return;
-    OnDevice on(m.dev, m.remote, m.main);
-    if (m.s) cudaStreamSynchronize(m.s);
-    if (m.copy) cudaStreamSynchronize(m.copy);
-    for (cudaStream_t x : {m.px_in, m.px_out})
-        if (x) {
-            cudaStreamSynchronize(x);
-            cudaStreamDestroy(x);
-        }
-    for (auto* v : {&m.in_ev, &m.sum_ev})
-        for (cudaEvent_t e : *v)
-            if (e) cudaEventDestroy(e);
-    for (int i = 0; i < SLOTS; ++i) {
-        if (m.copied[i]) cudaEventDestroy(m.copied[i]);
-        if (m.used[i]) cudaEventDestroy(m.used[i]);
-    }
-    for (cudaEvent_t e : {m.t0, m.t1, m.pre_used, m.up_done[0], m.up_done[1]})
-        if (e) cudaEventDestroy(e);
-    for (cudaEvent_t e : m.pre_ev)
-        if (e) cudaEventDestroy(e);
-    for (cudaEvent_t e : m.piece_ev)
-        if (e) cudaEventDestroy(e);
-    if (m.h_input && m.own_input) cudaFreeHost(m.h_input);
-    if (m.h_sum) cudaFreeHost(m.h_sum);
-    for (uint8_t* p : m.h_up)
-        if (p) cudaFreeHost(p);
-    if (m.owned) cudaFree(m.owned);
-    if (m.copy) cudaStreamDestroy(m.copy);
-    if (m.remote && m.s) cudaStreamDestroy(m.s);
-}
+ExpertRunner::~ExpertRunner() = default;
+ExpertRunner::ExpertRunner(ExpertRunner&&) noexcept = default;
+ExpertRunner& ExpertRunner::operator=(ExpertRunner&&) noexcept = default;
 
 uint64_t ExpertRunner::bytes_needed(const lamina::kernels::cpu::ExpertLayout& lay, int64_t chunk, int64_t n_expert,
                                     bool remote, bool streams) {
     Alloc a;
-    bool ok = true;
     void* ws = nullptr;
-    Impl::carve(a, lay, chunk, n_expert, remote, streams, nullptr, &ws, ok);
+    Impl::carve(a, lay, chunk, n_expert, remote, streams, nullptr, &ws);
     return a.used;
 }
 
@@ -271,25 +244,28 @@ bool ExpertRunner::init(int device, int main_device, void* stream, core::ExpertS
     m.mark.assign((size_t) max_chunk, -1);
     m.first.resize((size_t) max_chunk);
     m.count.resize((size_t) max_chunk);
-    OnDevice on(device, m.remote, main_device);
-    bool ok = cudaEventCreate(&m.t0) == cudaSuccess && cudaEventCreate(&m.t1) == cudaSuccess;
+    OnDevice on(device, m.remote);
+    if (!on.ok) {
+        err = "prompt experts: " + device_refused(device);
+        return false;
+    }
+    bool ok = m.t0.create(cudaEventDefault) && m.t1.create(cudaEventDefault);
     for (int i = 0; ok && i < 2; ++i)
-        ok = cudaEventCreateWithFlags(&m.up_done[i], cudaEventDisableTiming) == cudaSuccess &&
-             cudaHostAlloc((void**) &m.h_up[i], up_bytes(max_chunk, n_expert), cudaHostAllocDefault) == cudaSuccess;
+        ok = m.up_done[i].create(cudaEventDisableTiming) &&
+             m.h_up[i].alloc(up_bytes(max_chunk, n_expert), cudaHostAllocDefault);
     // a remote runner's work is on the main GPU's path: its kernels go first on a GPU that runs another stage too
     // (prefill/split.hpp)
     int least = 0, greatest = 0;
     cudaDeviceGetStreamPriorityRange(&least, &greatest);
-    if (m.remote) ok = ok && cudaStreamCreateWithPriority(&m.s, cudaStreamNonBlocking, greatest) == cudaSuccess;
-    else m.s = (cudaStream_t) stream;
+    if (m.remote) ok = ok && m.own_s.create(cudaStreamNonBlocking, greatest);
+    m.s = m.remote ? m.own_s.get() : (cudaStream_t) stream;
     if (streams) {
-        ok = ok && cudaStreamCreateWithFlags(&m.copy, cudaStreamNonBlocking) == cudaSuccess;
+        ok = ok && m.copy.create(cudaStreamNonBlocking);
         for (int i = 0; ok && i < SLOTS; ++i)
-            ok = cudaEventCreateWithFlags(&m.copied[i], cudaEventDisableTiming) == cudaSuccess &&
-                 cudaEventCreateWithFlags(&m.used[i], cudaEventDisableTiming) == cudaSuccess;
-        m.pre_ev.assign((size_t) n_expert, nullptr);   // a piece holds at least one expert
-        for (auto& e : m.pre_ev) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
-        ok = ok && cudaEventCreateWithFlags(&m.pre_used, cudaEventDisableTiming) == cudaSuccess;
+            ok = m.copied[i].create(cudaEventDisableTiming) && m.used[i].create(cudaEventDisableTiming);
+        // a piece holds at least one expert
+        ok = ok && core::create_events(m.pre_ev, (size_t) n_expert, cudaEventDisableTiming) &&
+             m.pre_used.create(cudaEventDisableTiming);
         m.pre_off.assign((size_t) n_expert, -1);
         m.pre_grp.assign((size_t) n_expert, 0);
         m.keep.assign((size_t) n_expert, 0);
@@ -303,26 +279,37 @@ bool ExpertRunner::init(int device, int main_device, void* stream, core::ExpertS
     if (mmq_any(*m.lay)) m.mmq_ctx = std::make_unique<mmq::Context>();
     // the input and the sums: pinned and portable, both GPUs copy them
     const int64_t N = widths(*m.lay).N;
-    if (m.remote &&
-        (cudaHostAlloc((void**) &m.h_input, (size_t) max_chunk * N * 2, cudaHostAllocPortable) != cudaSuccess ||
-         cudaHostAlloc((void**) &m.h_sum, (size_t) max_chunk * N * 2, cudaHostAllocPortable) != cudaSuccess)) {
-        err = "prompt experts: pinned input and sum buffers";
-        return false;
+    if (m.remote) {
+        if (!m.h_input_own.alloc((size_t) max_chunk * N * 2, cudaHostAllocPortable) ||
+            !m.h_sum.alloc((size_t) max_chunk * N * 2, cudaHostAllocPortable)) {
+            err = "prompt experts: pinned input and sum buffers";
+            return false;
+        }
+        m.h_input = m.h_input_own.as<uint16_t>();
     }
+    // the rotated experts' sign vectors (hadamard.hpp): this GPU's copies, given back with the runner
+    const int64_t FF = widths(*m.lay).FF;
+    for (const auto& [d, width] : {std::pair<core::DeviceBuffer*, int64_t>{&m.had_sx, N}, {&m.had_sh, FF}})
+        if (const float* h = m.lay->rotation().signs_of((int) width);
+            h != nullptr &&
+            (!d->alloc((size_t) width * sizeof(float)) ||
+             cudaMemcpy(d->get(), h, (size_t) width * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess)) {
+            err = "prompt experts: the experts' sign vectors";
+            return false;
+        }
     return true;
 }
 
 bool ExpertRunner::bind(void* region, uint64_t bytes, int64_t chunk, std::string& err, void* area,
                         uint64_t area_bytes) {
     Impl& m = *impl_;
-    OnDevice on(m.dev, m.remote, m.main);
+    OnDevice on(m.dev, m.remote);
     m.pre_layer = -1;
     m.bound_overlap_us = m.overlap_us;
     if (region == nullptr) {   // its own buffers, allocated once for the longest chunk, carved for this one
         if (m.owned == nullptr) {
             const uint64_t need = bytes_needed(*m.lay, m.max_chunk, m.n_expert, m.remote, m.streams);
-            if (cudaMalloc(&m.owned, need) != cudaSuccess) {
-                m.owned = nullptr;
+            if (!m.owned.alloc(need)) {
                 err = "prompt experts: " + std::to_string(need >> 20) + " MiB of device buffers";
                 return false;
             }
@@ -338,10 +325,9 @@ bool ExpertRunner::bind(void* region, uint64_t bytes, int64_t chunk, std::string
     Alloc a;
     a.base = (uint8_t*) region;
     a.cap = bytes;
-    bool ok = true;
     void* ws = nullptr;
-    Impl::carve(a, *m.lay, chunk, m.n_expert, m.remote, m.streams, &m, &ws, ok);
-    if (!ok) {
+    Impl::carve(a, *m.lay, chunk, m.n_expert, m.remote, m.streams, &m, &ws);
+    if (!a.ok) {
         err = "prompt experts: their buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
     }
@@ -446,7 +432,7 @@ int ExpertRunner::prefetch_pending() const {
 bool ExpertRunner::prefetch_next(std::string& err) {
     Impl& m = *impl_;
     if (!prefetch_left()) return true;
-    OnDevice on(m.dev, m.remote, m.main);
+    OnDevice on(m.dev, m.remote);
     const int64_t layer = m.pre_layer;
     const size_t bb = (size_t) m.lay->blob_bytes(layer);
     const size_t stride = (size_t) area_stride(*m.lay, layer);
@@ -500,14 +486,13 @@ bool ExpertRunner::prefetch_next(std::string& err) {
 }
 
 uint16_t* ExpertRunner::host_input() const { return impl_->h_input; }
-uint16_t* ExpertRunner::host_sum() const { return impl_->h_sum; }
+uint16_t* ExpertRunner::host_sum() const { return impl_->h_sum.as<uint16_t>(); }
 
 void ExpertRunner::set_host_input(uint16_t* host) {
     Impl& m = *impl_;
     if (host == m.h_input) return;
-    if (m.h_input && m.own_input) cudaFreeHost(m.h_input);
+    m.h_input_own.reset();
     m.h_input = host;
-    m.own_input = false;
 }
 
 void ExpertRunner::set_peer(const uint16_t* input, uint16_t* sums) {
@@ -515,22 +500,22 @@ void ExpertRunner::set_peer(const uint16_t* input, uint16_t* sums) {
     m.peer_in = m.remote ? input : nullptr;
     m.peer_sum = m.remote ? sums : nullptr;
     if ((m.peer_in == nullptr && m.peer_sum == nullptr) || m.px_in != nullptr) return;
-    OnDevice on(m.dev, m.remote, m.main);
+    OnDevice on(m.dev, m.remote);
     int least = 0, greatest = 0;   // (the runner's own work goes first: s's priority)
     cudaDeviceGetStreamPriorityRange(&least, &greatest);
     const size_t pieces = (size_t) ((m.max_chunk + kInputPieceTokens - 1) / kInputPieceTokens);
-    bool ok = cudaStreamCreateWithPriority(&m.px_in, cudaStreamNonBlocking, greatest) == cudaSuccess &&
-              cudaStreamCreateWithPriority(&m.px_out, cudaStreamNonBlocking, greatest) == cudaSuccess;
-    m.in_ev.assign(pieces, nullptr);
-    m.sum_ev.assign(pieces, nullptr);
-    for (auto* v : {&m.in_ev, &m.sum_ev})
-        for (cudaEvent_t& e : *v) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
+    bool ok = m.px_in.create(cudaStreamNonBlocking, greatest) && m.px_out.create(cudaStreamNonBlocking, greatest) &&
+              core::create_events(m.in_ev, pieces, cudaEventDisableTiming) &&
+              core::create_events(m.sum_ev, pieces, cudaEventDisableTiming);
     while (ok && m.piece_ev.size() < pieces) {
-        m.piece_ev.push_back(nullptr);
-        ok = cudaEventCreateWithFlags(&m.piece_ev.back(), cudaEventDisableTiming) == cudaSuccess;
+        ok = m.piece_ev.emplace_back().create(cudaEventDisableTiming);
+        if (!ok) m.piece_ev.pop_back();
     }
-    if (!ok) {   // (through host memory, as without peer access)
-        (void) cudaGetLastError();
+    if (!ok) {   // through host memory, as without peer access; nothing of it kept (px_in: made in full)
+        m.px_in.reset();
+        m.px_out.reset();
+        m.in_ev.clear();
+        m.sum_ev.clear();
         m.peer_in = nullptr;
         m.peer_sum = nullptr;
     }
@@ -548,7 +533,7 @@ cudaEvent_t ExpertRunner::piece_done(int64_t k) const { return impl_->piece_ev[(
 void ExpertRunner::stage_input(int64_t t0, int64_t rows, cudaEvent_t ready) {
     Impl& m = *impl_;
     const int64_t N = widths(*m.lay).N;
-    OnDevice on(m.dev, m.remote, m.main);
+    OnDevice on(m.dev, m.remote);
     if (m.peer_in != nullptr) {   // (the copy goes to the card whose context has the other's memory)
         // on its stream, once the rows are written there and the last layer's sums have left this piece of `input`
         const size_t k = (size_t) (t0 / kInputPieceTokens);
@@ -577,7 +562,7 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
         err = "prompt experts: a layer's share is out of range";
         return false;
     }
-    OnDevice on(m.dev, m.remote, m.main);
+    OnDevice on(m.dev, m.remote);
     const auto h0 = std::chrono::steady_clock::now();
     if (t_begin == 0) {
         if (m.timed && cudaEventQuery(m.t1) == cudaSuccess) {   // the previous layer (the main GPU waited for it)
@@ -588,7 +573,7 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
         m.timed = false;
     }
     const auto& lay = *m.lay;
-    const auto& f = lay.fmt.empty() ? lamina::kernels::cpu::NativeFmt{} : lay.fmt[(size_t) layer];
+    const auto& f = lay.fmt[(size_t) layer];
     const auto [N, FF, FF2] = widths(lay);
     const int shape = core::shape_of_width(N);   // the kernels' instance of these widths
     const size_t bb = (size_t) lay.blob_bytes(layer);
@@ -626,7 +611,7 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
     m.up_cur ^= 1;
     if (m.up_live[ub]) cudaEventSynchronize(m.up_done[ub]);   // the host block is free again
     const size_t E = (size_t) m.n_expert;                     // array stride
-    void** P = (void**) m.h_up[ub];
+    void** P = m.h_up[ub].as<void*>();
     int32_t* h_adds = (int32_t*) (P + NPTR * E);
     int32_t* h_rows = h_adds + adds_cap(m.max_chunk, m.n_expert);
     float* h_w = (float*) (h_rows + (size_t) m.max_chunk * K);
@@ -794,8 +779,8 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
         const int64_t r0 = off[j0], rows = off[j1] - r0;
         const bool q = use_mmq && rows <= ROWS;   // an expert with more rows is multiplied in pieces, in FP16
         // Hadamard-folded experts (hadamard.hpp): their inputs rotated, in the quantizers of the MMQ path, here in FP16
-        const float* sx = f.had_gu ? lamina::kernels::hadamard_device_signs(f.gu_signs, (int) N) : nullptr;
-        const float* sh = f.had_d ? lamina::kernels::hadamard_device_signs(f.d_signs, (int) FF) : nullptr;
+        const float* sx = f.had_gu ? m.had_sx.as<float>() : nullptr;
+        const float* sh = f.had_d ? m.had_sh.as<float>() : nullptr;
         const bool in_place = q && gu_tab;
         bool d_place = in_place && d_tab;   // down too, where each cache slot has the room (a uniform one may not)
         for (size_t j = j0; d_place && j < j1; ++j)
@@ -813,8 +798,8 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
                     mmq::gather_native(bl, bl + f.up_off, half, bl + f.down_off, db,
                                        (uint8_t*) m.dq_gu + (j - j0) * gub, (uint8_t*) m.dq_d + (j - j0) * db, m.s);
                 }
-            if (!in_place) cudaMemsetAsync((uint8_t*) m.dq_gu + (size_t) n * gub, 0, MMQ_TAIL, m.s);
-            if (!d_place) cudaMemsetAsync((uint8_t*) m.dq_d + (size_t) n * db, 0, MMQ_TAIL, m.s);
+            if (!in_place) cudaMemsetAsync((uint8_t*) m.dq_gu + (size_t) n * gub, 0, kWeightPad, m.s);
+            if (!d_place) cudaMemsetAsync((uint8_t*) m.dq_d + (size_t) n * db, 0, kWeightPad, m.s);
         } else
             lamina::kernels::iq_dequant_experts_f16(f.gu_type, f.d_type, (const uint8_t* const*) (m.ptrs + 0 * E + j0),
                                                     n, f.up_off, f.down_off, f.n_ff, f.n_embd, m.dq_gu, m.dq_d, m.s);
@@ -858,6 +843,7 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
             p.n = n;
             p.xq = m.xq;
             p.bounds = m.adds + bounds_at[b];
+            p.bounds_h = h_adds + bounds_at[b];
             p.ids = m.ident;
             p.ids_rows = IDENT_ROWS;
             p.total_rows = rows;
@@ -906,10 +892,12 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
     if (m.remote) {   // the sums as FP16 in the input's place (half the bytes over the first GPU's x4 link), in pieces
         for (int64_t t0 = t_begin, k = t_begin / pc; t0 < t_end; t0 += pc, ++k) {
             const int64_t n = std::min(pc, t_end - t0);
-            while ((size_t) k >= m.piece_ev.size()) {
-                m.piece_ev.push_back(nullptr);
-                cudaEventCreateWithFlags(&m.piece_ev.back(), cudaEventDisableTiming);
-            }
+            while ((size_t) k >= m.piece_ev.size())
+                if (!m.piece_ev.emplace_back().create(cudaEventDisableTiming)) {
+                    m.piece_ev.pop_back();
+                    err = "prompt experts: an event of the sums' pieces";
+                    return false;
+                }
             sums_to_f16(m.sum + t0 * N, m.input + t0 * N, n * N, m.s);
             if (m.peer_sum != nullptr) {
                 // into the caller's buffer, whose last reader - its write of the layer before - came before the rows
@@ -920,7 +908,8 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
                 cudaEventRecord(m.piece_ev[(size_t) k], m.px_out);
                 continue;
             }
-            cudaMemcpyAsync(m.h_sum + t0 * N, m.input + t0 * N, (size_t) n * N * 2, cudaMemcpyDeviceToHost, m.s);
+            cudaMemcpyAsync(m.h_sum.as<uint16_t>() + t0 * N, m.input + t0 * N, (size_t) n * N * 2,
+                            cudaMemcpyDeviceToHost, m.s);
             cudaEventRecord(m.piece_ev[(size_t) k], m.s);
         }
         if (t_end == T) {

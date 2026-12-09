@@ -68,12 +68,4 @@ struct RamFit {
 /// `need` against the RAM as it is now; LAMINA_FORCE_RAM_MIB=T,A (tests) stands for RAM of T MiB, A of them available.
 RamFit ram_fit(uint64_t need);
 
-/// Whether `advise_willneed` asks the OS for anything: not on Windows, nor with LAMINA_READ_AHEAD=0.
-bool read_ahead_enabled();
-/// Asks the OS to start reading [p, p + bytes) of a file mapping, without waiting.  Linux reads at most one
-/// readahead window per request, so the range is asked for in 128 KiB steps.
-void advise_willneed(const void* p, uint64_t bytes);
-/// The same for [offset, offset + bytes) of an open file.
-void advise_willneed(int fd, uint64_t offset, uint64_t bytes);
-
 }   // namespace lamina::platform

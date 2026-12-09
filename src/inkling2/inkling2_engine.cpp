@@ -3,6 +3,7 @@
 // the drafter's host part, the forwards' host part; env_on.
 #include "inkling2_engine.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/core/ggml_floats.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/inkling2/prefill_budget.hpp"
 
@@ -59,21 +60,7 @@ Engine::~Engine() {
     }
     (void) cudaSetDevice(main_dev);
     spare.release_all();
-    for (Card& c : cards) {   // a card's memory is freed with the card current
-        if (cudaSetDevice(c.dev) != cudaSuccess) continue;
-        (void) cudaStreamSynchronize(c.st);
-        c.k_vm.clear();
-        c.v_vm.clear();
-        for (Card::Park& q : c.park) {
-            q.k_vm.clear();
-            q.v_vm.clear();
-        }
-        for (void* d : c.dev_mem) cudaFree(d);
-        for (void* h : c.host_mem) cudaFreeHost(h);
-        cudaEventDestroy(c.ev);
-        if (c.ev2 != nullptr) cudaEventDestroy(c.ev2);
-        cudaStreamDestroy(c.st);
-    }
+    for (Card& c : cards) card_free(c);
     if (!cards.empty()) (void) cudaSetDevice(main_dev);
     (void) cudaGetLastError();
 }
@@ -193,8 +180,8 @@ void Engine::make_rows(Rows& R, int cap, bool batch) {
         R.aq[lay] = dzero<uint8_t>(MMQ::q8_bytes((int64_t) T, (int64_t) Q));
     }
     R.tq = dzero<uint8_t>(MMQ::q8_bytes((int64_t) n_ent, (int64_t) N));
-    R.tqs = dzero<float>(n_ent);
-    R.hqs = dzero<float>(n_ent);
+    R.tqs = dzero<float>((size_t) MMQ::scale_rows((int64_t) n_ent));
+    R.hqs = dzero<float>((size_t) MMQ::scale_rows((int64_t) n_ent));
     R.hq = dzero<uint8_t>(MMQ::q8_bytes((int64_t) n_ent, (int64_t) F));
     R.gu = dzero<float>(n_ent * 2 * F);
     R.h = dzero<float>(n_ent * F);
@@ -207,7 +194,6 @@ void Engine::make_rows(Rows& R, int cap, bool batch) {
     R.ids_rows = MMQ::ids_table_rows((int64_t) n_ent);
     R.ent_dst = dzero<int32_t>((size_t) R.ids_rows);
     R.ident = dzero<int32_t>((size_t) R.ids_rows);
-    CK(cudaDeviceSynchronize());   // (the zeroing is not the stream's: it would land on the map)
     MMQ::iota(R.ident, R.ids_rows, st);
     R.ent_row = dzero<int32_t>(n_ent);
     R.ent_exp = dzero<int32_t>(n_ent);
@@ -257,31 +243,29 @@ int Engine::tc_segments(int T, long long cells, bool window) {
 }
 
 void Engine::chunk_parts(Rows& R, std::vector<void*>& devs) {
-    const size_t d0 = g_owned ? g_owned->dev.size() : 0;
+    const size_t d0 = owned_count(&Owned::dev);
     const size_t prow = (size_t) chunk_cap * (size_t) m->g.n_head, D_ = (size_t) m->g.head_dim;
     R.rpart = dzero<float>(cards.size() * prow * (D_ + 2));
     R.tpart = dzero<float>(prow * (D_ + 2));
-    if (g_owned) devs.insert(devs.end(), g_owned->dev.begin() + (long) d0, g_owned->dev.end());
+    const std::vector<void*> made = owned_since(&Owned::dev, d0);
+    devs.insert(devs.end(), made.begin(), made.end());
 }
 
 void Engine::chunk_alloc(int rows) {
-    const size_t d0 = g_owned ? g_owned->dev.size() : 0, h0 = g_owned ? g_owned->pinned.size() : 0;
+    const size_t d0 = owned_count(&Owned::dev), h0 = owned_count(&Owned::pinned);
     P = Rows{};
     make_rows(P, rows, true);
     P2 = Rows{};
     if (chunk_sets() > 1 && rows <= kStageRows) make_rows(P2, rows, true);
-    if (g_owned) {
-        ck_dev.assign(g_owned->dev.begin() + (long) d0, g_owned->dev.end());
-        ck_pin.assign(g_owned->pinned.begin() + (long) h0, g_owned->pinned.end());
-    }
+    ck_dev = owned_since(&Owned::dev, d0);
+    ck_pin = owned_since(&Owned::pinned, h0);
     chunk_cap = rows;
     chunk_rows = rows;
     if (!cards.empty()) {
         chunk_parts(P, ck_dev);
         if (P2.cap > 0) chunk_parts(P2, ck_dev);
     }
-    CK(cudaDeviceSynchronize());   // (the buffers' zeroing has run: the stream does not wait for it)
-    if (sat) {                     // the split's card: the same rows there, and the pinned rows between the two
+    if (sat) {   // the split's card: the same rows there, and the pinned rows between the two
         use_card(true);
         // (kept when the chunk shrinks: their pages are most of a resize's time; the way back is the stages')
         auto regrow = [&](float*& q, int& have, int want) {
@@ -292,17 +276,15 @@ void Engine::chunk_alloc(int rows) {
         };
         regrow(sat->cpin, sat->carry_rows, rows);
         if (P2.cap > 0) regrow(sat->cpin_back, sat->back_rows, rows);
-        const size_t s0 = g_owned ? g_owned->dev.size() : 0, p0 = g_owned ? g_owned->pinned.size() : 0;
+        const size_t s0 = owned_count(&Owned::dev), p0 = owned_count(&Owned::pinned);
         sat->P = Rows{};
         make_rows(sat->P, rows, true);
         if (!cards.empty()) {
             std::vector<void*> listed_below;
             chunk_parts(sat->P, listed_below);
         }
-        if (g_owned) {
-            sat->ck_dev.assign(g_owned->dev.begin() + (long) s0, g_owned->dev.end());
-            sat->ck_pin.assign(g_owned->pinned.begin() + (long) p0, g_owned->pinned.end());
-        }
+        sat->ck_dev = owned_since(&Owned::dev, s0);
+        sat->ck_pin = owned_since(&Owned::pinned, p0);
         CK(cudaDeviceSynchronize());
         use_card(false);
     }
@@ -734,15 +716,25 @@ void Engine::make_ram_experts() {
         uint8_t* const at = dalloc<uint8_t>(bytes + kWeightPad);
         size_t off = 0;
         xc->blob.assign(nl, std::vector<unsigned long long>(ne, 0));
+        // every copy queued at once (one submission where the arena is pinned in one block), then waited for
+        std::vector<void*> to;
+        std::vector<const void*> from;
+        std::vector<size_t> sizes;
         for (size_t l = 0; l < nl; ++l) {
             const Layer& L = m->layers[l];
             for (size_t x = 0; x < L.blob_h.size(); ++x) {
                 if (L.blob_h[x] == nullptr) continue;
-                CK(cudaMemcpy(at + off, L.blob_h[x], L.stride, cudaMemcpyHostToDevice));
+                to.push_back(at + off);
+                from.push_back(L.blob_h[x]);
+                sizes.push_back(L.stride);
                 xc->blob[l][x] = (unsigned long long) (uintptr_t) (at + off);
                 off += L.stride;
             }
         }
+        if (!lamina::core::copy_runs(to.data(), from.data(), sizes.data(), to.size(), m->arena_pages == nullptr,
+                                     xc->st))
+            CK(cudaGetLastError());
+        CK(cudaStreamSynchronize(xc->st));
         CK(cudaMemset(at + bytes, 0, kWeightPad));
         xc->ptr_h = hzero<unsigned long long>(n_ent);
         xc->ptr_d = dzero<unsigned long long>(n_ent);
@@ -1501,11 +1493,8 @@ void Engine::head_all(Rows& R, int T, int n) {
 void Engine::embed_row(int32_t tok, float* row) {
     const Geometry& g = m->g;
     const size_t N = (size_t) g.n_embd;
-    const ggml_type_traits* tr =
-        m->embd_type != GgmlType::F32 ? ggml_get_type_traits((ggml_type) m->embd_type) : nullptr;
-    const uint8_t* src = m->embd.get() + (size_t) tok * m->embd_row;
-    if (tr) tr->to_float(src, row, (int64_t) N);
-    else std::memcpy(row, src, N * 4);
+    // (a type the file check took: floats_readable)
+    lamina::core::read_floats((uint32_t) m->embd_type, m->embd.get() + (size_t) tok * m->embd_row, N, row);
     double ss = 0;
     for (size_t i = 0; i < N; ++i) ss += (double) row[i] * (double) row[i];
     const float inv = 1.0f / std::sqrt((float) (ss / (double) N) + g.eps);
@@ -1611,11 +1600,7 @@ std::vector<int32_t> Engine::spark_draft(int32_t x, int n, float min_p) {
         if (!use_graphs) {
             launches();
         } else {
-            if (exec == nullptr) {
-                CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-                launches();
-                exec = graph_end(st);
-            }
+            if (exec == nullptr) exec = graph_capture(st, launches);
             CK(cudaGraphLaunch(exec, st));
         }
         CK(cudaStreamSynchronize(st));
@@ -2012,9 +1997,17 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
         if (segs.empty()) {
             cur_segs = &segs;
             capturing = true;
-            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-            launches(D, T, n_head, p0, !waits);
-            seg_cut(Seg{});   // (the last)
+            try {
+                capture_begin(st);
+                launches(D, T, n_head, p0, !waits);
+                seg_cut(Seg{});   // (the last)
+            } catch (...) {       // a recording that throws: the segment it records ended, the ones made dropped
+                capture_abandon(st);
+                capturing = false;
+                for (const Seg& sg : segs) graph_drop(sg.exec);
+                segs.clear();
+                throw;
+            }
             capturing = false;
         } else {
             for (Seg& sg : segs) {
@@ -2057,11 +2050,7 @@ bool Engine::forward(const int32_t* tok, int T, int n_head, bool window) {
         if (n_head > 0) lg_rows = &D;
     } else {
         cudaGraphExec_t& exec = graphs[key];
-        if (exec == nullptr) {
-            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-            launches(D, T, n_head, p0, !waits);
-            exec = graph_end(st);
-        }
+        if (exec == nullptr) exec = graph_capture(st, [&] { launches(D, T, n_head, p0, !waits); });
         CK(cudaGraphLaunch(exec, st));
         if (n_head > 0) lg_rows = &D;
     }

@@ -1,8 +1,8 @@
 // src/platform/cpu_floor.cpp - lamina-engine's and lamina's CPU check, before anything else of theirs runs: the
-// engine's CPU kernels and ggml-cpu are built for AVX2 (with FMA and F16C), and on a CPU without it a program would
-// stop at an illegal instruction somewhere in its start. Its initializer runs ahead of the libraries' (MSVC's lib
-// segment, GCC's constructor priority 101), in a file compiled for the x86-64 baseline. A source of each program
-// (CMakeLists.txt): a static library's member that nothing calls is not linked in.
+// engine's CPU kernels and ggml-cpu are built for AVX2 (with FMA, F16C, BMI1 and BMI2), and on a CPU without it a
+// program would stop at an illegal instruction somewhere in its start. Its initializer runs ahead of the libraries'
+// (MSVC's lib segment, GCC's constructor priority 101), in a file compiled for the x86-64 baseline. A source of each
+// program (CMakeLists.txt): a static library's member that nothing calls is not linked in.
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
 #include <cstdio>

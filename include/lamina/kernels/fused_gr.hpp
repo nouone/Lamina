@@ -48,7 +48,7 @@ struct FusedGrArgs {
     const uint16_t* s_down = nullptr;     ///< its f16 scales [hc_lr][hc*n_embd/32]
     const int8_t* q_up = nullptr;         ///< w_up in 8 bits [hc*n_embd][hc_lr], or null (w_up)
     const uint16_t* s_up = nullptr;       ///< its f16 scales [hc*n_embd][hc_lr/32]
-    float eps = (float) lamina::core::kCompiledGeometry.rms_eps;
+    float eps = lamina::core::kRmsEps;
     uint32_t eps_pad = 0;
     float* lo = nullptr;                ///< workspace, hc_lr floats
     float* rs = nullptr;                ///< workspace, hc floats
@@ -73,5 +73,10 @@ constexpr int kFusedGrMaxT = kMmvqMaxCols;
 size_t fused_gr_scratch_bytes();
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* scratch, void* stream,
                          int shape = lamina::core::kShapeFlashNext);
+/// fused_gr_read_multi of n_tok tokens laid out one after another: `first` holds token 0's pointers and every token's
+/// weights and settings, token t's being first's t tokens on at the shape's widths (R and R_out a stack of hc x n_embd
+/// floats a token, bo_prev, mixed and est n_embd, inj_prev, rs and inject_out hc, lo hc_lr; a null one stays null).
+void fused_gr_read_tokens(const FusedGrArgs& first, int n_tok, float* scratch, void* stream,
+                          int shape = lamina::core::kShapeFlashNext);
 
 }   // namespace lamina::kernels

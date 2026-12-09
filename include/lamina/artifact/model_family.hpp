@@ -5,8 +5,7 @@
 // reader, the geometry and the layout tables know both.  Hy4-flash (`hy_v4_flash`) shares no layer with them: its
 // geometry and layout are lamina/hy4/geometry.hpp's; nor does Inkling 2 (`inkling2`, `inkling2_loop`:
 // lamina/inkling2/geometry.hpp).  Each family runs on an engine path of its own, which `lamina-engine` switches to
-// by the file's family (src/program/family_switch.cpp); a build without a family's path runs its file on
-// Flash-Next's, which refuses another family's geometry by name (core::compiled_geometry_mismatch).
+// by the file's family (src/program/family_switch.cpp; every CUDA build holds each path).
 //
 // No dependencies: the GGUF reader (the architecture guard) and the core geometry both include this.
 #pragma once
@@ -34,19 +33,6 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
     // two layouts of the same tensors: unsloth's files and mainline llama.cpp's (lamina/inkling2/geometry.hpp)
     if (arch == "inkling2" || arch == "inkling2_loop") return ModelFamily::Inkling2;
     return ModelFamily::Unknown;
-}
-
-/// The family's architecture string, Inkling 2's in unsloth's layout (mainline's says inkling2_loop): a file's own
-/// (its keys' prefix, what a message names it by) is lamina::architecture's.
-inline const char* model_family_arch(ModelFamily f) {
-    switch (f) {
-        case ModelFamily::Qwen4Exp: return "qwen4exp";
-        case ModelFamily::Qwen35Moe: return "qwen35moe";
-        case ModelFamily::Qwen35: return "qwen35";
-        case ModelFamily::HyV4Flash: return "hy_v4_flash";
-        case ModelFamily::Inkling2: return "inkling2";   // unsloth's files; mainline's layout says inkling2_loop
-        default: return "";
-    }
 }
 
 /// The model's name for messages.

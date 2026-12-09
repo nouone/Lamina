@@ -443,12 +443,14 @@ void Engine::experts_batch(Rows& R, const Layer& L, int T, int v) {
         p.w = L.slots + off;
         p.n = ns;
         p.bounds = R.bounds;
+        p.bounds_h = dev ? nullptr : R.bounds_h;   // (grouped on the card: the bounds are the card's alone)
         p.max_rows = max_rows;
         mmq->run(p, st);
         if (n_gpu == ns) return;
         p.w = xs + off;
         p.n = n_gpu - ns;
         p.bounds = R.bounds + ns;
+        p.bounds_h = dev ? nullptr : R.bounds_h + ns;
         p.max_rows = max_x;
         mmq->run(p, st);
     };
@@ -576,7 +578,7 @@ void Engine::experts_batch(Rows& R, const Layer& L, int T, int v) {
             cdst_p[k++] = R.ent_dst_h[i];
         }
     }
-    pool->run_split_multi_native(L.fmt, jobs.data(), (int) jobs.size());
+    pool->run_native(L.fmt, jobs.data(), (int) jobs.size());
     CK(cudaMemcpyAsync(x_rows, crow_p, (size_t) k * N * 4, cudaMemcpyHostToDevice, st));
     CK(cudaMemcpyAsync(x_dst, cdst_p, (size_t) k * 4, cudaMemcpyHostToDevice, st));
     const long long all = (long long) k * N;
@@ -1497,7 +1499,7 @@ void Engine::cross(Rows& R, int T, int v) {
         seg_cut(sg);
     }
     carry(there);
-    if (capturing) CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    if (capturing) capture_begin(st);
     (void) carry_list(to, v, a.buf);
     a.pack = cross_peer && pull ? from_pack : to_pack;
     if (!cross_peer) CK(cudaMemcpyAsync(a.pack, sat->pin, bytes, cudaMemcpyHostToDevice, st));

@@ -3,6 +3,7 @@
 #include "lamina/core/hash.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -79,12 +80,13 @@ ServeInput::ServeInput(bool console_quit) : q_(std::make_shared<Queue>()), stop(
         std::string l;
         while (io.read_line(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
+            std::lock_guard<std::mutex> lk(q->mu);
             if (l == proto::kStop) {
+                ++q->stops;
                 q->stop.store(true);
                 continue;
             }
-            std::lock_guard<std::mutex> lk(q->mu);
-            q->lines.push_back(l);
+            q->lines.push_back({l, q->stops});
             q->cv.notify_one();
         }
         std::lock_guard<std::mutex> lk(q->mu);
@@ -93,9 +95,10 @@ ServeInput::ServeInput(bool console_quit) : q_(std::make_shared<Queue>()), stop(
     });
     if (console_quit && !io.in_process)
         console_quit_.emplace([q = q_] {
-            q->stop.store(true);
             std::lock_guard<std::mutex> lk(q->mu);
-            q->lines.push_front("QUIT");
+            ++q->stops;
+            q->stop.store(true);
+            q->lines.push_front({"QUIT", q->stops});
             q->cv.notify_one();
         });
 }
@@ -115,17 +118,29 @@ bool ServeInput::next(std::string& line) {
     std::unique_lock<std::mutex> lk(q_->mu);
     q_->cv.wait(lk, [&] { return q_->eof || !q_->lines.empty(); });
     if (q_->lines.empty()) return false;
-    line = std::move(q_->lines.front());
+    line = std::move(q_->lines.front().text);
+    taken_stops_ = q_->lines.front().stops;
     q_->lines.pop_front();
     return true;
+}
+
+bool ServeInput::next(std::string& line, const std::function<bool()>& idle) {
+    while (!ready() && idle()) {}
+    return next(line);
 }
 
 bool ServeInput::poll(std::string& line) {
     std::lock_guard<std::mutex> lk(q_->mu);
     if (q_->lines.empty()) return false;
-    line = std::move(q_->lines.front());
+    line = std::move(q_->lines.front().text);
+    taken_stops_ = q_->lines.front().stops;
     q_->lines.pop_front();
     return true;
+}
+
+void ServeInput::start_request() {
+    std::lock_guard<std::mutex> lk(q_->mu);
+    if (q_->stops == taken_stops_) q_->stop.store(false);
 }
 
 bool ServeInput::ready() {
@@ -292,6 +307,15 @@ std::string parse_gen(const char* p, bool geni, GenRequest& r,
                 r.img_keys.push_back((uint64_t) x);
                 q = *qe == ',' ? qe + 1 : qe;
             }
+        } else if (key == "score") {
+            r.score.clear();
+            for (const char* q = v; *q != '\0';) {
+                char* qe = nullptr;
+                const long id = std::strtol(q, &qe, 10);
+                if (qe == q) break;
+                r.score.push_back((int32_t) id);
+                q = *qe == ':' ? qe + 1 : qe;
+            }
         } else if (own) {
             own(key, v);
         }
@@ -312,6 +336,7 @@ std::string parse_gen(const char* p, bool geni, GenRequest& r,
 std::string gen_fits(const GenRequest& r, int64_t n_vocab, int64_t room) {
     for (const int32_t t : r.ids)
         if (t < 0 || t >= n_vocab) return "a token id is outside the vocabulary";
+    if (std::string bad = bias_problem(r.smp, n_vocab); !bad.empty()) return bad;
     if ((int64_t) r.ids.size() > room || r.max_new > room - (int64_t) r.ids.size()) {
         char b[160];
         std::snprintf(b, sizeof b, "prompt (%zu tokens) + max_new (%lld) exceeds the context (%lld)", r.ids.size(),
@@ -359,9 +384,30 @@ void print_gen(const std::vector<int32_t>& gen) {
     serve_print("%s\n", line.c_str());
 }
 
+void print_logprobs(const std::vector<int32_t>& ids, const float* row, int64_t n_vocab) {
+    std::string line(proto::kLogprobs);
+    if (row != nullptr) {
+        float mx = -INFINITY;
+        for (int64_t i = 0; i < n_vocab; ++i)
+            if (std::isfinite(row[i]) && row[i] > mx) mx = row[i];
+        double sum = 0.0;
+        for (int64_t i = 0; i < n_vocab; ++i)
+            if (std::isfinite(row[i])) sum += std::exp((double) row[i] - mx);
+        const double lse = (double) mx + std::log(sum);
+        char b[48];
+        for (const int32_t id : ids) {
+            const bool ok = id >= 0 && id < n_vocab && std::isfinite(row[id]);
+            std::snprintf(b, sizeof b, " %d:%.6g", (int) id, ok ? (float) ((double) row[id] - lse) : -INFINITY);
+            line += b;
+        }
+    }
+    serve_print("%s\n", line.c_str());
+}
+
 void print_done(const DoneLine& d) {
-    serve_print("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld 0 0 0.0 %lld 0\n", d.produced, d.prompt,
-                d.prompt_ms, d.decode_ms, d.finish, d.accepted, d.offered, d.reused, d.hits, d.lookups, d.read);
+    serve_print("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld 0 0 0.0 %lld %lld\n", d.produced, d.prompt,
+                d.prompt_ms, d.decode_ms, d.finish, d.accepted, d.offered, d.reused, d.hits, d.lookups, d.read,
+                d.offloaded);
 }
 
 void print_request_line(size_t prompt, size_t reused, double prompt_ms, long long generated, double gen_ms,

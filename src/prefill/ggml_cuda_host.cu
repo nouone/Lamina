@@ -1,6 +1,7 @@
 // src/prefill/ggml_cuda_host.cu - the host-side symbols of llama.cpp's ggml-cuda that its
 // MMQ and quantize code reference, for the MMQ kernels compiled into lamina_mmq without the rest of ggml-cuda.cu.
 #include "common.cuh"
+#include "graph.cuh"   // ggml_cuda_stream_context, which the context owns
 #include "lamina/core/emulate.hpp"
 
 #include <cstdio>
@@ -13,6 +14,12 @@
     std::fprintf(stderr, "ggml-cuda (lamina mmq): %s: %s\n  in %s at %s:%d\n", msg, stmt, func, file, line);
     std::abort();
 }
+
+#if defined(GGML_CUDA_USE_PDL)
+// ggml-cuda launches some kernels with programmatic dependent launch where this says so: never here, so each launch
+// waits for the one before it, as the engine's own kernels and the stream order they share expect
+bool ggml_cuda_kernel_can_use_pdl(const void*) { return false; }
+#endif
 
 int ggml_cuda_get_device() {
     int id = 0;
@@ -45,11 +52,14 @@ const ggml_cuda_device_info& ggml_cuda_info() {
                    10 * lamina::cc_minor_of(attr(cudaDevAttrComputeCapabilityMinor));   // LAMINA_EMULATE_CC
             d.smpbo = lamina::smem_optin_of(attr(cudaDevAttrMaxSharedMemoryPerBlockOptin));
             d.integrated = attr(cudaDevAttrIntegrated) != 0;
+            d.type = d.integrated ? GGML_BACKEND_DEVICE_TYPE_IGPU : GGML_BACKEND_DEVICE_TYPE_GPU;
             d.supports_cooperative_launch = attr(cudaDevAttrCooperativeLaunch) != 0;
             d.nsm = attr(cudaDevAttrMultiProcessorCount);
             d.smpb = (size_t) attr(cudaDevAttrMaxSharedMemoryPerBlock);
             d.warp_size = attr(cudaDevAttrWarpSize);
             d.vmm = false;
+            d.vmm_granularity = 0;
+            d.prefer_fp32_acc = false;
             d.total_vram = prop.totalGlobalMem;
             d.physical_device = id;
             d.physical_share_count = 1;
@@ -98,8 +108,13 @@ struct CachingPool : ggml_cuda_pool {
 };
 }   // namespace
 
-std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(int, int) {
+std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(ggml_backend_cuda_context&, int, int) {
     return std::unique_ptr<ggml_cuda_pool>(new CachingPool());
 }
 
+ggml_backend_cuda_context::ggml_backend_cuda_context(int device)
+    : device(device), name(GGML_CUDA_NAME + std::to_string(device)),
+      concurrent_stream_context(std::make_unique<ggml_cuda_stream_context>()) {}
+
+// the engine makes no streams, cuBLAS handles or events through the context: nothing to release but the pools
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {}

@@ -3,6 +3,7 @@
 // products' GPUs.
 #include "q36_model.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/dequant.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/cuda_host.hpp"
@@ -28,7 +29,6 @@ namespace lamina::qwen35 {
 
 using lamina::GgmlType;
 using lamina::kMiB;
-using lamina::core::dmalloc;
 using lamina::core::Fatal;
 using lamina::core::ms_since;
 using Clock = std::chrono::steady_clock;
@@ -131,9 +131,8 @@ bool plan_stages(Model& m, const lamina::GgufModel& gm, const std::vector<int>& 
     for (size_t si = 0; si < gm.size(); ++si)
         for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
             const uint64_t b = lamina::tensor_payload_bytes(t);
-            if (t.name.rfind("blk.", 0) == 0) {
-                const size_t l = (size_t) std::strtoull(t.name.c_str() + 4, nullptr, 10);
-                if (l <= nl) cost[l] += b;
+            if (const int64_t l = lamina::block_layer(t.name); l >= 0) {
+                if ((size_t) l <= nl) cost[(size_t) l] += b;
             } else if (t.name == "token_embd.weight") {
                 embd += b;
             } else {
@@ -265,14 +264,10 @@ struct LoraPair {
 /// An adapter file lora_file_problem has taken, read as llama.cpp reads one: its alpha, task name and prompt prefix,
 /// and its pairs (each .lora_a with its .lora_b; the norms' vectors left out, as llama.cpp leaves them).
 void lora_read(const lamina::GgufFile& f, LoraAdapter& ad, std::vector<LoraPair>& pairs) {
-    auto str = [&](const char* k) -> std::string {
-        const lamina::MetaValue* v = f.get(k);
-        return v != nullptr && v->type == lamina::MetaType::STRING ? v->s : "";
-    };
     if (const lamina::MetaValue* v = f.get("adapter.lora.alpha"); v != nullptr && v->is_num())
         ad.alpha = (float) v->num();
-    ad.task_name = str("adapter.lora.task_name");
-    ad.prompt_prefix = str("adapter.lora.prompt_prefix");
+    ad.task_name = lamina::meta_string(f, "adapter.lora.task_name");
+    ad.prompt_prefix = lamina::meta_string(f, "adapter.lora.prompt_prefix");
     std::map<std::string, LoraPair> by;
     for (const lamina::TensorInfo& t : f.tensors()) {
         const std::string& n = t.name;
@@ -290,7 +285,7 @@ void lora_read(const lamina::GgufFile& f, LoraAdapter& ad, std::vector<LoraPair>
     for (auto& [name, p] : by) pairs.push_back(p);
 }
 
-int lora_rank_pad(int r) { return (r + q36lora::kGroup - 1) / q36lora::kGroup * q36lora::kGroup; }
+int lora_rank_pad(int r) { return (int) lamina::core::lora_padded_rank(r); }
 /// a pair kept in F32 (a part in F32 or BF16) or F16 (both in F16 or Q8_0)
 bool lora_f32(const LoraPair& p) {
     return p.a->type == GgmlType::F32 || p.a->type == GgmlType::BF16 || p.b->type == GgmlType::F32 ||
@@ -300,9 +295,7 @@ uint64_t lora_pair_bytes(const LoraPair& p) {
     return (p.a->shape[0] + p.b->shape[1]) * (uint64_t) lora_rank_pad((int) p.a->shape[1]) * (lora_f32(p) ? 4 : 2);
 }
 /// blk.N's N (the MTP block's too), else -1
-int64_t lora_block(const std::string& name) {
-    return name.rfind("blk.", 0) == 0 ? std::strtoll(name.c_str() + 4, nullptr, 10) : -1;
-}
+int64_t lora_block(const std::string& name) { return lamina::block_layer(name); }
 
 /// The adapters' bytes on the GPUs per block (the MTP block at n_layers), the head's at n_layers + 1: the split's plan.
 bool lora_scan(const std::vector<LoraSpec>& specs, int64_t n_layers, std::vector<uint64_t>& cost, std::string& err) {
@@ -326,16 +319,12 @@ bool lora_scan(const std::vector<LoraSpec>& specs, int64_t n_layers, std::vector
 }
 
 /// The product a pair adds to, by its tensor's name: the Mat's pairs slot (or the F32 alpha / beta product's), its GPU
-/// and widths; false with the reason for a name this path has no product for (llama.cpp's "does not exist in base
-/// model") or does not take an adapter's pair at (the embedding, the router, the routed experts).
-bool lora_target(Model& m, const std::string& name, const LoraMat**& slot, int& dev, int& n_in, int& n_out,
-                 std::string& why) {
+/// and widths; false for a name this path has no product for or takes no pair at (lora_file_problem, which the load
+/// runs first, says which).
+bool lora_target(Model& m, const std::string& name, const LoraMat**& slot, int& dev, int& n_in, int& n_out) {
     const auto& g = m.g;
     auto take = [&](Mat& w, int d) {
-        if (w.d == nullptr) {
-            why = "the model has no such tensor";
-            return false;
-        }
+        if (w.d == nullptr) return false;
         slot = &w.lora;
         dev = d;
         n_in = w.n_in;
@@ -343,16 +332,9 @@ bool lora_target(Model& m, const std::string& name, const LoraMat**& slot, int& 
         return true;
     };
     if (name == "output.weight") return take(m.head, m.stage_dev.back());
-    if (name == "token_embd.weight") {
-        why = "this path takes no pair for the embedding";
-        return false;
-    }
     const int64_t l = lora_block(name);
     const size_t dot = name.find('.', 4);
-    if (l < 0 || l > g.n_layers || (l == g.n_layers && !m.has_mtp) || dot == std::string::npos) {
-        why = "the model has no such tensor";
-        return false;
-    }
+    if (l < 0 || l > g.n_layers || (l == g.n_layers && !m.has_mtp) || dot == std::string::npos) return false;
     Layer& L = l == g.n_layers ? m.mtp : m.layers[(size_t) l];
     const int d = m.dev_of(l);
     const std::string s = name.substr(dot + 1);
@@ -377,26 +359,15 @@ bool lora_target(Model& m, const std::string& name, const LoraMat**& slot, int& 
         n_out = (int) g.ssm_v_heads;
         return true;
     }
-    if (s.find("_exps.") != std::string::npos) why = "this path takes no pair for the routed experts";
-    else if (s.rfind("ffn_gate_inp", 0) == 0)
-        why = "this path takes no pair for the router or the shared expert's gate";
-    else why = "the model has no such tensor";
-    return false;
+    return false;   // the routed experts, the router, the shared expert's gate, a tensor the model lacks
 }
 
-/// floats to the current GPU: in F32, or rounded to F16
-void* lora_upload(const std::vector<float>& v, bool f32) {
-    void* d = nullptr;
-    if (f32) {
-        CK(dmalloc(&d, v.size() * 4));
-        CK(cudaMemcpy(d, v.data(), v.size() * 4, cudaMemcpyHostToDevice));
-        return d;
-    }
+/// floats to the current GPU, in `arena`: in F32, or rounded to F16
+void* lora_upload(lamina::core::WeightArena& arena, const std::vector<float>& v, bool f32) {
+    if (f32) return arena.copy(v.data(), v.size() * 4);
     std::vector<__half> h(v.size());
     for (size_t i = 0; i < v.size(); ++i) h[i] = __float2half_rn(v[i]);
-    CK(dmalloc(&d, h.size() * 2));
-    CK(cudaMemcpy(d, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
-    return d;
+    return arena.copy(h.data(), h.size() * 2);
 }
 
 /// --lora's files onto the loaded model: each pair checked against its product (llama.cpp's checks) and placed on the
@@ -415,21 +386,16 @@ bool load_loras(Model& m, const std::vector<LoraSpec>& specs, std::string& err) 
             for (const LoraPair& p : pairs) {
                 const LoraMat** slot = nullptr;
                 int dev = 0, n_in = 0, n_out = 0;
-                std::string why;
-                if (!lora_target(m, p.name, slot, dev, n_in, n_out, why)) {
-                    err = ad.path + ": " + p.name + ": " + why;
+                if (!lora_target(m, p.name, slot, dev, n_in, n_out)) {
+                    err = ad.path + ": " + p.name + ": the model has no product that takes it";
                     return false;
                 }
                 const int rank = (int) p.a->shape[1], rp = lora_rank_pad(rank);
-                if ((int64_t) p.a->shape[0] != n_in || (int64_t) p.b->shape[1] != n_out) {
-                    err = ad.path + ": " + p.name + " is " + std::to_string(n_in) + " x " + std::to_string(n_out) +
-                          " in the model, its pair " + std::to_string(p.a->shape[0]) + " x " +
-                          std::to_string(p.b->shape[1]) + " (an adapter of another model?)";
-                    return false;
-                }
-                if (n_in % 8 != 0 || rp > q36lora::kMaxR) {
-                    err = ad.path + ": " + p.name + ": rank " + std::to_string(rank) + " over " + std::to_string(n_in) +
-                          " inputs (ranks up to " + std::to_string(q36lora::kMaxR) + ", inputs a multiple of 8)";
+                // (lora_file_problem held the file to it before the load; held again over what is read now)
+                if (std::string e = lamina::core::lora_pair_problem(p.name, n_in, n_out, (int64_t) p.a->shape[0],
+                                                                    (int64_t) p.b->shape[1], rank);
+                    !e.empty()) {
+                    err = ad.path + ": " + e;
                     return false;
                 }
                 if (!tensor_floats(*p.a, f.tensor_data(*p.a), fa) || !tensor_floats(*p.b, f.tensor_data(*p.b), fb)) {
@@ -447,8 +413,8 @@ bool load_loras(Model& m, const std::vector<LoraSpec>& specs, std::string& err) 
                 sg.rank_true = (float) rank;
                 sg.f32 = lora_f32(p);
                 CK(cudaSetDevice(dev));
-                sg.a = lora_upload(pa, sg.f32);
-                sg.b = lora_upload(pb, sg.f32);
+                sg.a = lora_upload(m.weights, pa, sg.f32);
+                sg.b = lora_upload(m.weights, pb, sg.f32);
                 ad.bytes += (pa.size() + pb.size()) * (sg.f32 ? 4 : 2);
                 LoraMat*& lm = made[slot];
                 if (lm == nullptr) {
@@ -496,6 +462,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     if (const lamina::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
     m.end_ids = gm.meta().end_ids();
     m.chat = gm.meta().chat_tokens();
+    m.special_ids = gm.meta().special_ids();
     // each adapter against the model, from their headers, before anything is placed (lamina check says the same)
     for (const LoraSpec& sp : lora_specs) {
         try {
@@ -513,7 +480,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     if (!lora_scan(lora_specs, m.g.n_layers, lora_cost, err)) return false;
     if (!plan_stages(m, gm, devs, split, ctx, ctx_auto, chunk, lora_cost, err)) return false;
     uint64_t bytes = 0;
-    const lamina::core::GgufLoader GL(gm);
+    const lamina::core::GgufLoader GL(gm, m.weights);
     std::map<int, std::vector<lamina::core::Upload>> uploads;   // each GPU's matrices, sent at the load's end
     auto find = [&](const std::string& name, size_t& s) { return GL.find(name, &s); };
     auto f32 = [&](const std::string& name) -> const float* {
@@ -525,12 +492,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         Mat w;
         w.type = (int) t->type;
         w.n_in = (int) t->shape[0];
-        w.n_out = (int) t->shape[1];
-        if (!K::native_mmvq_supported(w.type)) {
-            std::fprintf(stderr, "lamina: %s is %s, which the native MMVQ does not take\n", name.c_str(),
-                         t->type_name());
-            throw Fatal{1};
-        }
+        w.n_out = (int) t->shape[1];   // (a type the native MMVQ takes: qwen35_file_problem, which load() runs first)
         int dev = 0;
         CK(cudaGetDevice(&dev));
         w.d = GL.device_room(name, uploads[dev]);   // (with the zeroed tail: the prompt chunks run MMQ over them)
@@ -579,7 +541,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         y.sh_up = mat(L(l, "ffn_up_shexp.weight"));
         y.sh_down = mat(L(l, "ffn_down_shexp.weight"));
         y.sh_gate_inp = f32(L(l, "ffn_gate_inp_shexp.weight"));
-        CK(dmalloc(&y.router_ext, (size_t) (g.n_expert + 1) * g.n_embd * 4));
+        y.router_ext = reinterpret_cast<float*>(m.weights.take((size_t) (g.n_expert + 1) * g.n_embd * 4));
         CK(cudaMemcpy(y.router_ext, y.router, (size_t) g.n_expert * g.n_embd * 4, cudaMemcpyDeviceToDevice));
         CK(cudaMemcpy(y.router_ext + (size_t) g.n_expert * g.n_embd, y.sh_gate_inp, (size_t) g.n_embd * 4,
                       cudaMemcpyDeviceToDevice));
@@ -615,23 +577,17 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         size_t s = 0;
         const lamina::TensorInfo* t = find("token_embd.weight", s);
         m.embd_type = (int) t->type;
-        m.embd_rows = (int64_t) t->shape[1];
-        if (!K::iq_supported(m.embd_type) || t->shape[0] % 256 != 0) {   // iq_embed_rows' types (it ends the process)
-            std::fprintf(stderr, "lamina: token_embd.weight is %s, which the GPU embedding does not take\n",
-                         t->type_name());
-            throw Fatal{1};
-        }
+        m.embd_rows = (int64_t) t->shape[1];   // (rows iq_embed_rows reads: qwen35_file_problem)
         m.embd_row = row_bytes(m.embd_type, (int64_t) t->shape[0]);
         const uint64_t nb = lamina::tensor_payload_bytes(*t);
-        uint8_t* d = nullptr;
-        CK(dmalloc(&d, nb));
+        uint8_t* d = m.weights.take(nb);
         uploads[m.stage_dev.front()].push_back({d, gm.shard(s).tensor_data(*t), nb});
         m.embd = m.embd_mtp = d;
         bytes += nb;
         if (m.has_mtp && m.stage_dev.size() > 1) {   // the MTP block embeds its tokens on
                                                      // the last stage's GPU: a copy there
             CK(cudaSetDevice(m.stage_dev.back()));
-            CK(dmalloc(&d, nb));
+            d = m.weights.take(nb);
             uploads[m.stage_dev.back()].push_back({d, gm.shard(s).tensor_data(*t), nb});
             m.embd_mtp = d;
             bytes += nb;
@@ -639,7 +595,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     }
     for (const auto& [dev, jobs] : uploads) {   // the matrices' bytes: 8 threads a GPU, through pinned staging
         CK(cudaSetDevice(dev));
-        if (!lamina::core::upload_parallel(jobs, err)) return false;
+        if (!lamina::core::upload_parallel(jobs, "the dense weights' upload", err)) return false;
     }
     CK(cudaSetDevice(m.stage_dev.front()));
     std::fprintf(stderr,

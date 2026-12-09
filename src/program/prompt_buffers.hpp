@@ -30,7 +30,7 @@ cudaError_t res_put(int32_t* dst, const std::vector<int32_t>& res);
 
 /// Expert-cache slots lent to the batched prompt path for its buffers: the cache's last slots, as many as hold the
 /// buffers, while at least 128 stay.  `lend` takes their experts out of the residency table (the prompt path
-/// streams them instead), `give_back` copies them in again from the arena once the prompt is done.
+/// streams them instead), `give_back` (give_back_loans) copies them in again from the arena once the prompt is done.
 struct SlotLoan {
     lamina::core::ExpertCache* cache = nullptr;
     std::vector<int32_t>* res = nullptr;
@@ -51,9 +51,17 @@ struct SlotLoan {
     uint64_t bytes() const;
     int64_t slots() const;
     void lend();
-    /// After the borrower's last use: its GPU work is waited for first.
+    /// After the borrower's last use: give_back_loans of this one.
     bool give_back(lamina::core::ExpertSource& src, int64_t n_expert, std::string& err);
 };
+
+/// After the borrowers' last use: each loan's lent slots copied back from `src` once its GPU's work is waited for, as
+/// one submission on a stream of that GPU, every loan's queued before any is waited for (the GPUs' links copy at once:
+/// a 16K prompt's 1.1 GiB to an RTX 3090 over its x4 link took 184 ms, then 5 GiB to an RTX 5070 Ti 118 ms); then
+/// their residency tables, `main_device` current.  False with the reason where a lent slot's expert has no blob or a
+/// copy fails (each one's copies waited for all the same; the tables then left without the lent experts).
+bool give_back_loans(const std::vector<SlotLoan*>& loans, lamina::core::ExpertSource& src, int64_t n_expert,
+                     std::string& err);
 
 /// The prompt's counts into the tiers' usage, each layer's scaled to kPromptUsage: about a conversation's settled
 /// counts a layer (~30 routed entries a round kept at 0.7 an update), so the answer's own rounds soon outweigh
@@ -115,10 +123,10 @@ struct PromptBuffers {
     bool take(int64_t chunk, std::string& err, const std::vector<uint64_t>& split_need = {});
     /// After it: the lent slots refilled.
     bool give_back(lamina::core::ExpertSource& src, std::string& err);
-    /// After it, through the tiers of the loans' GPUs (null or off: that loan's blocking give_back): what the lent
-    /// slots take back (refill_plan, `routed` the prompt's counts) goes out as their moves at once, each admitted as
-    /// it lands while the first windows run (the blocking refill held a prompt up 0.12 s after 2K tokens, 0.31 s
-    /// after 16K: the 3090's share over its x4 link).
+    /// After it, through the tiers of the loans' GPUs (null or off: give_back_loans of those): what the lent slots
+    /// take back (refill_plan, `routed` the prompt's counts) goes out as their moves at once, each admitted as it
+    /// lands while the first windows run (the refill held a prompt up 0.12 s after 2K tokens, 0.31 s after 16K: the
+    /// 3090's share over its x4 link, then the 5070 Ti's).
     /// `gbps_of`: a card's link, the probe's GB/s (the refill's batches).
     bool give_back_tiers(lamina::core::AdaptiveTier* t1, lamina::core::AdaptiveTier* t2, lamina::core::AdaptiveTier* t3,
                          const std::vector<uint32_t>* routed, lamina::core::ExpertSource& src,

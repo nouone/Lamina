@@ -15,6 +15,7 @@
 // unit direction at scale 1 removes its component from every stream; at 1.78 it inverts 78% of it.
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/weights.hpp"
 
@@ -32,6 +33,10 @@ namespace lamina::core {
 /// tensors direction.<layer> from layer 1 on, each `n_embd` F32 values inside the file (its values are read as it
 /// loads: control_vector_tables); "" where it takes it
 std::string control_vector_problem(const GgufFile& f, int64_t n_embd);
+/// The compiled shape (kCompiledShapes) whose models take the control vector `f`, without a model to check it for
+/// (lamina check): the shape of its first direction's width, where control_vector_problem at that width finds
+/// nothing; -1 with `why` (at Qwen3.8-Flash-Next's width for a width no shape has)
+int control_vector_shape(const GgufFile& f, std::string& why);
 
 struct ControlVectorSpec {
     struct File {
@@ -62,15 +67,11 @@ bool control_vector_tables(const ControlVectorSpec& spec, int64_t n_layers, int6
 /// The tables on the current device, put into `table` as `blk.<l>.cvec`.
 class ControlVector {
 public:
-    ControlVector() = default;
-    ~ControlVector();
-    ControlVector(const ControlVector&) = delete;
-    ControlVector& operator=(const ControlVector&) = delete;
     bool load(const ControlVectorSpec& spec, const ModelGeometry& g, WeightTable& table, std::string& err);
     const ControlVectorTables& tables() const { return t_; }
 
 private:
-    void* dev_ = nullptr;
+    DeviceBuffer dev_;
     ControlVectorTables t_;
 };
 

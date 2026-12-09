@@ -89,6 +89,9 @@ std::string ple_consts_read(const GgufFile& meta, PleConsts& c) {
     return {};
 }
 
+namespace {
+
+/// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64
 uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
     // The first term is an ASSIGNMENT and the rest are XORed into it, which is how the source writes it
     // (`uint64_t mixed = ctx[0]*m[0]; for j=1.. mixed ^= ctx[j]*m[j];`).  Every product wraps mod 2^64,
@@ -97,6 +100,8 @@ uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
     for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * mult[j];
     return mixed;
 }
+
+}   // namespace
 
 void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const PleConsts& c, uint32_t* out) {
     const int n_prev = NGRAM_SIZE - 1;
@@ -158,15 +163,10 @@ struct PleTable::Impl {
     int type = GgmlType::IQ4_NL;   // a type ple_row_bytes takes
     int head_dim = PLE_HEAD_DIM;   // a row's values
     uint32_t row_bytes = PLE_ROW_BYTES_IQ4_NL;
-    mutable uint64_t bytes_read = 0;
     // Direct mode: the mapping above is released after the header parse and every row comes
     // from an unbuffered SSD read into `raw`.
     PleIo mode = PleIo::Mmap;
     lamina::ngram::PleReader reader;
-    lamina::ngram::PleReader::Ticket ticket;
-    bool pending = false;
-    uint32_t rows[PLE_N_HEADS] = {};
-    uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     // Ram mode: the table read into `ram_base` by `loader`; `ram` (the table's first row) valid once `ram_ready`
     std::string path;
     uint64_t table_offset = 0;
@@ -176,7 +176,6 @@ struct PleTable::Impl {
     std::atomic<bool> ram_ready{false}, cancel{false};
     std::thread loader;
     std::string ram_note;
-    bool pending_ram = false;   // the pending token's rows come from RAM
     // the read-ahead slots: a token's rows in flight from the SSD (`via_reader`), else read at collect
     struct Ahead {
         bool pending = false, via_reader = false;
@@ -384,7 +383,6 @@ void PleTable::close() {
     }
     impl_->reader.close();
     for (auto& a : impl_->aheads) a.pending = false;
-    impl_->pending = false;
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
@@ -416,13 +414,11 @@ void PleTable::wait_ram_load() {
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 int PleTable::head_dim() const { return impl_->head_dim; }
-uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
 void PleTable::read_row(uint32_t row, float* out160) const {
     if (impl_->from_ram()) {
         if (row >= impl_->n_rows) std::memset(out160, 0, (size_t) impl_->head_dim * sizeof(float));
         else ple_dequant_row(impl_->type, impl_->ram + (size_t) row * impl_->row_bytes, out160, impl_->head_dim);
-        impl_->bytes_read += impl_->row_bytes;
         return;
     }
     if (impl_->direct() && impl_->reader.is_open()) {
@@ -434,7 +430,6 @@ void PleTable::read_row(uint32_t row, float* out160) const {
             return;
         }
         ple_dequant_row(impl_->type, raw, out160, impl_->head_dim);
-        impl_->bytes_read += impl_->row_bytes;
         return;
     }
     if (impl_->data == nullptr || row >= impl_->n_rows) {
@@ -442,50 +437,9 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         return;
     }
     ple_dequant_row(impl_->type, impl_->data + (size_t) row * impl_->row_bytes, out160, impl_->head_dim);
-    impl_->bytes_read += impl_->row_bytes;
-}
-
-bool PleTable::issue(const uint32_t* rows16) {
-    std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
-    if (impl_->mode != PleIo::Mmap) {
-        if (impl_->pending) return false;   // one token in flight per table
-        impl_->pending_ram = impl_->from_ram();
-        if (!impl_->pending_ram) impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
-        impl_->pending = true;
-        return true;
-    }
-    impl_->will_need(rows16, PLE_N_HEADS);
-    impl_->pending = true;
-    return true;
-}
-
-bool PleTable::collect(float* out2560, std::string& err) {
-    if (!impl_->pending) {
-        err = "PleTable::collect without issue";
-        return false;
-    }
-    impl_->pending = false;
-    if (impl_->pending_ram) {
-        for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * impl_->head_dim);
-        return true;
-    }
-    if (impl_->mode != PleIo::Mmap) {
-        if (!impl_->reader.collect(impl_->ticket, err)) return false;
-        for (int h = 0; h < PLE_N_HEADS; ++h)
-            ple_dequant_row(impl_->type, impl_->raw + (size_t) h * impl_->row_bytes,
-                            out2560 + (size_t) h * impl_->head_dim, impl_->head_dim);
-        impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->row_bytes;
-        return true;
-    }
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(impl_->rows[h], out2560 + (size_t) h * impl_->head_dim);
-    return true;
 }
 
 bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
-    if (impl_->pending) {
-        err = "PleTable::gather_batch while a token is in flight";
-        return false;
-    }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->direct()) {
         std::vector<uint8_t> raw(n * impl_->row_bytes);
@@ -493,7 +447,6 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         if (!impl_->reader.collect(ticket, err)) return false;
         for (size_t i = 0; i < n; ++i)
             ple_dequant_row(impl_->type, raw.data() + i * impl_->row_bytes, out + i * impl_->head_dim, impl_->head_dim);
-        impl_->bytes_read += (uint64_t) n * impl_->row_bytes;
         return true;
     }
     // A mapped table not in the file cache serves this loop as serial demand faults, a random page at a time (16 a
@@ -544,7 +497,6 @@ bool PleTable::ahead_collect(int slot, float* out2560, std::string& err) {
     for (int h = 0; h < PLE_N_HEADS; ++h)
         ple_dequant_row(impl_->type, a.raw + (size_t) h * impl_->row_bytes, out2560 + (size_t) h * impl_->head_dim,
                         impl_->head_dim);
-    impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->row_bytes;
     return true;
 }
 
@@ -564,41 +516,6 @@ std::string PleTable::io_report() const {
                   s.submit_us / 1000.0, (unsigned long long) impl_->reader.cache_size(),
                   (unsigned long long) impl_->reader.cache_capacity());
     return buf;
-}
-
-void PleTable::gather(const uint32_t* rows16, float* out2560) const {
-    if (impl_->from_ram()) {
-        for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * impl_->head_dim);
-        return;
-    }
-    if (impl_->direct()) {
-        // `gather` stays const for its existing callers; the reader's state is the table's I/O state.
-        PleTable* self = const_cast<PleTable*>(this);
-        std::string err;
-        if (!self->issue(rows16) || !self->collect(out2560, err)) {
-            std::fprintf(stderr, "PleTable::gather: %s\n", err.empty() ? "a token is already in flight" : err.c_str());
-            std::memset(out2560, 0, (size_t) PLE_N_HEADS * impl_->head_dim * sizeof(float));
-        }
-        return;
-    }
-    // ================================ SIXTEEN SERIAL PAGE FAULTS, MEASURED ================================
-    //
-    // **THIS COST 2.10-2.61 ms PER TOKEN AND HAD NEVER BEEN IN ANY BUDGET AT ALL.**  The
-    // `token host phases` line put it second behind the layer loop among avoidable terms, and the arithmetic
-    // says why: the table is 320,001,536 rows of `PLE_ROW_BYTES_IQ4_NL` = 90 B in a 26.8 GB mapping, so the sixteen
-    // rows a token needs are 1,440 B - **0.5 MB/s**.  That is not bandwidth, it is latency: sixteen reads into
-    // sixteen different 4 KB pages scattered across 26.8 GB, taken ONE AT A TIME, and on this machine the PLE
-    // shard is 26.8 GB against 63 GB of RAM that the 31.6 GB expert arena is also competing for, so they are
-    // not in the OS cache.  Sixteen serial NVMe reads at ~150 us is 2.4 ms, which is the measurement.
-    //
-    // `PrefetchVirtualMemory` issues all sixteen in ONE call and lets them complete in parallel (under Linux
-    // madvise(MADV_WILLNEED) a row).  It is a hint and cannot change the answer - a range it does not fetch is
-    // simply faulted in by the read that follows - so the only risk is that it does nothing.
-    impl_->will_need(rows16, PLE_N_HEADS);
-    // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
-    // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
-    // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
-    for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * impl_->head_dim);
 }
 
 }   // namespace lamina::kernels

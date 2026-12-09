@@ -10,6 +10,10 @@
 // too, for sampled requests and --window-logits.
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
+#include "lamina/core/native_head.hpp"
+#include "lamina/kernels/verify_kernels.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -25,50 +29,54 @@ public:
     SplitHead(const SplitHead&) = delete;
     SplitHead& operator=(const SplitHead&) = delete;
 
-    /// Rows [split, n_vocab) of `output.weight` in the model's shards on `device`, for windows of up to `max_t` tokens.
-    /// `main_device` is current again after every call.
-    bool init(int device, int main_device, const std::vector<std::string>& shards, int64_t n_in, int64_t n_vocab,
-              int64_t split, int max_t, std::string& err);
+    /// Rows [split, n_vocab) of `head` (on `head_device`, every row of the vocabulary there yet: before its keep_rows)
+    /// copied to `device`, for windows of up to `max_t` tokens.  The device current before a call is current again
+    /// after it.
+    bool init(int device, const NativeHead& head, int head_device, int64_t n_in, int64_t n_vocab, int64_t split,
+              int max_t, std::string& err);
     bool on() const { return dev_ >= 0; }
     int64_t split() const { return split_; }
     uint64_t bytes() const { return bytes_; }
     /// Mapped: the head's input rows the main GPU writes (max_t x n_in floats) and the count it raises after them.
-    float* input() const { return h_in_; }
+    float* input() const { return h_in_.as<float>(); }
     /// Where this GPU's part reads the head's input: the main GPU's own rows, over this GPU's peer access
-    /// (core::PeerLinks), in place of input() (which the main GPU then leaves unwritten); null: input().  Before the
-    /// first submit.
+    /// (core::PeerLinks), in place of input() (which the main GPU then leaves unwritten); null: input().  Before
+    /// capture_all.
     void set_source(const float* rows) { src_ = rows; }
+    /// Every window size's part, with and without the logits' copy, captured and uploaded (Verifier::capture_all): the
+    /// instantiates take VRAM, which a start then counts, and no request's window captures one.
+    bool capture_all(std::string& err);
     int device() const { return dev_; }
-    uint32_t* handoff() const { return h_hand_; }
+    uint32_t* handoff() const { return h_hand_.as<uint32_t>(); }
     /// Launches this GPU's part for a window of T tokens (after the handoff count has risen); `logits` copies its
     /// rows to logits() too.
     bool submit(int T, bool logits, std::string& err);
     /// Until this GPU's count reaches `n` (the submits so far).
     bool wait(uint32_t n, std::string& err);
     /// Per token: the pick's row within this part, its logit; T x (n_vocab - split) logits after a `logits` submit.
-    const int32_t* idx() const { return h_idx_; }
-    const float* val() const { return h_val_; }
+    const int32_t* idx() const { return h_idx_.as<const int32_t>(); }
+    const float* val() const { return h_val_.as<const float>(); }
     /// Per token: 1 when its rows here held a NaN or an infinity, else 0.
-    const uint32_t* nonfinite() const { return h_bad_; }
-    const float* logits() const { return h_logits_; }
+    const uint32_t* nonfinite() const { return h_bad_.as<const uint32_t>(); }
+    const float* logits() const { return h_logits_.as<const float>(); }
 
 private:
     bool capture(int T, bool logits, std::string& err);
 
-    int dev_ = -1, main_ = 0, max_t_ = 0, type_ = -1;
+    int dev_ = -1, max_t_ = 0, type_ = -1;
     int64_t n_in_ = 0, split_ = 0, rows_ = 0;
     uint64_t bytes_ = 0;
-    cudaStream_t s_ = nullptr;
-    void* w_ = nullptr;                         // the rows' GGUF blocks
-    float *mixed_ = nullptr, *out_ = nullptr;   // device: the input, the logits
-    uint8_t *xq_ = nullptr, *xil_ = nullptr, *scratch_ = nullptr;
-    float* h_in_ = nullptr;        // mapped (portable)
-    const float* src_ = nullptr;   // set_source's
-    uint32_t *h_hand_ = nullptr, *h_done_ = nullptr;
-    int32_t* h_idx_ = nullptr;
-    float *h_val_ = nullptr, *h_logits_ = nullptr;
-    uint32_t* h_bad_ = nullptr;
-    cudaGraphExec_t exec_[9][2] = {};
+    Stream s_;
+    DeviceBuffer w_;             // the rows' GGUF blocks
+    DeviceBuffer mixed_, out_;   // device floats: the input, the logits
+    DeviceBuffer xq_, xil_, scratch_;
+    HostAlloc h_in_;                                        // mapped (portable), as the rest: floats
+    const float* src_ = nullptr;                            // set_source's
+    HostAlloc h_hand_, h_done_;                             // uint32_t counts
+    HostAlloc h_idx_;                                       // int32_t
+    HostAlloc h_val_, h_logits_;                            // floats
+    HostAlloc h_bad_;                                       // uint32_t
+    GraphExec exec_[lamina::kernels::kVerifyMaxT + 1][2];   // [window size][with logits]
 };
 
 }   // namespace lamina::core

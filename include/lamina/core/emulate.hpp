@@ -22,14 +22,13 @@ inline int emulated_cc() {
 }
 inline int cc_major_of(int real_major) { return emulated_cc() ? emulated_cc() / 10 : real_major; }
 inline int cc_minor_of(int real_minor) { return emulated_cc() ? emulated_cc() % 10 : real_minor; }
-/// cudaDevAttrMaxSharedMemoryPerBlockOptin as the emulated card reports it: 163 KB on the A100, 99 KB on the other
-/// Ampere and Ada cards
+/// cudaDevAttrMaxSharedMemoryPerBlockOptin as the emulated card reports it (163 KB on the A100, 99 KB on the other
+/// Ampere and Ada cards), never more than this card's: a launch past what it has fails, which is no emulation
 inline int smem_optin_of(int real) {
-    switch (emulated_cc()) {
-        case 0: return real;
-        case 80: return 166912;
-        default: return real < 101376 ? real : 101376;
-    }
+    constexpr int kA100 = 166912, kOther = 101376;
+    const int cc = emulated_cc();
+    const int emulated = cc == 0 ? real : cc == 80 ? kA100 : kOther;
+    return real < emulated ? real : emulated;
 }
 
 }   // namespace lamina

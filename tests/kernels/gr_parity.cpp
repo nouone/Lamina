@@ -1,28 +1,32 @@
-// tests/kernels/gr_parity.cpp - the test for the gated residual / hyper-connection.
+// tests/kernels/gr_parity.cpp - the hyper-connection read and write the engine runs, the verify windows' fused read
+// (kernels/fused_gr.hpp) and gr_write (kernels/gr.hpp), against a float64 host reference at each compiled shape.
 //
-// The gated residual has details a prose reading gets wrong, and every one of them is a reading that has
-// the RIGHT SHAPES and produces a PLAUSIBLE number.  So each is computed here the wrong way round and
-// required to differ materially BEFORE the kernel is judged against the right one.  A test that only does the
-// second half passes against either reading:
+// The hyper-connection has details a prose reading gets wrong, and every one of them is a reading that has the RIGHT
+// SHAPES and produces a PLAUSIBLE number.  So each is computed here the wrong way round and required to differ
+// materially BEFORE the kernel is judged against the right one.  A test that only does the second half passes against
+// either reading:
 //
-//   1. PER-STREAM RMSNorm.  The source comment reads ambiguously; the code reduces over ne[0] = n_embd, i.e.
-//      one RMS per stream.  The rival reading is one RMS over the whole hc*n_embd stack.
-//   2. `/ hc` INSIDE the silu: `lo = silu(proj / hc)`.  Moving it outside is a one-line change that keeps
-//      every shape.
-//   3. SiLU on `lo` and SIGMOID on the gate, a few lines apart in the same function.  Swapping them is the
-//      obvious slip, and both are monotone saturating functions so the magnitudes stay comparable.
-//   4. `mean` over the stream axis, not `sum`.  A factor of hc = 4, which is exactly the kind of error that
-//      looks like a scale problem rather than a structural one.
-//   5. ACTIVATION PRECISION. The historical BF16-rounded CPU contract and the pinned CUDA single-token
-//      FP32-activation contract must be distinguishable. Both are tested against explicit references;
-//      neither is selected merely because the weight is BF16. The scalar fixture isolates xn and lo
-//      rounding from reduction order, and graph replay must preserve the precision chosen at capture.
-//   6. `gr_write`'s `2*sigmoid`, which centres the gate on 1 so a ZERO injection is a plain residual add.
-//      Asserted as a property, not as a value, because that is what the source comment claims.
+//   1. PER-STREAM RMSNorm.  The source comment reads ambiguously; the code reduces over ne[0] = n_embd, i.e. one RMS
+//      per stream.  The rival reading is one RMS over the whole hc*n_embd stack.
+//   2. `/ hc` INSIDE the silu: `lo = silu(proj / hc)`.  Moving it outside is a one-line change that keeps every shape.
+//   3. SiLU on `lo` and SIGMOID on the gate, a few lines apart in the same function.  Swapping them is the obvious
+//      slip, and both are monotone saturating functions so the magnitudes stay comparable.
+//   4. `mean` over the stream axis, not `sum`.  A factor of hc = 4, which is exactly the kind of error that looks like
+//      a scale problem rather than a structural one.
+//   5. FP32 activations: the BF16 weights multiply xn and lo unrounded (llama.cpp's CUDA single-token MMVF), not
+//      rounded to BF16 (its CPU backend and some batched paths).
+//   6. The weights' orientation: both as the file stores them; transposed copies through the same kernel must give
+//      another answer.
+//   7. `gr_write`'s `2*sigmoid`, which centres the gate on 1 so a ZERO injection is a plain residual add.  Asserted as
+//      a property, not as a value, because that is what the source comment claims.
+//
+// The read's element-wise float64 bounds (its 8-bit projections, the folded write, the gates' average, the estimate)
+// are verify_parity's; here its window: 8 tokens bitwise 8 one-token reads, inside a graph replayed on changed inputs.
 //
 //     gr_parity [--selftest]   the checks
-//     gr_parity --bench        the verify windows' fused read (fused_gr_read_multi) timed at each compiled shape
+//     gr_parity --bench        the fused read timed at each compiled shape
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/gr.hpp"
 #include "parity.hpp"
@@ -41,248 +45,124 @@
 
 namespace {
 
-/// The same rule the kernel uses, on the host.
-float to_bf16(float f) {
-    uint32_t i;
-    std::memcpy(&i, &f, 4);
-    i = (i + ((i >> 16) & 1u) + 0x7FFFu) & 0xFFFF0000u;
-    float o;
-    std::memcpy(&o, &i, 4);
-    return o;
-}
+namespace kn = lamina::kernels;
+using kn::bf16_from_f32;
 
-uint16_t bf16_bits(float f) {
-    uint32_t i;
-    std::memcpy(&i, &f, 4);
-    return (uint16_t) (i >> 16);
-}
+constexpr float kEps = 1e-6f;
+constexpr double kApart = 0.05;      // a rival reading differs from the right one by more (relative L1)
+constexpr double kSumApart = 0.50;   // the sum over the streams: hc times the mean
+// the read against float64 (relative L1): float32 sums of BF16 products, __expf; it measures up to 2.3e-7
+constexpr double kTol = 1e-5;
+// FP32 activations against BF16-rounded ones: apart by more than the bound, by this factor
+constexpr double kPrecisionMargin = 10.0;
+// gr_write against float64, |error| over the sum of the terms' magnitudes (`R + block_out * w` cancels where the two
+// are close, and |want - got| / |want| would report the condition number instead of the arithmetic)
+constexpr double kWriteTol = 1e-6;
+
+/// a BF16 value as float
+float bf16_round(float f) { return kn::f32_from_bf16(bf16_from_f32(f)); }
+
+/// a compiled shape's hyper-connection widths
+struct Hc {
+    int n_embd = 0, hc = 0, hc_lr = 0;
+    int dim() const { return hc * n_embd; }
+};
 
 struct Opts {
     bool per_stream_norm = true;     ///< false: one RMS over the whole stack (WRONG)
     bool scale_inside_silu = true;   ///< false: silu(proj)/hc instead of silu(proj/hc) (WRONG)
     bool sigmoid_on_gate = true;     ///< false: silu on the gate and sigmoid on lo (WRONG)
     bool mean_over_streams = true;   ///< false: sum over streams instead of mean (WRONG)
-    bool round_activation = true;    ///< false: pinned CUDA single-token BF16 MMVF contract
+    bool round_activation = false;   ///< true: xn and lo rounded to BF16 before the projections (WRONG)
 };
 
-/// The host reference for `gr_read`, with switches for the rival readings.
+double silu(double x) { return x / (1.0 + std::exp(-x)); }
+double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+double maybe_bf16(double x, bool round) { return round ? (double) bf16_round((float) x) : x; }
+
+/// The read of one token's R (hc, n_embd) in float64, with switches for the rival readings: mixed (n_embd) and inject
+/// (hc).  w_down (hc_lr, hc*n_embd), w_up (hc*n_embd, hc_lr) and w_inject (hc, hc*n_embd) row-major, the file's
+/// orientation; their BF16 values as float.
 void reference(const std::vector<float>& R, const std::vector<float>& w_norm, const std::vector<float>& w_down,
-               const std::vector<float>& w_up, const std::vector<float>& w_inject, float eps, long long n_embd,
-               long long hc, long long hc_lr, const Opts& o, std::vector<float>& mixed, std::vector<float>& inject) {
-    const long long hc_dim = hc * n_embd;
-    std::vector<float> xn((size_t) hc_dim);
-    if (o.per_stream_norm) {
-        for (long long c = 0; c < hc; ++c) {
-            double ms = 0;
-            for (long long d = 0; d < n_embd; ++d)
-                ms += (double) R[(size_t) (c * n_embd + d)] * R[(size_t) (c * n_embd + d)];
-            ms /= (double) n_embd;
-            const float rs = (float) (1.0 / std::sqrt(ms + (double) eps));
-            for (long long d = 0; d < n_embd; ++d) {
-                const size_t i = (size_t) (c * n_embd + d);
-                xn[i] = R[i] * rs * w_norm[i];
-            }
+               const std::vector<float>& w_up, const std::vector<float>& w_inject, const Hc& s, const Opts& o,
+               std::vector<double>& mixed, std::vector<double>& inject) {
+    const int N = s.n_embd, HC = s.hc, LR = s.hc_lr, D = s.dim();
+    std::vector<double> xn((size_t) D), act((size_t) D);
+    const int norm_rows = o.per_stream_norm ? HC : 1, norm_width = D / norm_rows;
+    for (int r = 0; r < norm_rows; ++r) {
+        double ss = 0;
+        for (int j = 0; j < norm_width; ++j)
+            ss += (double) R[(size_t) r * norm_width + j] * R[(size_t) r * norm_width + j];
+        const double rs = 1.0 / std::sqrt(ss / norm_width + kEps);
+        for (int j = 0; j < norm_width; ++j) {
+            const size_t i = (size_t) r * norm_width + j;
+            xn[i] = R[i] * rs * w_norm[i];
+            act[i] = maybe_bf16(xn[i], o.round_activation);
         }
-    } else {
-        double ms = 0;
-        for (long long i = 0; i < hc_dim; ++i) ms += (double) R[(size_t) i] * R[(size_t) i];
-        ms /= (double) hc_dim;
-        const float rs = (float) (1.0 / std::sqrt(ms + (double) eps));
-        for (long long i = 0; i < hc_dim; ++i) xn[(size_t) i] = R[(size_t) i] * rs * w_norm[(size_t) i];
     }
-
-    std::vector<float> act((size_t) hc_dim);
-    for (long long i = 0; i < hc_dim; ++i)
-        act[(size_t) i] = o.round_activation ? to_bf16(xn[(size_t) i]) : xn[(size_t) i];
-
-    // lo
-    std::vector<float> lo((size_t) hc_lr);
-    for (long long k = 0; k < hc_lr; ++k) {
-        double a = 0;
-        for (long long i = 0; i < hc_dim; ++i)
-            a += (double) act[(size_t) i] * (double) w_down[(size_t) (k * hc_dim + i)];
-        const float p = (float) a;
-        if (o.sigmoid_on_gate)
-            lo[(size_t) k] = o.scale_inside_silu ? (p / (float) hc) / (1.0f + std::exp(-(p / (float) hc)))
-                                                 : (p / (1.0f + std::exp(-p))) / (float) hc;
-        else
-            lo[(size_t) k] = o.scale_inside_silu ? 1.0f / (1.0f + std::exp(-(p / (float) hc)))
-                                                 : (1.0f / (1.0f + std::exp(-p))) / (float) hc;
+    std::vector<double> lo((size_t) LR);
+    for (int k = 0; k < LR; ++k) {
+        double p = 0;
+        for (int i = 0; i < D; ++i) p += act[(size_t) i] * w_down[(size_t) k * D + i];
+        const double v = o.scale_inside_silu ? p / HC : p;
+        const double f = o.sigmoid_on_gate ? silu(v) : sigmoid(v);
+        lo[(size_t) k] = maybe_bf16(o.scale_inside_silu ? f : f / HC, o.round_activation);
     }
-    std::vector<float> lq((size_t) hc_lr);
-    for (long long k = 0; k < hc_lr; ++k)
-        lq[(size_t) k] = o.round_activation ? to_bf16(lo[(size_t) k]) : lo[(size_t) k];
-
-    // gate and the gated mean
-    mixed.assign((size_t) n_embd, 0.0f);
-    for (long long d = 0; d < n_embd; ++d) {
-        float m = 0.0f;
-        for (long long c = 0; c < hc; ++c) {
-            const long long i = c * n_embd + d;
-            double a = 0;
-            for (long long k = 0; k < hc_lr; ++k)
-                a += (double) lq[(size_t) k] * (double) w_up[(size_t) (i * hc_lr + k)];
-            const float g = (float) a;
-            const float s = o.sigmoid_on_gate ? 1.0f / (1.0f + std::exp(-g)) : g / (1.0f + std::exp(-g));
-            m += xn[(size_t) i] * s;
+    mixed.assign((size_t) N, 0.0);
+    for (int c = 0; c < HC; ++c)
+        for (int d = 0; d < N; ++d) {
+            const size_t i = (size_t) c * N + d;
+            double gate = 0;
+            for (int k = 0; k < LR; ++k) gate += lo[(size_t) k] * w_up[i * LR + k];
+            mixed[(size_t) d] += xn[i] * (o.sigmoid_on_gate ? sigmoid(gate) : silu(gate));
         }
-        mixed[(size_t) d] = o.mean_over_streams ? m / (float) hc : m;
-    }
-
-    inject.assign((size_t) hc, 0.0f);
-    for (long long c = 0; c < hc; ++c) {
-        double a = 0;
-        for (long long i = 0; i < hc_dim; ++i)
-            a += (double) act[(size_t) i] * (double) w_inject[(size_t) (c * hc_dim + i)];
-        inject[(size_t) c] = (float) a;
-    }
+    if (o.mean_over_streams)
+        for (auto& m : mixed) m /= HC;
+    inject.assign((size_t) HC, 0.0);
+    for (int c = 0; c < HC; ++c)
+        for (int i = 0; i < D; ++i) inject[(size_t) c] += act[(size_t) i] * w_inject[(size_t) c * D + i];
 }
 
-/// Normalised L1 difference.  `mag_out` returns the mean |a|, for reporting.
-double rel_diff(const std::vector<float>& a, const std::vector<float>& b, double* mag_out = nullptr) {
-    double d = 0, mag = 0;
-    for (size_t i = 0; i < a.size(); ++i) {
-        d += std::fabs((double) a[i] - (double) b[i]);
-        mag += std::fabs((double) a[i]);
-    }
-    if (mag_out) *mag_out = mag / (double) (a.empty() ? 1 : a.size());
-    return d / (mag > 1e-30 ? mag : 1e-30);
-}
-
-/// Relative error against the magnitude of the TERMS, not of the result.
-///
-/// `R + block_out * w` cancels wherever block_out*w is close to -R, and a plain |want-got|/|want| then
-/// reports the CONDITION NUMBER instead of the arithmetic - the same metric mistake once made on Q4_K, RoPE,
-/// shared_expert and here.  For a sum, the denominator is the sum of the term magnitudes.
+/// Relative error against the magnitude of the TERMS, not of the result: for a sum, the denominator is the sum of the
+/// term magnitudes.
 double rel_terms(double want, double got, double term_a, double term_b) {
     const double den = std::fabs(term_a) + std::fabs(term_b);
     return std::fabs(want - got) / (den > 1e-30 ? den : 1e-30);
 }
 
-const char* activation_mode_name(int mode) { return mode == 2 ? "native pinned GR" : (mode == 1 ? "FP32" : "BF16"); }
-void select_activation_mode(int mode) {
-    lamina::kernels::gr_set_native_mmvf(mode == 2);
-    // In mode 2 the precision-only switch is deliberately false: native MMVF must imply FP32 by itself.
-    lamina::kernels::gr_set_fp32_activations(mode == 1);
+/// a rival reading's distance from the right one, shown and judged above `floor`: 1 when it is not
+int apart(const char* what, double rel, double floor) {
+    const bool ok = rel > floor;
+    std::printf("  %-44s %s (%.4f%% apart, floor %.4f%%)\n", what, ok ? "observable" : "*** NOT OBSERVABLE ***",
+                rel * 100, floor * 100);
+    return ok ? 0 : 1;
 }
 
-// A diagonal GR fixture makes activation precision observable without summation-order ambiguity.
-// Two-wide matrices satisfy native MMVF's pair ABI, while each nonzero dot has only one nonzero product.
-// At R=1 and eps=0, xn=gamma exactly; any rounding in xn or lo comes from the selected activation contract.
-int scalar_activation_contract() {
-    using namespace lamina::kernels;
-    const GrShapes sh{2, 1, 2};
-    float *d_R = nullptr, *d_norm = nullptr, *d_mixed = nullptr, *d_inject = nullptr;
-    uint16_t* d_weights = nullptr;
-    void* d_scratch = nullptr;
-    check(cudaMalloc(&d_R, 2 * sizeof(float)), "scalar R");
-    check(cudaMalloc(&d_norm, 2 * sizeof(float)), "scalar norm");
-    check(cudaMalloc(&d_mixed, 2 * sizeof(float)), "scalar mixed");
-    check(cudaMalloc(&d_inject, sizeof(float)), "scalar inject");
-    check(cudaMalloc(&d_weights, 10 * sizeof(uint16_t)), "scalar weights");
-    check(cudaMalloc(&d_scratch, gr_workspace_bytes(sh)), "scalar scratch");
-    GrWorkspace ws;
-    gr_workspace_init(sh, d_scratch, ws);
-    const float ones[] = {1.0f, 1.0f};
-    const uint16_t weights[] = {
-        bf16_bits(0.5f),
-        0,
-        0,
-        0,   // down: lo[0]=silu(xn[0]/2), lo[1]=0
-        bf16_bits(1.5f),
-        0,
-        bf16_bits(1.5f),
-        0,   // both gate rows consume lo[0]
-        bf16_bits(2.0f),
-        0   // injection: 2*xn[0]
-    };
-    check(cudaMemcpy(d_R, ones, sizeof(ones), cudaMemcpyHostToDevice), "scalar upload R");
-    check(cudaMemcpy(d_weights, weights, sizeof(weights), cudaMemcpyHostToDevice), "scalar upload weights");
-    // the uploads run on the legacy stream from pageable memory, which the non-blocking `stream` does not wait for
-    check(cudaDeviceSynchronize(), "scalar setup");
-    cudaStream_t stream;
-    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "scalar stream");
-    int bad = 0;
-    for (float gamma : {1.0f, 1.00390625f}) {
-        const float gammas[] = {gamma, gamma};
-        check(cudaMemcpy(d_norm, gammas, sizeof(gammas), cudaMemcpyHostToDevice), "scalar upload norm");
-        check(cudaDeviceSynchronize(), "scalar norm sync");
-        float mixed_by_mode[3][2] = {}, inject_by_mode[3] = {};
-        for (int mode = 0; mode < 3; ++mode) {
-            select_activation_mode(mode);
-            gr_read(d_R, d_norm, d_weights, d_weights + 4, d_weights + 8, 0.0f, sh, ws, d_mixed, d_inject, stream);
-            check(cudaStreamSynchronize(stream), "scalar warmup");
-            cudaGraph_t graph;
-            cudaGraphExec_t executable;
-            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "scalar capture begin");
-            gr_read(d_R, d_norm, d_weights, d_weights + 4, d_weights + 8, 0.0f, sh, ws, d_mixed, d_inject, stream);
-            check(cudaStreamEndCapture(stream, &graph), "scalar capture end");
-            check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "scalar instantiate");
-            // Changing both host options after capture cannot change the graph's selected kernels.
-            select_activation_mode((mode + 1) % 3);
-            // Warmup results must not make a missing/no-op captured launch pass.
-            // Poison the outputs and intermediate workspace before replay.
-            check(cudaMemsetAsync(d_mixed, 0xa5, 2 * sizeof(float), stream), "scalar poison mixed");
-            check(cudaMemsetAsync(d_inject, 0xa5, sizeof(float), stream), "scalar poison inject");
-            check(cudaMemsetAsync(d_scratch, 0xa5, ws.bytes, stream), "scalar poison workspace");
-            check(cudaGraphLaunch(executable, stream), "scalar replay");
-            check(cudaStreamSynchronize(stream), "scalar replay sync");
-            check(cudaMemcpy(mixed_by_mode[mode], d_mixed, 2 * sizeof(float), cudaMemcpyDeviceToHost),
-                  "scalar mixed copy");
-            check(cudaMemcpy(&inject_by_mode[mode], d_inject, sizeof(float), cudaMemcpyDeviceToHost),
-                  "scalar inject copy");
-            const float activation = mode ? gamma : to_bf16(gamma);
-            const float projection = activation * 0.5f;
-            const float lo = projection / (1.0f + std::exp(-projection));
-            const float gate = (mode ? lo : to_bf16(lo)) * 1.5f;
-            const float expected_mixed = gamma / (1.0f + std::exp(-gate));
-            const float expected_inject = activation * 2.0f;
-            // Each mode has its own activation contract and bounded scalar-formula
-            // check. Native fast exp/div need not match ordinary FP32 postops bit
-            // for bit: native_gr_postops_parity establishes that arithmetic with
-            // actual pinned CUDA graphs. The nonzero projection/injection here
-            // has only one exactly representable product and remains exact.
-            const bool ok = std::fabs(mixed_by_mode[mode][0] - expected_mixed) <= 2e-7f &&
-                            mixed_by_mode[mode][0] == mixed_by_mode[mode][1] && inject_by_mode[mode] == expected_inject;
-            std::printf("  scalar gamma %.8f %s activation/capture %s (mixed %.9f, ref %.9f)\n", gamma,
-                        activation_mode_name(mode), ok ? "pass" : "FAIL", mixed_by_mode[mode][0], expected_mixed);
-            if (!ok) ++bad;
-            check(cudaGraphExecDestroy(executable), "scalar graph exec destroy");
-            check(cudaGraphDestroy(graph), "scalar graph destroy");
+/// a kernel's distance from the float64 reference, shown and judged within `tol`: 1 when it is over
+int within(const char* what, double rel, double tol) {
+    const bool ok = rel <= tol;
+    std::printf("  %-44s rel %.2e%s\n", what, rel, ok ? "" : "  *** over the bound ***");
+    return ok ? 0 : 1;
+}
 
-            const float sentinel = -73.25f;
-            check(cudaMemcpy(d_inject, &sentinel, sizeof(float), cudaMemcpyHostToDevice), "scalar sentinel");
-            check(cudaDeviceSynchronize(), "scalar sentinel sync");   // a late sentinel would hide a write to d_inject
-            select_activation_mode(mode);
-            gr_read(d_R, d_norm, d_weights, d_weights + 4, nullptr, 0.0f, sh, ws, d_mixed, d_inject, stream);
-            check(cudaStreamSynchronize(stream), "scalar final mixer sync");
-            float final_mixed[2] = {}, untouched = 0.0f;
-            check(cudaMemcpy(final_mixed, d_mixed, sizeof(final_mixed), cudaMemcpyDeviceToHost), "scalar final mixed");
-            check(cudaMemcpy(&untouched, d_inject, sizeof(float), cudaMemcpyDeviceToHost), "scalar sentinel copy");
-            const bool final_ok =
-                std::memcmp(final_mixed, mixed_by_mode[mode], sizeof(final_mixed)) == 0 && untouched == sentinel;
-            std::printf("  scalar final mixer %s %s\n", activation_mode_name(mode), final_ok ? "pass" : "FAIL");
-            if (!final_ok) ++bad;
-        }
-        if (std::fabs(mixed_by_mode[1][0] - mixed_by_mode[0][0]) <= 1e-5f ||
-            (gamma != 1.0f && inject_by_mode[0] == inject_by_mode[1])) {
-            std::printf("  scalar precision fixture is not observable\n");
-            ++bad;
-        }
-        if (inject_by_mode[1] != inject_by_mode[2]) {
-            std::printf("  native MMVF changed the exact scalar FP32 injection projection\n");
-            ++bad;
-        }
-    }
-    select_activation_mode(0);
-    check(cudaStreamDestroy(stream), "scalar stream destroy");
-    cudaFree(d_R);
-    cudaFree(d_norm);
-    cudaFree(d_mixed);
-    cudaFree(d_inject);
-    cudaFree(d_weights);
-    cudaFree(d_scratch);
-    return bad;
+/// one token's read (no folded write) through fused_gr_read_multi: mixed, and inject_out when w_inject is given
+void fused_read(const float* R, const float* w_norm, const uint16_t* w_down, const uint16_t* w_up,
+                const uint16_t* w_inject, const Hc& s, int shape, float* scratch, float* mixed, float* inject_out) {
+    DevBuf<float> lo((size_t) s.hc_lr), rs((size_t) s.hc);
+    kn::FusedGrArgs a;
+    a.R = R;
+    a.R_out = const_cast<float*>(R);   // not written: no folded write
+    a.w_norm = w_norm;
+    a.w_down = w_down;
+    a.w_up = w_up;
+    a.w_inject = w_inject;
+    a.eps = kEps;
+    a.lo = lo.p;
+    a.rs = rs.p;
+    a.inject_out = inject_out;
+    a.mixed = mixed;
+    kn::fused_gr_read_multi(&a, 1, scratch, nullptr, shape);
+    check(cudaDeviceSynchronize(), "fused read");
 }
 
 int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const uint16_t* d_up, const uint16_t* d_inject,
@@ -355,32 +235,12 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
               "multi read mixed");
         return s;
     };
-    // the split read (LAMINA_GR_V3=1) sums in another order than the single-token kernel: equal within float
-    // rounding, not to the bit, so it is compared with a relative tolerance; the default kernels bit for bit
-    static const bool v3 = [] {
-        const char* v = std::getenv("LAMINA_GR_V3");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
-    auto close = [](const std::vector<float>& x, const std::vector<float>& y) {
-        double worst = 0.0, mag = 1e-30;
-        for (size_t i = 0; i < x.size(); ++i) {
-            worst = std::max(worst, (double) std::fabs(x[i] - y[i]));
-            mag = std::max(mag, (double) std::fabs(y[i]));
-        }
-        if (worst > 2e-6 * mag)
-            std::printf("    tolerance: worst %.3e of max |ref| %.3e (rel %.3e), n %zu\n", worst, mag, worst / mag,
-                        x.size());
-        return worst <= 2e-6 * mag;
-    };
-    auto same = [&](const Snapshot& a, const Snapshot& b) {
-        if (v3)   // `lo` is the default kernels' workspace between down
-                  // and up; the split read keeps it in shared memory
-            return close(a.r_out, b.r_out) && close(a.rs, b.rs) && close(a.inject, b.inject) && close(a.mixed, b.mixed);
-        return std::memcmp(a.r_out.data(), b.r_out.data(), a.r_out.size() * sizeof(float)) == 0 &&
-               std::memcmp(a.lo.data(), b.lo.data(), a.lo.size() * sizeof(float)) == 0 &&
-               std::memcmp(a.rs.data(), b.rs.data(), a.rs.size() * sizeof(float)) == 0 &&
-               std::memcmp(a.inject.data(), b.inject.data(), a.inject.size() * sizeof(float)) == 0 &&
-               std::memcmp(a.mixed.data(), b.mixed.data(), a.mixed.size() * sizeof(float)) == 0;
+    auto same = [](const Snapshot& a, const Snapshot& b) {
+        auto eq = [](const std::vector<float>& x, const std::vector<float>& y) {
+            return std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) == 0;
+        };
+        return eq(a.r_out, b.r_out) && eq(a.lo, b.lo) && eq(a.rs, b.rs) && eq(a.inject, b.inject) &&
+               eq(a.mixed, b.mixed);
     };
 
     cudaStream_t stream = nullptr;
@@ -478,7 +338,7 @@ void bench_fused(int shape) {
     std::vector<uint16_t> wd((size_t) LR * D), wu((size_t) D * LR), wi((size_t) HC * D), sd(wd.size() / 32),
         su(wu.size() / 32);
     for (auto* v : {&wd, &wu, &wi})
-        for (auto& x : *v) x = bf16_bits(0.02f * nd(rng));
+        for (auto& x : *v) x = bf16_from_f32(0.02f * nd(rng));
     for (auto* v : {&sd, &su})
         for (auto& x : *v) x = (uint16_t) 0x1c00;   // f16 2^-8
     std::vector<int8_t> qd(wd.size()), qu(wu.size());
@@ -567,6 +427,142 @@ void bench_fused(int shape) {
         cudaFree(q);
 }
 
+/// two results bitwise the same
+bool bitwise(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+/// gr_write at a shape's widths on R: a zero injection is a plain residual add, its 2*sigmoid observable, and every
+/// stream adds the same block output by its own weight: the failures
+int check_write(const Hc& s, const std::vector<float>& R, std::mt19937& rng) {
+    const int N = s.n_embd, HC = s.hc, D = s.dim();
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    const kn::GrShapes sh{N, HC};
+    std::vector<float> bo((size_t) N), inj((size_t) HC, 0.0f);
+    for (auto& x : bo) x = gauss(rng);
+    DevBuf<float> d_R(R), d_bo(bo), d_inj(inj), d_out((size_t) D);
+    auto write = [&] {
+        kn::gr_write(d_R.p, d_bo.p, d_inj.p, sh, d_out.p, nullptr);
+        return d_out.get();
+    };
+    // the worst error of R + block_out x weight(c), with the weights of each stream, over the terms' magnitudes
+    auto worst = [&](const std::vector<float>& got, auto weight) {
+        double w = 0;
+        for (int c = 0; c < HC; ++c)
+            for (int d = 0; d < N; ++d) {
+                const size_t i = (size_t) c * N + d;
+                const double add = (double) bo[(size_t) d] * weight(c);
+                w = std::max(w, rel_terms((double) R[i] + add, got[i], R[i], add));
+            }
+        return w;
+    };
+    const std::vector<float> plain = write();
+    // the rival reading, sigmoid without the 2, halves the update
+    std::vector<float> rival((size_t) D);
+    for (int c = 0; c < HC; ++c)
+        for (int d = 0; d < N; ++d) rival[(size_t) c * N + d] = R[(size_t) c * N + d] + 0.5f * bo[(size_t) d];
+    int bad = apart("gr_write's 2*sigmoid, not sigmoid", worst(rival, [](int) { return 1.0; }), kApart);
+    bad += within("gr_write, a zero injection: R + block_out", worst(plain, [](int) { return 1.0; }), kWriteTol);
+    for (auto& x : inj) x = 3.0f * gauss(rng);
+    d_inj.put(inj);
+    const std::vector<float> got = write();
+    bad += within("gr_write: each stream + block_out x its weight",
+                  worst(got, [&](int c) { return 2.0 * sigmoid((double) inj[(size_t) c] / HC); }), kWriteTol);
+    return bad;
+}
+
+/// the read's rival readings and the read against float64 at compiled shape `shape`, its weights transposed, the final
+/// mixer's read (no injection), the read's window (fused_multi_lds_parity), then gr_write: the failures
+int check_shape(int shape) {
+    const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[shape];
+    const Hc s{(int) g.n_embd, (int) g.hc, (int) g.hc_lr};
+    const int N = s.n_embd, HC = s.hc, LR = s.hc_lr, D = s.dim();
+    std::printf("\n== n_embd %d, hc %d, hc_lr %d ==\n", N, HC, LR);
+    std::mt19937 rng(99u + (unsigned) shape);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    // BF16-valued weights, what the file holds: float32 weights would make the kernel, which reads 16 bits, differ from
+    // the reference by the rounding itself.  Their scales keep proj / hc and the gates' sums near 1, away from the
+    // saturated ends of silu and sigmoid, where the readings would agree.
+    auto weights = [&](size_t n, double sigma, std::vector<uint16_t>& bits) {
+        std::vector<float> v(n);
+        bits.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            bits[i] = bf16_from_f32((float) (gauss(rng) * sigma));
+            v[i] = kn::f32_from_bf16(bits[i]);
+        }
+        return v;
+    };
+    std::vector<uint16_t> b_down, b_up, b_inj;
+    const std::vector<float> w_down = weights((size_t) LR * D, HC / std::sqrt((double) D), b_down);
+    const std::vector<float> w_up = weights((size_t) D * LR, 1.5 / std::sqrt((double) LR), b_up);
+    const std::vector<float> w_inj = weights((size_t) HC * D, 1.0 / std::sqrt((double) D), b_inj);
+    // STREAM SCALES 1, 4, 16, 64.  Four streams of i.i.d. normal noise have nearly the same RMS by accident, so a
+    // whole-stack RMS and a per-stream one would agree within the noise: different magnitudes give "per-stream" its
+    // content.  gamma is stored as (1 + w), values near 1: a reader expecting a plain scale is the one this catches.
+    std::vector<float> R((size_t) D), w_norm((size_t) D);
+    for (int c = 0; c < HC; ++c)
+        for (int d = 0; d < N; ++d) R[(size_t) c * N + d] = gauss(rng) * std::pow(4.0f, (float) c);
+    for (auto& x : w_norm) x = 1.0f + 0.1f * gauss(rng);
+
+    DevBuf<float> d_R(R), d_norm(w_norm), d_mixed((size_t) N), d_inject((size_t) HC);
+    DevBuf<uint16_t> d_down(b_down), d_up(b_up), d_inj(b_inj);
+    DevBuf<float> d_scratch(kn::fused_gr_scratch_bytes() / sizeof(float));
+    check(cudaMemset(d_scratch.p, 0, kn::fused_gr_scratch_bytes()), "scratch");   // zeroed once, as the read asks
+
+    std::vector<double> want_mixed, want_inject;
+    reference(R, w_norm, w_down, w_up, w_inj, s, Opts{}, want_mixed, want_inject);
+    Opts whole, outside, swapped, sum, rounded;
+    whole.per_stream_norm = false;
+    outside.scale_inside_silu = false;
+    swapped.sigmoid_on_gate = false;
+    sum.mean_over_streams = false;
+    rounded.round_activation = true;
+    struct Trap {
+        const char* name;
+        Opts o;
+        double floor;
+    };
+    const Trap traps[] = {
+        {"per-stream RMSNorm, not whole-stack", whole, kApart},
+        {"/hc inside the silu, not outside", outside, kApart},
+        {"SiLU on lo and sigmoid on the gate", swapped, kApart},
+        {"the mean over the streams, not the sum", sum, kSumApart},
+        {"FP32 activations, not rounded to BF16", rounded, kPrecisionMargin * kTol},
+    };
+    int bad = 0;
+    for (const Trap& t : traps) {
+        std::vector<double> m, i;
+        reference(R, w_norm, w_down, w_up, w_inj, s, t.o, m, i);
+        bad += apart(t.name, rel_l1(want_mixed, m), t.floor);
+    }
+    fused_read(d_R.p, d_norm.p, d_down.p, d_up.p, d_inj.p, s, shape, d_scratch.p, d_mixed.p, d_inject.p);
+    const std::vector<float> got_mixed = d_mixed.get();
+    bad += within("the fused read: mixed vs float64", rel_l1(want_mixed, got_mixed), kTol);
+    bad += within("the fused read: inject vs float64", rel_l1(want_inject, d_inject.get()), kTol);
+    {   // transposed copies of both projections through the same kernel
+        std::vector<uint16_t> t_down(b_down.size()), t_up(b_up.size());
+        for (int k = 0; k < LR; ++k)
+            for (int i = 0; i < D; ++i) t_down[(size_t) i * LR + k] = b_down[(size_t) k * D + i];
+        for (int i = 0; i < D; ++i)
+            for (int k = 0; k < LR; ++k) t_up[(size_t) k * D + i] = b_up[(size_t) i * LR + k];
+        DevBuf<uint16_t> d_tdown(t_down), d_tup(t_up);
+        DevBuf<float> d_tmixed((size_t) N);
+        fused_read(d_R.p, d_norm.p, d_tdown.p, d_tup.p, d_inj.p, s, shape, d_scratch.p, d_tmixed.p, d_inject.p);
+        bad += apart("the weights' orientation (transposed)", rel_l1(want_mixed, d_tmixed.get()), kApart);
+    }
+    {   // the FINAL mixer has no injection: nothing is written there, and its mixed is a layer read's
+        const std::vector<float> sentinel((size_t) HC, -12345.0f);
+        d_inject.put(sentinel);
+        fused_read(d_R.p, d_norm.p, d_down.p, d_up.p, nullptr, s, shape, d_scratch.p, d_mixed.p, d_inject.p);
+        const bool ok = bitwise(d_inject.get(), sentinel) && bitwise(d_mixed.get(), got_mixed);
+        std::printf("  %-44s %s\n", "no injection: none written, the same mixed", ok ? "yes" : "*** NO ***");
+        bad += ok ? 0 : 1;
+    }
+    bad += fused_multi_lds_parity(d_norm.p, d_down.p, d_up.p, d_inj.p, kEps, shape);
+    bad += check_write(s, R, rng);
+    return bad;
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -584,353 +580,9 @@ int main(int argc, char** argv) {
         for (int shape = 0; shape < lamina::core::kShapeCount; ++shape) bench_fused(shape);
         return 0;
     }
-    lamina::kernels::gr_set_native_mmvf(false);   // the canonical GR first (the native one: mode 2)
-
-    const long long n_embd = 256, hc = 4, hc_lr = 32;
-    const long long hc_dim = hc * n_embd;
-    const float eps = 1e-6f;
-    std::mt19937 rng(1234);
-    std::normal_distribution<float> gauss(0.0f, 1.0f);
-
-    // Weights are BF16-VALUED f32, which is what the pack holds for a BF16 source type.  Generating plain f32
-    // weights would make the kernel (which stores 16 bits) differ from the reference by the rounding itself,
-    // and the test would then be measuring the fixture.
-    auto bf16_weight = [&](size_t n, float sigma) {
-        std::vector<float> v(n);
-        for (auto& x : v) x = to_bf16(gauss(rng) * sigma);
-        return v;
-    };
-    std::vector<float> R((size_t) hc_dim);
-    for (auto& x : R) x = gauss(rng);
-    // STREAM SCALES 1, 4, 16, 64.  Without them trap 1 is only ~5% observable, because four streams of i.i.d.
-    // normal noise have nearly the same RMS by accident - so a whole-stack RMS and a per-stream RMS agree to
-    // within the noise, and the fixture would be asserting a distinction it cannot see.  Giving the streams
-    // different magnitudes is what makes "per-stream" a claim with content.
-    for (long long c = 0; c < hc; ++c)
-        for (long long d = 0; d < n_embd; ++d) R[(size_t) (c * n_embd + d)] *= std::pow(4.0f, (float) c);
-    // gamma stored as (1 + w), so values near 1 - a reader expecting a plain scale is the one this catches
-    std::vector<float> w_norm((size_t) hc_dim);
-    for (auto& x : w_norm) x = 1.0f + 0.1f * gauss(rng);
-    std::vector<float> w_down = bf16_weight((size_t) (hc_lr * hc_dim), 0.2f);
-    std::vector<float> w_up = bf16_weight((size_t) (hc_dim * hc_lr), 0.2f);
-    std::vector<float> w_inject = bf16_weight((size_t) (hc * hc_dim), 0.05f);
-
-    // NO PERMUTATION: the kernel takes both matrices exactly as the manifest stores them.
-    // `w_down` is (hc_lr, hc_dim) row-major and `w_up` is (hc_dim, hc_lr) row-major, so the bit-copy below is
-    // the whole conversion.  An earlier version of this kernel wanted both TRANSPOSED - the test built them
-    // that way and asserted the orientation observable - and that is gone because the warp-per-row mapping
-    // makes it unnecessary.  What replaces it is the general orientation trap further down: a weight array
-    // read with the wrong index expression must still produce a visibly different answer.
-    std::vector<uint16_t> q_down(w_down.size()), q_up(w_up.size()), q_inject(w_inject.size());
-    for (size_t i = 0; i < w_down.size(); ++i) q_down[i] = bf16_bits(w_down[i]);
-    for (size_t i = 0; i < w_up.size(); ++i) q_up[i] = bf16_bits(w_up[i]);
-    for (size_t i = 0; i < w_inject.size(); ++i) q_inject[i] = bf16_bits(w_inject[i]);
-
-    // ---- device side
-    float *d_R = nullptr, *d_norm = nullptr, *d_mixed = nullptr, *d_inject = nullptr;
-    uint16_t *d_down = nullptr, *d_up = nullptr, *d_inj = nullptr;
-    check(cudaMalloc(&d_R, R.size() * sizeof(float)), "m R");
-    check(cudaMalloc(&d_norm, w_norm.size() * sizeof(float)), "m norm");
-    check(cudaMalloc(&d_down, q_down.size() * sizeof(uint16_t)), "m down");
-    check(cudaMalloc(&d_up, q_up.size() * sizeof(uint16_t)), "m up");
-    check(cudaMalloc(&d_inj, q_inject.size() * sizeof(uint16_t)), "m inj");
-    check(cudaMalloc(&d_mixed, (size_t) n_embd * sizeof(float)), "m mixed");
-    check(cudaMalloc(&d_inject, (size_t) hc * sizeof(float)), "m inject");
-    check(cudaMemcpy(d_R, R.data(), R.size() * sizeof(float), cudaMemcpyHostToDevice), "c R");
-    check(cudaMemcpy(d_norm, w_norm.data(), w_norm.size() * sizeof(float), cudaMemcpyHostToDevice), "c norm");
-    check(cudaMemcpy(d_down, q_down.data(), q_down.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "c down");
-    check(cudaMemcpy(d_up, q_up.data(), q_up.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "c up");
-    check(cudaMemcpy(d_inj, q_inject.data(), q_inject.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "c inj");
-
-    const lamina::kernels::GrShapes sh{n_embd, hc, hc_lr};
-    // DEVICE memory: the workspace is written by the kernel.
-    void* d_ws_raw = nullptr;
-    check(cudaMalloc(&d_ws_raw, lamina::kernels::gr_workspace_bytes(sh)), "m ws");
-    lamina::kernels::GrWorkspace ws;
-    lamina::kernels::gr_workspace_init(sh, d_ws_raw, ws);
-    lamina::kernels::gr_read(d_R, d_norm, d_down, d_up, d_inj, eps, sh, ws, d_mixed, d_inject, nullptr);
-    std::vector<float> got_mixed((size_t) n_embd), got_inject((size_t) hc);
-    check(cudaMemcpy(got_mixed.data(), d_mixed, got_mixed.size() * sizeof(float), cudaMemcpyDeviceToHost), "c mixed");
-    check(cudaMemcpy(got_inject.data(), d_inject, got_inject.size() * sizeof(float), cudaMemcpyDeviceToHost),
-          "c inject");
-
     int bad = 0;
-
-    // ---- the traps, asserted OBSERVABLE before the kernel is judged against the right reading
-    Opts right;
-    std::vector<float> want_mixed, want_inject;
-    reference(R, w_norm, w_down, w_up, w_inject, eps, n_embd, hc, hc_lr, right, want_mixed, want_inject);
-
-    struct Trap {
-        const char* name;
-        Opts o;
-        double floor;
-    };
-    const Trap traps[] = {
-        {"per-stream RMSNorm vs whole-stack", {false, true, true, true, true}, 0.05},
-        {"/hc inside the silu vs outside", {true, false, true, true, true}, 0.05},
-        {"SiLU on lo / sigmoid on gate, swapped", {true, true, false, true, true}, 0.05},
-        {"mean over streams vs sum", {true, true, true, false, true}, 0.50},
-        {"BF16 vs FP32 activation contracts", {true, true, true, true, false}, 1e-4},
-    };
-    for (const Trap& t : traps) {
-        std::vector<float> m, i;
-        reference(R, w_norm, w_down, w_up, w_inject, eps, n_embd, hc, hc_lr, t.o, m, i);
-        const double rel = rel_diff(want_mixed, m);
-        const bool observable = rel > t.floor;
-        std::printf("  %-40s %-4s (%.4f%% apart, floor %.3f%%)\n", t.name, observable ? "yes" : "*** NO ***", rel * 100,
-                    t.floor * 100);
-        if (!observable) {
-            std::printf("      *** the fixture cannot see this trap, so passing proves nothing about it ***\n");
-            ++bad;
-        }
-    }
-
-    // ---- the kernel against the correct reference
-    double mag = 0;
-    const double rel_mixed = rel_diff(want_mixed, got_mixed, &mag);
-    std::printf("\n  %-40s worst %.3e (mean |ref| %.4f)\n", "mixed vs reference", rel_mixed, mag);
-
-    // The tolerance is set by SUMMATION ORDER, not by the structure: both sides round the activation to bf16
-    // and both weights are bf16-valued, so every product is exact in f32 and only the order differs.  A
-    // structural error is several orders of magnitude larger - the trap floors above say so.
-    if (!(rel_mixed <= 1e-4)) {
-        std::printf("    *** over 1e-4, which summation order does not explain - look for a structural bug ***\n");
-        ++bad;
-    }
-
-    const double rel_inject = rel_diff(want_inject, got_inject);
-    std::printf("  %-40s rel %.3e\n", "inject vs reference", rel_inject);
-    if (!(rel_inject <= 1e-4)) {
-        // Say WHICH elements and by how much: a whole-array L1 hides whether this is one stream wrong (an
-        // indexing bug) or all of them slightly wrong (a precision bug), and those need different responses.
-        std::printf("    want:");
-        for (long long c = 0; c < hc; ++c) std::printf(" %12.6f", (double) want_inject[(size_t) c]);
-        std::printf("\n    got :");
-        for (long long c = 0; c < hc; ++c) std::printf(" %12.6f", (double) got_inject[(size_t) c]);
-        std::printf("\n");
-        ++bad;
-    }
-
-    // Same geometry and weights with the CUDA single-token activation contract.  The scalar fixture
-    // below is the independent precision check; this case exercises multi-stream reductions and indexing.
-    {
-        Opts fp32;
-        fp32.round_activation = false;
-        std::vector<float> wm, wi, gm((size_t) n_embd), gi((size_t) hc);
-        reference(R, w_norm, w_down, w_up, w_inject, eps, n_embd, hc, hc_lr, fp32, wm, wi);
-        lamina::kernels::gr_set_fp32_activations(true);
-        lamina::kernels::gr_read(d_R, d_norm, d_down, d_up, d_inj, eps, sh, ws, d_mixed, d_inject, nullptr);
-        check(cudaMemcpy(gm.data(), d_mixed, gm.size() * sizeof(float), cudaMemcpyDeviceToHost), "FP32 mixed");
-        check(cudaMemcpy(gi.data(), d_inject, gi.size() * sizeof(float), cudaMemcpyDeviceToHost), "FP32 inject");
-        lamina::kernels::gr_set_fp32_activations(false);
-        const double rm = rel_diff(wm, gm), ri = rel_diff(wi, gi);
-        const bool ok = rm <= 1e-4 && ri <= 1e-4;
-        std::printf("  FP32 activations vs reference: %s (mixed %.3e, inject %.3e)\n", ok ? "pass" : "FAIL", rm, ri);
-        if (!ok) ++bad;
-        lamina::kernels::gr_read(d_R, d_norm, d_down, d_up, d_inj, eps, sh, ws, d_mixed, d_inject, nullptr);
-        check(cudaMemcpy(gm.data(), d_mixed, gm.size() * sizeof(float), cudaMemcpyDeviceToHost), "restored mixed");
-        check(cudaMemcpy(gi.data(), d_inject, gi.size() * sizeof(float), cudaMemcpyDeviceToHost), "restored inject");
-        const bool restored = std::memcmp(gm.data(), got_mixed.data(), gm.size() * sizeof(float)) == 0 &&
-                              std::memcmp(gi.data(), got_inject.data(), gi.size() * sizeof(float)) == 0;
-        std::printf("  restoring default activation contract: %s\n", restored ? "byte-identical" : "FAIL");
-        if (!restored) ++bad;
-    }
-
-    // ---- THE WEIGHT ORIENTATION MUST BE OBSERVABLE.  The kernel now takes both matrices exactly as the
-    // manifest stores them, so there is no permutation for a loader to forget - but the INDEX EXPRESSIONS
-    // inside the kernel are still a place to be wrong, and a wrong one gives right-shaped, wrong-valued
-    // output.  Feed transposed copies through the same code path and require the answer to differ.
-    {
-        uint16_t *d_down_bad = nullptr, *d_up_bad = nullptr;
-        check(cudaMalloc(&d_down_bad, q_down.size() * sizeof(uint16_t)), "m down_bad");
-        check(cudaMalloc(&d_up_bad, q_up.size() * sizeof(uint16_t)), "m up_bad");
-        std::vector<uint16_t> tr_down(q_down.size()), tr_up(q_up.size());
-        for (long long k = 0; k < hc_lr; ++k)
-            for (long long i = 0; i < hc_dim; ++i)
-                tr_down[(size_t) (i * hc_lr + k)] = q_down[(size_t) (k * hc_dim + i)];
-        for (long long i = 0; i < hc_dim; ++i)
-            for (long long k = 0; k < hc_lr; ++k) tr_up[(size_t) (k * hc_dim + i)] = q_up[(size_t) (i * hc_lr + k)];
-        check(cudaMemcpy(d_down_bad, tr_down.data(), tr_down.size() * 2, cudaMemcpyHostToDevice), "cb d");
-        check(cudaMemcpy(d_up_bad, tr_up.data(), tr_up.size() * 2, cudaMemcpyHostToDevice), "cb u");
-        std::vector<float> bad_mixed((size_t) n_embd);
-        float* d_bad = nullptr;
-        check(cudaMalloc(&d_bad, bad_mixed.size() * sizeof(float)), "m bad");
-        lamina::kernels::gr_read(d_R, d_norm, d_down_bad, d_up_bad, d_inj, eps, sh, ws, d_bad, d_inject, nullptr);
-        check(cudaMemcpy(bad_mixed.data(), d_bad, bad_mixed.size() * sizeof(float), cudaMemcpyDeviceToHost), "cb b");
-        const double rel = rel_diff(want_mixed, bad_mixed);
-        const bool visible = rel > 0.05;
-        std::printf("  %-40s %s (%.1f%% apart)\n", "weight orientation is observable", visible ? "yes" : "*** NO ***",
-                    rel * 100);
-        if (!visible) ++bad;
-        cudaFree(d_down_bad);
-        cudaFree(d_up_bad);
-        cudaFree(d_bad);
-    }
-
-    // ---- the FINAL mixer passes w_inject = nullptr, and then nothing may be written
-    float sentinel = -12345.0f;
-    check(cudaMemcpy(d_inject, &sentinel, sizeof(float), cudaMemcpyHostToDevice), "c sentinel");
-    lamina::kernels::gr_read(d_R, d_norm, d_down, d_up, nullptr, eps, sh, ws, d_mixed, d_inject, nullptr);
-    float after = 0.0f;
-    check(cudaMemcpy(&after, d_inject, sizeof(float), cudaMemcpyDeviceToHost), "c after");
-    const bool untouched = (after == sentinel);
-    std::printf("  %-40s %s\n", "null w_inject writes nothing", untouched ? "yes" : "*** NO ***");
-    if (!untouched) ++bad;
-
-    // ---- gr_write: the `2*sigmoid` centring, asserted as the PROPERTY the source comment claims
-    std::vector<float> block_out((size_t) n_embd);
-    for (auto& x : block_out) x = gauss(rng);
-    std::vector<float> zero_inj((size_t) hc, 0.0f);
-    float *d_Rw = nullptr, *d_bo = nullptr, *d_zi = nullptr, *d_outw = nullptr;
-    check(cudaMalloc(&d_Rw, R.size() * sizeof(float)), "m Rw");
-    check(cudaMalloc(&d_bo, block_out.size() * sizeof(float)), "m bo");
-    check(cudaMalloc(&d_zi, zero_inj.size() * sizeof(float)), "m zi");
-    check(cudaMalloc(&d_outw, R.size() * sizeof(float)), "m outw");
-    check(cudaMemcpy(d_Rw, R.data(), R.size() * sizeof(float), cudaMemcpyHostToDevice), "c Rw");
-    check(cudaMemcpy(d_bo, block_out.data(), block_out.size() * sizeof(float), cudaMemcpyHostToDevice), "c bo");
-    check(cudaMemcpy(d_zi, zero_inj.data(), zero_inj.size() * sizeof(float), cudaMemcpyHostToDevice), "c zi");
-
-    lamina::kernels::gr_write(d_Rw, d_bo, d_zi, sh, d_outw, nullptr);
-    std::vector<float> got_write((size_t) hc_dim);
-    check(cudaMemcpy(got_write.data(), d_outw, got_write.size() * sizeof(float), cudaMemcpyDeviceToHost), "c outw");
-
-    double worst_plain = 0;
-    for (long long c = 0; c < hc; ++c)
-        for (long long d = 0; d < n_embd; ++d) {
-            const size_t i = (size_t) (c * n_embd + d);
-            const double want = (double) R[i] + (double) block_out[(size_t) d];
-            worst_plain = std::fmax(
-                worst_plain, rel_terms(want, (double) got_write[i], (double) R[i], (double) block_out[(size_t) d]));
-        }
-    const bool plain = worst_plain < 1e-6;
-    std::printf("  %-40s %s (worst rel %.3e)\n", "zero injection -> plain residual add", plain ? "yes" : "*** NO ***",
-                worst_plain);
-    if (!plain) ++bad;
-
-    // the rival reading: sigmoid without the 2 halves the update, and must be visible.
-    //
-    // The comparison is on the DELTA `out - R`, not on `out`.  The claim is about the gate WEIGHT, and `R`
-    // now reaches 64 in the last stream, so measuring `R + block_out*w` against the wrong reading dilutes a
-    // 100% error in `w` down to 2.27% - which is how this check first passed as "not observable" while being
-    // perfectly observable.  Measure the quantity the claim is about.
-    {
-        std::vector<float> got_delta((size_t) hc_dim), want_delta((size_t) hc_dim), wrong_delta((size_t) hc_dim);
-        for (long long c = 0; c < hc; ++c)
-            for (long long d = 0; d < n_embd; ++d) {
-                const size_t i = (size_t) (c * n_embd + d);
-                got_delta[i] = (float) ((double) got_write[i] - (double) R[i]);
-                want_delta[i] = block_out[(size_t) d];           // 2*sigmoid(0) = 1.0
-                wrong_delta[i] = block_out[(size_t) d] * 0.5f;   // 1*sigmoid(0) = 0.5
-            }
-        const double rel = rel_diff(want_delta, wrong_delta);
-        const double rel_got = rel_diff(want_delta, got_delta);
-        const bool visible = rel > 0.05 && rel_got < 0.05;
-        std::printf("  %-40s %s (readings %.0f%% apart, kernel within %.2e)\n", "1*sigmoid vs 2*sigmoid is observable",
-                    visible ? "yes" : "*** NO ***", rel * 100, rel_got);
-        if (!visible) ++bad;
-    }
-
-    // a non-zero injection: every stream receives the SAME block output, differing only by weight
-    std::vector<float> inj((size_t) hc);
-    for (auto& x : inj) x = gauss(rng) * 3.0f;
-    check(cudaMemcpy(d_zi, inj.data(), inj.size() * sizeof(float), cudaMemcpyHostToDevice), "c inj2");
-    lamina::kernels::gr_write(d_Rw, d_bo, d_zi, sh, d_outw, nullptr);
-    check(cudaMemcpy(got_write.data(), d_outw, got_write.size() * sizeof(float), cudaMemcpyDeviceToHost), "c outw2");
-    double worst_stream = 0;
-    for (long long c = 0; c < hc; ++c) {
-        const double w = 2.0 / (1.0 + std::exp(-(double) inj[(size_t) c] / (double) hc));
-        for (long long d = 0; d < n_embd; ++d) {
-            const size_t i = (size_t) (c * n_embd + d);
-            const double want = (double) R[i] + (double) block_out[(size_t) d] * w;
-            worst_stream = std::fmax(worst_stream, rel_terms(want, (double) got_write[i], (double) R[i],
-                                                             (double) block_out[(size_t) d] * w));
-        }
-    }
-    const bool streams_ok = worst_stream < 1e-6;
-    std::printf("  %-40s %s (worst rel %.3e)\n", "every stream adds the same block output",
-                streams_ok ? "yes" : "*** NO ***", worst_stream);
-    if (!streams_ok) ++bad;
-
-    // ---- THE REAL DIMENSIONS. Exercise all activation/projection variants at every compiled shape's
-    // (core::kCompiledShapes): n_embd=2560, hc=4, hc_lr=320 and 2048, 4, 256.  Workspace sizing and every full weight
-    // row must agree with the model geometry.
-    for (int shape = 0; shape < lamina::core::kShapeCount; ++shape) {
-        const lamina::core::ModelGeometry& sg = lamina::core::kCompiledShapes[shape];
-        const long long rn = sg.n_embd, rhc = sg.hc, rlr = sg.hc_lr, rdim = rhc * rn;
-        std::mt19937 rrng(99u + (unsigned) shape);
-        std::normal_distribution<float> rg(0.0f, 1.0f);
-        auto rbf16 = [&](size_t n, float sigma) {
-            std::vector<float> v(n);
-            for (auto& x : v) x = to_bf16(rg(rrng) * sigma);
-            return v;
-        };
-        std::vector<float> rR((size_t) rdim);
-        for (auto& x : rR) x = rg(rrng);
-        for (long long c = 0; c < rhc; ++c)
-            for (long long d = 0; d < rn; ++d) rR[(size_t) (c * rn + d)] *= std::pow(4.0f, (float) c);
-        std::vector<float> rnorm((size_t) rdim);
-        for (auto& x : rnorm) x = 1.0f + 0.1f * rg(rrng);
-        std::vector<float> rdown = rbf16((size_t) (rlr * rdim), 0.2f);
-        std::vector<float> rup = rbf16((size_t) (rdim * rlr), 0.2f);
-        std::vector<float> rinj = rbf16((size_t) (rhc * rdim), 0.05f);
-
-        std::vector<uint16_t> qd(rdown.size()), qu(rup.size()), qi(rinj.size());
-        for (size_t i = 0; i < rdown.size(); ++i) qd[i] = bf16_bits(rdown[i]);
-        for (size_t i = 0; i < rup.size(); ++i) qu[i] = bf16_bits(rup[i]);
-        for (size_t i = 0; i < rinj.size(); ++i) qi[i] = bf16_bits(rinj[i]);
-
-        float *dR = nullptr, *dN = nullptr, *dM = nullptr, *dI = nullptr;
-        uint16_t *dD = nullptr, *dU = nullptr, *dJ = nullptr;
-        check(cudaMalloc(&dR, rR.size() * 4), "rR");
-        check(cudaMalloc(&dN, rnorm.size() * 4), "rN");
-        check(cudaMalloc(&dD, qd.size() * 2), "rD");
-        check(cudaMalloc(&dU, qu.size() * 2), "rU");
-        check(cudaMalloc(&dJ, qi.size() * 2), "rJ");
-        check(cudaMalloc(&dM, (size_t) rn * 4), "rM");
-        check(cudaMalloc(&dI, (size_t) rhc * 4), "rI");
-        check(cudaMemcpy(dR, rR.data(), rR.size() * 4, cudaMemcpyHostToDevice), "crR");
-        check(cudaMemcpy(dN, rnorm.data(), rnorm.size() * 4, cudaMemcpyHostToDevice), "crN");
-        check(cudaMemcpy(dD, qd.data(), qd.size() * 2, cudaMemcpyHostToDevice), "crD");
-        check(cudaMemcpy(dU, qu.data(), qu.size() * 2, cudaMemcpyHostToDevice), "crU");
-        check(cudaMemcpy(dJ, qi.data(), qi.size() * 2, cudaMemcpyHostToDevice), "crJ");
-
-        const lamina::kernels::GrShapes rsh{rn, rhc, rlr};
-        void* rws_raw = nullptr;
-        check(cudaMalloc(&rws_raw, lamina::kernels::gr_workspace_bytes(rsh)), "m rws");
-        lamina::kernels::GrWorkspace rws;
-        lamina::kernels::gr_workspace_init(rsh, rws_raw, rws);
-        for (int mode = 0; mode < 3; ++mode) {
-            select_activation_mode(mode);
-            lamina::kernels::gr_read(dR, dN, dD, dU, dJ, eps, rsh, rws, dM, dI, nullptr);
-            std::vector<float> gm((size_t) rn), gi((size_t) rhc);
-            check(cudaMemcpy(gm.data(), dM, gm.size() * 4, cudaMemcpyDeviceToHost), "cgm");
-            check(cudaMemcpy(gi.data(), dI, gi.size() * 4, cudaMemcpyDeviceToHost), "cgi");
-
-            Opts precision;
-            precision.round_activation = mode == 0;
-            std::vector<float> wm, wi;
-            reference(rR, rnorm, rdown, rup, rinj, eps, rn, rhc, rlr, precision, wm, wi);
-            const double rm = rel_diff(wm, gm), ri = rel_diff(wi, gi);
-            const bool ok = rm <= 1e-4 && ri <= 1e-4;
-            std::printf("\n  real dims %lld/%lld/%lld %s %s (mixed %.3e, inject %.3e)\n", rn, rhc, rlr,
-                        activation_mode_name(mode), ok ? "pass" : "*** FAIL ***", rm, ri);
-            if (!ok) ++bad;
-        }
-        bad += fused_multi_lds_parity(dN, dD, dU, dJ, eps, shape);
-        select_activation_mode(0);
-        cudaFree(rws_raw);
-        cudaFree(dR);
-        cudaFree(dN);
-        cudaFree(dD);
-        cudaFree(dU);
-        cudaFree(dJ);
-        cudaFree(dM);
-        cudaFree(dI);
-    }
-
-    bad += scalar_activation_contract();
-    std::printf("\ngr_read/gr_write: %d failures\n", bad);
+    for (int shape = 0; shape < lamina::core::kShapeCount; ++shape) bad += check_shape(shape);
+    std::printf("\ngr: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("gr_parity OK\n");
     return 0;

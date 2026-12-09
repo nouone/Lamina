@@ -691,7 +691,7 @@ int main() {
               "the reusable live copy replaces its RAM snapshot and preserves the other chat");
         c.set_identity("next0002", "next0002", kCells);
         check(c.begin(conv(300), {}, 0, 0, nullptr, "next0002") > 0, "the other chat's RAM copy is reusable");
-        check(c.cache_line(1).find("ram_ids=same0001") != std::string::npos,
+        check(c.cache_line().find("ram_ids=same0001") != std::string::npos,
               "the displaced GPU copy parks in RAM again");
     }
 
@@ -743,10 +743,10 @@ int main() {
             c.set_identity("delc0003", "delc0003", kCells - 1);
             check(c.begin(ids_c, {}, 0, 0, nullptr, "delc0004") > 0, "deleting A preserves C's live prefix");
             feed(c, ids_c);
-            check(c.cache_line(1).find("gpu_ids=delc0004") != std::string::npos, "C is shown by its wire ID");
+            check(c.cache_line().find("gpu_ids=delc0004") != std::string::npos, "C is shown by its wire ID");
             c.delete_chat("delc0004");
             check(c.state().live_cells == 0, "deleting by the displayed ID forgets the live KV");
-            check(c.cache_line(1).find("delc0004") == std::string::npos, "C's displayed ID leaves the cache");
+            check(c.cache_line().find("delc0004") == std::string::npos, "C's displayed ID leaves the cache");
 
             // A's prompt comes back (a request queued before the deletion, a resend): the stream serves, but the
             // exclusion writes nothing back - the recapture of the grown conversation is refused
@@ -758,7 +758,7 @@ int main() {
             check(c.spilled() == held, "the recapture of the excluded conversation wrote nothing");
             c.set_identity("", "", 0);
             check(c.begin(conv(400), {}) == 0, "a utility request switches away from the deleted chat");
-            check(c.cache_line(1).find("dela0001") == std::string::npos, "the excluded chat cannot repark");
+            check(c.cache_line().find("dela0001") == std::string::npos, "the excluded chat cannot repark");
 
             c.spill_stop();   // the shutdown persists what stands: A is excluded, nothing of it is saved
             bool saved_any = false;
@@ -824,7 +824,7 @@ int main() {
             check(c.begin(b, {}) == 0, "the second conversation starts");
             feed(c, b);
             // the CACHE line: A and B named, nothing anonymous
-            const std::string line = c.cache_line(1);
+            const std::string line = c.cache_line();
             const auto at = line.find("ram_ids=");
             const bool has_ram = at != std::string::npos;
             const std::string ram_part = has_ram ? line.substr(at + 8, line.find(' ', at + 8) == std::string::npos

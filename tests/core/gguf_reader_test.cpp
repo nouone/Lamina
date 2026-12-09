@@ -2,7 +2,8 @@
 // no GPU.
 //
 //   * the type table: every id ggml knows named and sized as ggml_type_name, ggml_blck_size and ggml_type_size say
-//     (with LAMINA_GGUF_TEST_GGML: the build's ggml), the forks' ids too
+//     (with LAMINA_GGUF_TEST_GGML: the build's ggml), the forks' ids too; the ids ggml removed named and unsized
+//   * a layer's tensor names (block_name.hpp): built, and taken apart as blk., digits and a dot alone
 //   * the errors name the file: a bad magic, a truncated header, an empty file, a missing one, a split model's bad
 //     shard; a header read without a file (gguf_header_length) names none
 //   * the header's refusals as llama.cpp's gguf: a key twice
@@ -11,13 +12,16 @@
 //   * type 43: F8_E4M3, or MXFP8 where unsloth's Inkling fork wrote that as 43, told apart by the bytes as the fork
 //     tells them apart
 //   * what a header's values take: an array of more than 8,192 keeps none (read from the file), the header's arrays
-//     keep 2^18 values at most however many and however nested, and 65,536 keys at most
+//     keep 2^18 values at most however many and however nested, and 65,536 keys at most; an array not kept is walked
+//     past (the key after it read, a header cut inside it and values nested too deep refused as in one kept)
 //   * the metadata's numbers: signed values as signed, a float not read as an integer's 0 (MetaNumbers, the end ids,
 //     the split keys, the guard's refusal of a float eos_token_id)
-//   * a split model's shards: a lone later shard named by its number, a split named with .GGUF
+//   * a split model's shards: a lone later shard named by its number, a split named with .GGUF, a later shard of
+//     another architecture refused
 //   * a qwen4exp file's merged weights listed by their halves (split_merged), a later shard's by the first's rows
 #include "gguf_fixture.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 
 #include <algorithm>
@@ -99,7 +103,7 @@ std::string upper(std::string s) {
 void type_table() {
     std::printf("the type table\n");
     using T = lamina::GgmlType;
-    // every id GgmlType holds: a name and a block size
+    // every id GgmlType holds but ggml's removed ones: a name and a block size
     const int ids[] = {T::F32,     T::F16,   T::Q4_0,   T::Q4_1,    T::Q5_0,  T::Q5_1,   T::Q8_0,    T::Q8_1,
                        T::Q2_K,    T::Q3_K,  T::Q4_K,   T::Q5_K,    T::Q6_K,  T::Q8_K,   T::IQ2_XXS, T::IQ2_XS,
                        T::IQ3_XXS, T::IQ1_S, T::IQ4_NL, T::IQ3_S,   T::IQ2_S, T::IQ4_XS, T::I8,      T::I16,
@@ -114,6 +118,22 @@ void type_table() {
     }
     check(unnamed.empty(), "every GgmlType id has a name" + (unnamed.empty() ? "" : ", not:" + unnamed));
     check(unsized.empty(), "every GgmlType id has a block size" + (unsized.empty() ? "" : ", not:" + unsized));
+    // ggml's removed ids: named as llama.cpp's tools name them, of no block size
+    const std::pair<int, const char*> removed[] = {{T::Q4_2, "Q4_2"},
+                                                   {T::Q4_3, "Q4_3"},
+                                                   {T::Q4_0_4_4, "Q4_0_4_4"},
+                                                   {T::Q4_0_4_8, "Q4_0_4_8"},
+                                                   {T::Q4_0_8_8, "Q4_0_8_8"},
+                                                   {T::IQ4_NL_4_4, "IQ4_NL_4_4"},
+                                                   {T::IQ4_NL_4_8, "IQ4_NL_4_8"},
+                                                   {T::IQ4_NL_8_8, "IQ4_NL_8_8"}};
+    std::string off;
+    for (const auto& [id, name] : removed) {
+        int el = 0, by = 0;
+        if (std::string(lamina::ggml_type_name((uint32_t) id)) != name || lamina::block_geometry((uint32_t) id, el, by))
+            off += " " + std::to_string(id);
+    }
+    check(off.empty(), "ggml's removed ids named, unsized" + (off.empty() ? "" : ", not:" + off));
 #ifdef LAMINA_GGUF_TEST_GGML
     // ggml's own table: each id it sizes, named and sized alike
     std::string differ;
@@ -133,6 +153,19 @@ void type_table() {
                                                " types named and sized as ggml does" +
                                                (differ.empty() ? "" : ", not:" + differ));
 #endif
+}
+
+void block_names() {
+    std::printf("a layer's tensor names\n");
+    std::string_view rest;
+    check(lamina::block_name(12, "attn_q.weight") == "blk.12.attn_q.weight" &&
+              lamina::block_layer("blk.12.attn_q.weight", &rest) == 12 && rest == "attn_q.weight",
+          "blk.12.attn_q.weight built and taken apart");
+    bool refused = true;
+    for (const char* name : {"blk.5x.attn_q.weight", "blk.-1.attn_q.weight", "blk..attn_q.weight", "blk.5",
+                             "blk.99999999999999999999.attn_q.weight", "output.weight", "xblk.5.attn_q.weight"})
+        refused = refused && lamina::block_layer(name) == -1;
+    check(refused, "no layer in blk.5x., blk.-1., blk.., blk.5 alone, a number past int64, output.weight, xblk.5.");
 }
 
 void errors_name_the_file(const fs::path& dir) {
@@ -305,6 +338,39 @@ void metadata_room(const fs::path& dir) {
     } catch (const std::exception& e) {
         check(false, std::string("arrays: ") + e.what());
     }
+    // an array of strings not kept (a vocabulary) is walked past: the key after it reads, its strings are found in the
+    // file, and a header cut inside it is refused
+    {
+        std::vector<std::string> words;
+        for (int i = 0; i < 9000; ++i) words.push_back("w" + std::to_string(i));
+        const fs::path p =
+            small_file(dir, "words.gguf", {fixture::strs("tokenizer.ggml.tokens", words), fixture::u32("after", 42)});
+        try {
+            const lamina::GgufFile f(p.string());
+            check(f.get("tokenizer.ggml.tokens")->items.empty() && f.get("after") != nullptr &&
+                      f.get("after")->u == 42 && f.token_id("w8999") == 8999,
+                  "an array of 9,000 strings keeps none: the key after it reads, its last string is found in the file");
+        } catch (const std::exception& e) {
+            check(false, std::string("strings: ") + e.what());
+        }
+        const std::vector<uint8_t> b = bytes_of(p);
+        write_bytes(dir / "words-cut.gguf", std::vector<uint8_t>(b.begin(), b.begin() + (std::ptrdiff_t) b.size() / 2));
+        const std::string e = open_error(dir / "words-cut.gguf");
+        check(has(e, "end of file"), "a header cut inside an array of strings not kept is refused: " + e);
+    }
+    // values nested three arrays deep are refused in an array kept and in one not
+    for (const uint64_t n : {uint64_t{1}, uint64_t{8193}}) {
+        std::vector<uint8_t> deep = array_bytes(ARRAY, n, 0);   // n arrays, the first holding an array of one U8
+        const uint64_t one = 1;
+        for (const uint32_t elem : {ARRAY, U8}) {
+            deep.insert(deep.end(), (const uint8_t*) &elem, (const uint8_t*) &elem + 4);
+            deep.insert(deep.end(), (const uint8_t*) &one, (const uint8_t*) &one + 8);
+        }
+        deep.push_back(7);
+        const std::string e = open_error(small_file(dir, "deep.gguf", {fixture::raw("deep", ARRAY, deep)}));
+        check(has(e, "nesting too deep"),
+              "values nested three arrays deep in an array of " + std::to_string(n) + " are refused: " + e);
+    }
     // 1,000 arrays of 8,192 one-byte values (8 MB of header): ~100 bytes a value kept
     try {
         std::vector<Kv> kv;
@@ -433,6 +499,17 @@ void split_names(const fs::path& dir) {
     const fs::path m1 = small_file(dir, "more-00001-of-00002.gguf", fixture::split_keys(0, 2, 3));
     const std::string e5 = opens(lamina::gguf_split_paths(m1.string(), true));
     check(has(e5, "hold more than its per-layer embedding table"), "a missing shard of two tensors is refused: " + e5);
+    // a later shard naming an architecture (a re-split repeats it on every shard): the first's, or refused
+    const fs::path a1 = small_file(dir, "arch-00001-of-00002.gguf", fixture::split_keys(0, 2, 2));
+    std::vector<Kv> same = fixture::split_keys(1, 2, 2), other = same;
+    same.insert(same.begin(), fixture::str("general.architecture", "test"));
+    other.insert(other.begin(), fixture::str("general.architecture", "llama"));
+    fixture::write(dir / "arch-00002-of-00002.gguf", same, {{"u.weight", {32}, 0, 3}});
+    const std::string e6 = opens(lamina::gguf_split_paths(a1.string()));
+    fixture::write(dir / "arch-00002-of-00002.gguf", other, {{"u.weight", {32}, 0, 3}});
+    const std::string e7 = opens(lamina::gguf_split_paths(a1.string()));
+    check(e6.empty() && has(e7, "is a shard of a llama model"),
+          "a later shard of the first's architecture taken, of another refused: " + e6 + e7);
 }
 
 void merged_weights(const fs::path& dir) {
@@ -505,6 +582,7 @@ void merged_weights(const fs::path& dir) {
 int main() {
     TempDir dir;
     type_table();
+    block_names();
     errors_name_the_file(dir.path);
     header_refusals(dir.path);
     scalar_tensor(dir.path);

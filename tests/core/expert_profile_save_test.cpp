@@ -1,6 +1,6 @@
-// #477: --expert-profile-save's profile - rank_learned_profile's order (resident first, then the counted routing, then
-// the profile the engine started from), blend_learned_profile's (each layer's counted share plus the prior's estimated
-// one) and write_expert_profile's file, byte for byte tools/make_profile.py's format, read back by read_expert_profile.
+// #477: --expert-profile-save's profile - blend_learned_profile's order (each layer's counted share plus the prior's
+// estimated one) and write_expert_profile's file, byte for byte tools/make_profile.py's format, read back by
+// read_expert_profile, which refuses a header whose counts the model or the file cannot hold and a pair ranked twice.
 // CPU only: no device is touched.
 //
 //     expert_profile_save_test [<dump> <prior profile> <expected profile>]
@@ -54,25 +54,11 @@ int main(int argc, char** argv) {
         return same ? 0 : 1;
     }
     const int64_t L = 3, E = 4;   // 12 pairs, index = layer * 4 + expert
-    std::vector<uint8_t> resident(12, 0);
-    resident[5] = 1;   // (1, 1)
-    resident[2] = 1;   // (0, 2)
-    std::vector<double> heat(12, 0.0);
-    heat[2] = 1.0;
-    heat[5] = 7.0;
-    heat[11] = 9.0;   // (2, 3): the hottest, but not resident
-    heat[0] = 3.0;
-    const std::vector<Pair> prior = {{2, 0}, {1, 3}, {0, 1}};   // a profile that ranks three pairs
-    const std::vector<Pair> r = lamina::core::rank_learned_profile(L, E, resident, heat, prior);
-    check(r.size() == 12, "every pair is ranked");
-    const std::vector<Pair> head = {{1, 1}, {0, 2}, {2, 3}, {0, 0}, {2, 0}, {1, 3}, {0, 1}, {0, 3}};
-    for (size_t i = 0; i < head.size() && i < r.size(); ++i)
-        check(r[i] == head[i], "resident by heat, then the rest by heat, then the prior, then the index");
-    // no counts at all: the resident ones, then the prior's order
-    const std::vector<Pair> r0 = lamina::core::rank_learned_profile(L, E, resident, {}, prior);
-    check(r0.size() == 12 && r0[0] == Pair(0, 2) && r0[1] == Pair(1, 1) && r0[2] == Pair(2, 0) && r0[3] == Pair(1, 3) &&
-              r0[4] == Pair(0, 1) && r0[5] == Pair(0, 0),
-          "without heat: resident, then prior");
+    // two rankings of all 12 pairs for the file's checks
+    const std::vector<Pair> r = {{1, 1}, {0, 2}, {2, 3}, {0, 0}, {2, 0}, {1, 3},
+                                 {0, 1}, {0, 3}, {1, 0}, {1, 2}, {2, 1}, {2, 2}};
+    const std::vector<Pair> r0 = {{0, 2}, {1, 1}, {2, 0}, {1, 3}, {0, 1}, {0, 0},
+                                  {0, 3}, {1, 0}, {1, 2}, {2, 1}, {2, 2}, {2, 3}};
 
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "lamina_profile_save_test";
     std::filesystem::create_directories(dir);
@@ -112,8 +98,43 @@ int main(int argc, char** argv) {
     check(lamina::core::write_expert_profile(path, L, E, r0, err), "written again");
     check(lamina::core::read_expert_profile(path, L, E, back, slots, err) && back == r0, "replaced");
     check(!lamina::core::write_expert_profile(path, L, E, {{3, 0}}, err), "a pair out of range is refused");
+    check(!lamina::core::write_expert_profile(path, L, E, {{0, 1}, {1, 1}, {0, 1}}, err),
+          "a pair ranked twice is refused");
     check(lamina::core::read_expert_profile(path, L, E, back, slots, err) && back == r0,
           "a refused save keeps the file");
+    // a header alone (24 bytes) whose counts the model or the file cannot hold: refused before anything is sized from
+    // them (2^32 - 1 pairs asked 48 GiB first)
+    auto header_only = [&](uint32_t want_slots, uint32_t pairs) {
+        const std::string h = (dir / "header.bin").string();
+        const uint32_t hdr[5] = {1u, (uint32_t) L, (uint32_t) E, want_slots, pairs};
+        if (std::FILE* f = std::fopen(h.c_str(), "wb")) {
+            std::fwrite("STRP", 1, 4, f);
+            std::fwrite(hdr, 4, 5, f);
+            std::fclose(f);
+        }
+        slots = 0;
+        return !lamina::core::read_expert_profile(h, L, E, back, slots, err) && slots == 0;
+    };
+    {   // a pair ranked twice (a hand-made profile): a start sizes a slot for each ranked pair, and the repeat's would
+        // move every later expert into the slot sized for the one before it
+        const std::string h = (dir / "repeat.bin").string();
+        const uint32_t hdr[5] = {1u, (uint32_t) L, (uint32_t) E, 3u, 3u};
+        const uint16_t pairs[6] = {0, 1, 1, 1, 0, 1};
+        const std::vector<int32_t> ranks((size_t) (L * E), -1);
+        if (std::FILE* f = std::fopen(h.c_str(), "wb")) {
+            std::fwrite("STRP", 1, 4, f);
+            std::fwrite(hdr, 4, 5, f);
+            std::fwrite(pairs, 2, 6, f);
+            std::fwrite(ranks.data(), 4, ranks.size(), f);
+            std::fclose(f);
+        }
+        check(!lamina::core::read_expert_profile(h, L, E, back, slots, err) &&
+                  err.find("pair 2 is (layer 0, expert 1), which pair 0 ranked") != std::string::npos,
+              "a profile ranking a pair twice is refused, naming both places");
+    }
+    check(header_only(0xffffffffu, 0xffffffffu), "a header claiming 2^32 - 1 pairs is refused");
+    check(header_only((uint32_t) (L * E) + 1, 0), "a header claiming more slots than the model's experts is refused");
+    check(header_only((uint32_t) (L * E), (uint32_t) (L * E)), "a ranked list the file does not hold is refused");
     std::filesystem::remove_all(dir);
 
     // the blend, one layer: prior ranks e2 0, e0 1, e3 2, e1 3 -> estimated shares 0.48, 0.24, 0.16, 0.12; counted

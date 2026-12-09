@@ -10,7 +10,7 @@ and the compilers' warnings as errors, the tests that need no GPU, and the relea
                                                  CUDA_PATH and PATH for the later steps; elsewhere CUDACXX names it)
     python .github/ci.py build                  build-portable/: every program and test, and the image encoder (the
                                                  portable preset: the release's GPUs, for other PCs), a C++ warning
-                                                 an error (LAMINA_WERROR)
+                                                 or nvcc's an error (LAMINA_WERROR)
     python .github/ci.py test                   the tests that need no GPU: ctest -L cpu, the ISA guard on the CPU
                                                  kernels (x64 Linux), the tools' unit tests, the server's on its mock
                                                  engine (tests/server)
@@ -51,8 +51,8 @@ COMPONENTS = ("cuda_nvcc", "cuda_crt", "libnvvm", "cuda_cudart", "cccl")
 # engine runs in its process (the engine alone, lamina-engine, is for tests and measurements)
 EXECUTABLES = [f"lamina{EXE}"]
 PROGRAMS = [*EXECUTABLES, "download-draft-layer.bat" if WIN else "download-draft-layer.sh", "LICENSE",
-            "LICENSE-llama.cpp", "LICENSE-cpp-httplib", "LICENSE-jsonhpp", "LICENSE-libwebp", "PATENTS-libwebp",
-            "LICENSE-Outfit", "LICENSE-cuda"]
+            "LICENSE-ggml", "LICENSE-llama.cpp", "LICENSE-cpp-httplib", "LICENSE-jsonhpp", "LICENSE-libwebp",
+            "PATENTS-libwebp", "LICENSE-Outfit", "LICENSE-cuda"]
 # What the Linux programs may take from the system (docs/SETUP.md, Release binaries): glibc 2.34 at most (Ubuntu
 # 22.04, Debian 12, RHEL 9, Amazon Linux 2023), OpenSSL 3; the C++ runtime (the portable preset) and the CUDA runtime
 # are linked in, and the driver's libcuda is loaded by name at run time

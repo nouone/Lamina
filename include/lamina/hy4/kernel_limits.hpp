@@ -2,6 +2,8 @@
 // built for: kernel_sizes.hpp): the engine's load and lamina check refuse a model past them alike.
 #pragma once
 
+#include "lamina/artifact/ggml_type.hpp"
+#include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/hy4/geometry.hpp"
 #include "lamina/hy4/kernel_sizes.hpp"
 
@@ -32,6 +34,27 @@ inline std::string kernel_limits(const Geometry& g) {
     if (g.eng_dim > k::kEngramDimMax)
         return no("Engram rows of " + to_string(g.eng_dim) + " values", "at most " + to_string(k::kEngramDimMax));
     return {};
+}
+
+/// Why the path does not read `t` (named `name`) as a dense matrix: it takes Q8_0, and BF16 or F32 of whole 32-value
+/// rows, which it makes Q8_0 as it reads them; empty when it does.  The file check and the load (hy4_load.cpp) hold a
+/// matrix to it.
+inline std::string dense_matrix_problem(const std::string& name, const TensorInfo& t) {
+    if (t.type == GgmlType::Q8_0 ||
+        ((t.type == GgmlType::BF16 || t.type == GgmlType::F32) && t.shape[0] % kQ8Values == 0))
+        return {};
+    return name + " is " + t.type_name() + "; this path reads its dense matrices as Q8_0 (or BF16 / F32 made Q8_0)";
+}
+
+/// The routed experts' formats as the path holds them: a BF16 file's made Q8_0 as they are read (`bf16`), another's
+/// as the file has them.
+struct ExpertTypes {
+    bool bf16;
+    int gate_up, down;
+};
+inline ExpertTypes expert_types(uint32_t gate_up, uint32_t down) {
+    const bool bf16 = gate_up == GgmlType::BF16 && down == GgmlType::BF16;
+    return {bf16, bf16 ? (int) GgmlType::Q8_0 : (int) gate_up, bf16 ? (int) GgmlType::Q8_0 : (int) down};
 }
 
 }   // namespace lamina::hy4

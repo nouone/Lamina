@@ -9,14 +9,15 @@
 #include "sha256.hpp"
 
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/platform/memory.hpp"   // total_ram, parse_size, size_text: the media settings, encoder or not
+#include "lamina/platform/whole_file.hpp"
+#include "lamina/program/gpu_cards.hpp"
 #include "lamina/vision/image.hpp"
 #include "lamina/vision/webp.hpp"
 #if LAMINA_VISION
 #include "lamina/core/gpu_select.hpp"
-#include "lamina/platform/memory.hpp"
 #include "lamina/platform/notice.hpp"
 #include "lamina/platform/spill.hpp"
-#include "lamina/program/gpu_cards.hpp"
 #include "lamina/vision/encoder.hpp"
 #include "lamina/vision/projector.hpp"
 #include "lamina/vision/video.hpp"
@@ -43,7 +44,7 @@
 #ifdef _MSC_VER
 #pragma warning(push, 0)
 #endif
-#include "stb/stb_image.h"
+#include "stb_image.h"
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
@@ -70,12 +71,6 @@ vision::Rgb warmup_picture() {
     grey.w = grey.h = kSide;
     grey.px.assign((size_t) grey.w * grey.h * 3, kGrey);
     return grey;
-}
-
-std::string read_file(const fs::path& p) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot open");
-    return std::string(std::istreambuf_iterator<char>(f), {});
 }
 
 bool is_jpeg(const std::string& d) {
@@ -564,13 +559,12 @@ void Vision::start() {
         if (spec.empty()) {
             p.device = gpus.empty() ? -1 : 0;
             why = "no CUDA device is visible";
-        } else if (std::all_of(spec.begin(), spec.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+        } else if (const std::optional<int> k = core::card_number(spec)) {   // nvidia-smi's number: by bus id
             std::vector<const core::GpuInfo*> by_bus;
             for (const core::GpuInfo& g : gpus) by_bus.push_back(&g);
             std::stable_sort(by_bus.begin(), by_bus.end(),
                              [](const core::GpuInfo* a, const core::GpuInfo* b) { return a->bus_id < b->bus_id; });
-            const size_t i = (size_t) std::stoul(spec);
-            p.device = i < by_bus.size() ? by_bus[i]->ordinal : -1;
+            p.device = (size_t) *k < by_bus.size() ? by_bus[(size_t) *k]->ordinal : -1;
             why = "no GPU " + spec + " (CUDA sees " + std::to_string(gpus.size()) + ")";
         } else {
             p.device = core::find_gpu(gpus, spec, why);
@@ -785,11 +779,10 @@ std::string Vision::load(const std::string& source) {
         if (const uintmax_t size = fs::file_size(u8_path(path), ec); !ec && size > kImageBytesMax)
             throw std::invalid_argument("the image file " + path + " is over " + std::to_string(kImageBytesMax >> 20) +
                                         " MiB");
-        try {
-            return read_file(u8_path(path));
-        } catch (const std::exception& e) {
-            throw std::invalid_argument("the image could not be read from " + path + " (" + e.what() + ")");
-        }
+        std::string bytes;
+        if (!lamina::platform::read_whole_file(u8_path(path), bytes))
+            throw std::invalid_argument("the image could not be read from " + path);
+        return bytes;
     }
     throw std::invalid_argument(path.empty() ? "an image must be a data: URL, an http(s) URL or a file's path"
                                              : "the image file " + path + " is not there or cannot be read");
@@ -986,11 +979,9 @@ std::string Vision::kept_picture(const std::string& key) {
     const std::string path = media_cache_ != nullptr ? media_cache_->find(key) : std::string();
     std::error_code ec;
     if (path.empty() || fs::file_size(u8_path(path), ec) > kImageBytesMax || ec) return {};
-    try {
-        return read_file(u8_path(path));
-    } catch (const std::exception&) {
-        return {};   // (pruned meanwhile by another server of the folder)
-    }
+    std::string bytes;
+    if (!lamina::platform::read_whole_file(u8_path(path), bytes)) return {};   // (pruned meanwhile by another server)
+    return bytes;
 }
 
 void Vision::keep_download(const std::string& key, std::string_view bytes) {

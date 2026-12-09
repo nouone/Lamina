@@ -1,66 +1,315 @@
-// tests/kernels/shared_expert_parity.cpp - the test for the shared expert.
+// tests/kernels/shared_expert_parity.cpp - the shared expert and the MoE combine against float64 host references.
 //
-// WHAT THIS CAN AND CANNOT CHECK TIGHTLY.  The weights are driven with the Q8_0 activation their
-// `vec_dot_type` asks for, and the SwiGLU intermediate is quantized to Q8_0 before the down projection on
-// both sides, so the two differ by evaluation order alone; the bound stays loose (1e-2, see below) and the
-// measured gap is printed beside it.
+// The weights are Q8_0 GGUF blocks (the draft layer's shared expert) driven with the Q8_1 activation the native MMVQ
+// takes; the reference rounds the activation and the SwiGLU intermediate to Q8_1 by the same rule, so the two differ
+// by evaluation order and the fast-math SiLU alone.  The bound stays loose (1e-2 of the output's scale) because the
+// test is for the STRUCTURE, which was once believed wrong in two ways:
 //
-// WHAT IT PINS DOWN TIGHTLY IS THE STRUCTURE, which was once believed wrong in two ways:
+//   1. SILU ON GATE, not on up.  Both readings have the right shapes, so the test computes the WHOLE reference the
+//      wrong way round and requires it to differ materially before comparing the kernel.
+//   2. THE SCALAR GATE.  `ffn_gate_inp_shexp` is (n_embd,) and yields ONE value per token, dotted with the F32
+//      hidden state: a witness value BF16 cannot hold shows the gate reads it unrounded.
 //
-//   1. SILU ON GATE, not on up.  Both readings have the right shapes and give similar magnitudes, so the test
-//      computes the WHOLE reference the wrong way round and requires it to differ materially before comparing
-//      the kernel.  A test that only did the second half would pass against either reading.
-//   2. THE SCALAR GATE.  `ffn_gate_inp_shexp` is (n_embd,) and yields ONE value per token; the two rival
-//      readings are a per-dimension elementwise gate and a per-expert gate.  The elementwise reading is
-//      checked the same way - it is computed and required to differ.
+// And `native_moe_combine`: the routed outputs router-weighted, the shared output added plain, each rival reading
+// computed and required to differ first.
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/f16_bits.hpp"
-#include "lamina/kernels/quantize_act.hpp"
-#include "lamina/kernels/s_gemv.hpp"
+#include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/kernels/native_moe.hpp"
 #include "lamina/kernels/shared_expert.hpp"
 #include "parity.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
 
-// THE CONVERSIONS COME FROM `f16_bits.hpp`, and this test used to carry its own copies.  The private
-// `f16_to_f32` here flushed fp16 SUBNORMALS to zero (`if (ex == 0) out = sign`), so 0x0001 decoded as 0.0
-// instead of 2^-24; and the private encoder returned NaN for finite fp16 overflow.  Neither is visible with
-// an O(1) fixture, which is exactly what this file had.  Using the shared, oracle-validated pair means the
-// test and the kernel cannot disagree about the conversion itself.
-// using-declarations rather than renames at the call sites, so the body below is untouched by the swap.
-using lamina::kernels::f16_from_f32;
-inline uint16_t f32_to_f16(float f) { return f16_from_f32(f); }
+namespace K = lamina::kernels;
 
-// The S2 decode used from the host: one code per element, group 64, bias -1.
-// Normalised L1 difference, used by the moe_combine checks.  (The shared-expert checks above report worst
-// RELATIVE error per output instead, because there the question is per-element accuracy; here it is whether a
-// whole rival READING is distinguishable, which is a vector-level question.)
+constexpr int kQ8 = 32;                   // values a Q8_0 / Q8_1 block
+constexpr size_t kQ8_0Block = 2 + kQ8;    // fp16 d, then 32 int8
+constexpr float kWitness = 1.00390625f;   // 1 + 2^-8: BF16 rounds it to 1
+constexpr double kStructureTol = 1e-2;    // of the output's largest magnitude
+constexpr double kGateTol = 2e-6;         // the gate alone: one sigmoid, one product
+constexpr double kCombineTol = 1e-6;      // k products in FP32 against float64
+constexpr double kTrapFloor = 0.5;        // silu on up: orders of magnitude apart, not percent
+constexpr double kReadingFloor = 0.05;    // the combine's rival readings
 
-/// `block_q8_0` on the host: 34 bytes per 32 elements, `fp16 d` then `int8 qs[32]`.  Written from the LAYOUT
-/// rather than from the kernel, so it can disagree with it.
-double q8_0_host(const std::vector<uint8_t>& x, long long i) {
-    const uint8_t* blk = x.data() + (size_t) (i / 32) * 34;
-    uint16_t db;
-    std::memcpy(&db, blk, 2);
-    const int8_t q = ((const int8_t*) (blk + 2))[i % 32];
-    return (double) lamina::kernels::f32_from_f16(db) * (double) q;
+/// Q8_0 rows: `n_out` rows of `n_in` values, each block's scale `d` and its codes from `code`.
+template <typename F> std::vector<uint8_t> q8_0_rows(int64_t n_in, int64_t n_out, float d, F code) {
+    std::vector<uint8_t> w((size_t) (n_in / kQ8 * n_out) * kQ8_0Block);
+    const uint16_t d16 = K::f16_from_f32(d);
+    for (size_t b = 0; b < w.size(); b += kQ8_0Block) {
+        std::memcpy(&w[b], &d16, 2);
+        for (int i = 0; i < kQ8; ++i) w[b + 2 + i] = (uint8_t) (int8_t) code();
+    }
+    return w;
 }
 
-float s2_weight(const std::vector<uint8_t>& codes, const std::vector<float>& scales, long long row, long long n_in,
-                long long i) {
-    const uint8_t byte = codes[(size_t) (row * (n_in / 4) + i / 4)];
-    const int code = (byte >> ((i % 4) * 2)) & 3;
-    return (float) (code - 1) * scales[(size_t) (row * (n_in / 64) + i / 64)];
+/// A vector rounded to Q8_1 as the CUDA quantizer rounds it: per block d = amax / 127, q = roundf(x / d), d held
+/// in fp16.  Returns the codes and each block's fp16 scale as a float.
+struct Q8 {
+    std::vector<int8_t> q;
+    std::vector<double> d;
+};
+Q8 q8_1(const std::vector<double>& x) {
+    Q8 r;
+    r.q.resize(x.size());
+    for (size_t b = 0; b < x.size(); b += kQ8) {
+        float amax = 0.0f;
+        for (size_t i = b; i < b + kQ8; ++i) amax = std::max(amax, std::fabs((float) x[i]));
+        const float d = amax / 127;
+        for (size_t i = b; i < b + kQ8; ++i) r.q[i] = amax == 0.0f ? 0 : (int8_t) std::roundf((float) x[i] / d);
+        r.d.push_back((double) K::f32_from_f16(K::f16_from_f32(d)));
+    }
+    return r;
+}
+
+/// One Q8_0 matrix against a Q8_1 vector, in float64 over the exact integer block sums.
+std::vector<double> product(const std::vector<uint8_t>& w, const Q8& x, int64_t n_in, int64_t n_out) {
+    std::vector<double> y((size_t) n_out, 0.0);
+    const int64_t nb = n_in / kQ8;
+    for (int64_t o = 0; o < n_out; ++o)
+        for (int64_t b = 0; b < nb; ++b) {
+            const uint8_t* blk = w.data() + (size_t) (o * nb + b) * kQ8_0Block;
+            uint16_t d16;
+            std::memcpy(&d16, blk, 2);
+            int64_t s = 0;
+            for (int i = 0; i < kQ8; ++i) s += (int64_t) (int8_t) blk[2 + i] * x.q[(size_t) (b * kQ8 + i)];
+            y[(size_t) o] += (double) K::f32_from_f16(d16) * x.d[(size_t) b] * (double) s;
+        }
+    return y;
+}
+
+double silu(double v) { return v / (1.0 + std::exp(-v)); }
+
+/// the largest |a - b| over the largest |a|
+double scaled_max(const std::vector<float>& a, const std::vector<float>& b) {
+    double d = 0, m = 0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        d = std::max(d, std::fabs((double) a[i] - (double) b[i]));
+        m = std::max(m, std::fabs((double) a[i]));
+    }
+    return d / (m > 1e-30 ? m : 1e-30);
+}
+
+template <typename T> T* upload(const std::vector<T>& v) {
+    T* d = dev<T>(v.size());
+    check(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
+    return d;
+}
+
+std::vector<float> download(const float* d, size_t n) {
+    std::vector<float> v(n);
+    check(cudaMemcpy(v.data(), d, n * sizeof(float), cudaMemcpyDeviceToHost), "download");
+    return v;
+}
+
+/// `ok` reported under `what`; false adds a failure
+void verdict(int& bad, bool ok, const char* what, const std::string& detail) {
+    std::printf("  %-46s %s (%s)\n", what, ok ? "yes" : "*** NO ***", detail.c_str());
+    if (!ok) ++bad;
+}
+
+std::string num(const char* label, double v) {
+    char b[64];
+    std::snprintf(b, sizeof b, "%s %.3e", label, v);
+    return b;
+}
+
+/// The shared expert's checks; the failures counted into `bad`.
+void shared_expert_checks(int& bad, cudaStream_t stream) {
+    const int64_t n_embd = 256, n_ff = 64;   // small, so the host reference can be a plain loop
+    std::mt19937 rng(77);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+
+    // POSITIVE activations, gate codes POSITIVE and up codes NEGATIVE: the gate projection is strongly positive and
+    // the up projection strongly negative, where silu(g) * u and silu(u) * g differ by orders of magnitude
+    std::vector<float> x((size_t) n_embd);
+    for (float& v : x) v = std::fabs(gauss(rng)) + 0.5f;
+    const std::vector<uint8_t> wg = q8_0_rows(n_embd, n_ff, 0.001f, [&] { return 40 + (int) (rng() % 88); });
+    const std::vector<uint8_t> wu = q8_0_rows(n_embd, n_ff, 0.0005f, [&] { return -40 - (int) (rng() % 88); });
+    const std::vector<uint8_t> wd = q8_0_rows(n_ff, n_embd, 0.004f, [&] { return (int) (rng() % 255) - 127; });
+    std::vector<uint16_t> ginp((size_t) n_embd);
+    for (uint16_t& v : ginp) v = K::bf16_from_f32(gauss(rng) * 0.05f);
+
+    auto reference = [&](const std::vector<float>& xf, const std::vector<uint16_t>& gi, bool silu_on_up,
+                         bool bf16_gate) {
+        const Q8 xq = q8_1(std::vector<double>(xf.begin(), xf.end()));
+        const std::vector<double> g = product(wg, xq, n_embd, n_ff), u = product(wu, xq, n_embd, n_ff);
+        std::vector<double> h((size_t) n_ff);
+        for (size_t r = 0; r < h.size(); ++r) h[r] = silu_on_up ? silu(u[r]) * g[r] : silu(g[r]) * u[r];
+        const std::vector<double> o = product(wd, q8_1(h), n_ff, n_embd);
+        double dot = 0;
+        for (size_t i = 0; i < xf.size(); ++i) {
+            const double xv = bf16_gate ? (double) K::f32_from_bf16(K::bf16_from_f32(xf[i])) : (double) xf[i];
+            dot += xv * (double) K::f32_from_bf16(gi[i]);
+        }
+        const double sg = 1.0 / (1.0 + std::exp(-dot));
+        std::vector<float> out(o.size());
+        for (size_t i = 0; i < o.size(); ++i) out[i] = (float) (o[i] * sg);
+        return out;
+    };
+
+    float* d_x = upload(x);
+    uint16_t* d_ginp = upload(ginp);
+    K::NativeSharedWeights nw;
+    nw.gate_type = nw.up_type = nw.down_type = lamina::GgmlType::Q8_0;
+    nw.gate_data = upload(wg);
+    nw.up_data = upload(wu);
+    nw.down_data = upload(wd);
+    nw.q8_1 = dev<uint8_t>(K::native_q8_1_bytes((int) std::max(n_embd, n_ff)));
+    float* d_scratch = dev<float>(K::shared_expert_scratch_bytes(n_ff) / sizeof(float) + 1);
+    float* d_out = dev<float>((size_t) n_embd);
+    auto run = [&](const K::NativeSharedWeights& w, const float* xf) {
+        K::shared_expert(xf, w, d_ginp, d_scratch, d_out, n_embd, n_ff, stream);
+        check(cudaStreamSynchronize(stream), "shared_expert");
+        return download(d_out, (size_t) n_embd);
+    };
+
+    // ---- the trap, asserted observable BEFORE the kernel is judged; then the kernel against the right reading
+    const std::vector<float> got = run(nw, d_x);
+    const std::vector<float> want = reference(x, ginp, false, false);
+    const double trap = rel_l1(want, reference(x, ginp, true, false));
+    verdict(bad, trap > kTrapFloor, "silu-on-gate vs silu-on-up is observable", num("apart", trap));
+    // `!(x > floor)` and `!(e <= tol)` throughout: a NaN must fail a check, not pass it
+    long long nonfinite = 0;
+    for (size_t i = 0; i < got.size(); ++i) nonfinite += !std::isfinite(got[i]) || !std::isfinite(want[i]);
+    verdict(bad, nonfinite == 0, "every output finite", std::to_string(nonfinite) + " not");
+    const double err = scaled_max(want, got);
+    verdict(bad, err <= kStructureTol, "the structure against the reference", num("worst, scaled", err));
+
+    // ---- the scalar gate alone: a zero gate weight gives half the ungated output; then the gate weight 1 at
+    // element 0 against an input holding the witness there alone.  The projections are the same in both runs, so
+    // their rows cancel and only the gate is compared.
+    {
+        std::vector<float> xw((size_t) n_embd, 0.0f);
+        xw[0] = kWitness;
+        float* d_xw = upload(xw);
+        std::vector<uint16_t> basis((size_t) n_embd, 0);
+        check(cudaMemcpy(d_ginp, basis.data(), basis.size() * 2, cudaMemcpyHostToDevice), "zero gate");
+        const std::vector<float> half = run(nw, d_xw);
+        basis[0] = K::bf16_from_f32(1.0f);
+        check(cudaMemcpy(d_ginp, basis.data(), basis.size() * 2, cudaMemcpyHostToDevice), "basis gate");
+        const std::vector<float> gated = run(nw, d_xw);
+        std::vector<float> f32_gate(half.size()), bf16_gate(half.size());
+        const float sg = 1.0f / (1.0f + std::exp(-kWitness)), sg16 = 1.0f / (1.0f + std::exp(-1.0f));
+        for (size_t i = 0; i < half.size(); ++i) {
+            f32_gate[i] = half[i] * 2.0f * sg;
+            bf16_gate[i] = half[i] * 2.0f * sg16;
+        }
+        double mag = 0;
+        for (float v : half) mag += std::fabs((double) v);
+        const double sep = rel_l1(f32_gate, bf16_gate), gerr = rel_l1(f32_gate, gated);
+        verdict(bad, mag > 0 && sep > 100 * kGateTol, "the gate's BF16 reading is observable", num("apart", sep));
+        verdict(bad, gerr <= kGateTol, "the gate reads the F32 input", num("rel", gerr));
+        check(cudaMemcpy(d_ginp, ginp.data(), ginp.size() * 2, cudaMemcpyHostToDevice), "restore gate");
+        cudaFree(d_xw);
+    }
+
+    // ---- refusals before anything is enqueued: no F32 input, a projection the MMVQ has no kernel for
+    {
+        auto refused = [&](const K::NativeSharedWeights& w, const float* xf) {
+            try {
+                K::shared_expert(xf, w, d_ginp, d_scratch, d_out, n_embd, n_ff, stream);
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            return false;
+        };
+        K::NativeSharedWeights bf = nw;
+        bf.gate_type = lamina::GgmlType::BF16;
+        const bool a = refused(nw, nullptr), b = refused(bf, d_x);
+        verdict(bad, a && b, "a missing input and a BF16 projection refused",
+                std::string(a ? "input refused" : "input taken") + ", " + (b ? "BF16 refused" : "BF16 taken"));
+    }
+
+    // ---- captured: the graph replays the direct run's bytes (no allocation, no sync inside), the inputs restored
+    {
+        cudaGraph_t graph;
+        cudaGraphExec_t exec;
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
+        K::shared_expert(d_x, nw, d_ginp, d_scratch, d_out, n_embd, n_ff, stream);
+        check(cudaStreamEndCapture(stream, &graph), "capture end");
+        check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "instantiate");
+        check(cudaMemsetAsync(d_out, 0xff, (size_t) n_embd * sizeof(float), stream), "poison");
+        check(cudaGraphLaunch(exec, stream), "replay");
+        check(cudaStreamSynchronize(stream), "replay sync");
+        const std::vector<float> replay = download(d_out, (size_t) n_embd);
+        const bool same = std::memcmp(replay.data(), got.data(), got.size() * sizeof(float)) == 0;
+        verdict(bad, same, "a captured graph replays the direct run", same ? "byte-identical" : "differs");
+        check(cudaGraphExecDestroy(exec), "exec destroy");
+        check(cudaGraphDestroy(graph), "graph destroy");
+    }
+    cudaFree(d_x);
+    cudaFree(d_ginp);
+    cudaFree((void*) nw.gate_data);
+    cudaFree((void*) nw.up_data);
+    cudaFree((void*) nw.down_data);
+    cudaFree(nw.q8_1);
+    cudaFree(d_scratch);
+    cudaFree(d_out);
+}
+
+/// The MoE combine: the layer's output is `routed + shared`, the routed half `w[t,i] * parts[i]`.  Two rival readings
+/// give a plausible vector of the right shape - the routed sum UNWEIGHTED, and the SHARED output router-weighted
+/// like the routed ones - so each is computed and required to differ before the kernel is judged.
+void combine_checks(int& bad, cudaStream_t stream) {
+    const int64_t n_embd = 256, k = 10;
+    std::mt19937 rng(31337);
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    std::vector<float> parts((size_t) (k * n_embd)), w((size_t) k), shared((size_t) n_embd);
+    for (float& v : parts) v = gauss(rng);
+    // weights that VARY and miss 1/k (uniform ones would make the unweighted reading coincide), renormalised as the
+    // router emits them
+    double wsum = 0;
+    for (float& v : w) {
+        v = std::fabs(gauss(rng)) + 0.05f;
+        wsum += v;
+    }
+    for (float& v : w) v = (float) (v / wsum);
+    for (float& v : shared) v = gauss(rng) * 3.0f;
+    auto ref = [&](bool weight_routed, bool weight_shared, bool with_shared) {
+        std::vector<float> y((size_t) n_embd);
+        for (int64_t j = 0; j < n_embd; ++j) {
+            double a = 0;
+            for (int64_t e = 0; e < k; ++e)
+                a += (weight_routed ? (double) w[(size_t) e] : 1.0) * (double) parts[(size_t) (e * n_embd + j)];
+            if (with_shared) a += (weight_shared ? (double) w[0] : 1.0) * (double) shared[(size_t) j];
+            y[(size_t) j] = (float) a;
+        }
+        return y;
+    };
+    const std::vector<float> want = ref(true, false, true);
+    const double unweighted = rel_l1(want, ref(false, false, true)), weighted = rel_l1(want, ref(true, true, true));
+    verdict(bad, unweighted > kReadingFloor, "routed sum left UNWEIGHTED is observable", num("apart", unweighted));
+    verdict(bad, weighted > kReadingFloor, "shared output router-WEIGHTED is observable", num("apart", weighted));
+
+    float *d_p = upload(parts), *d_w = upload(w), *d_s = upload(shared), *d_y = dev<float>((size_t) n_embd);
+    K::native_moe_combine(d_p, d_w, d_s, d_y, n_embd, k, stream);
+    check(cudaStreamSynchronize(stream), "combine");
+    const double err = rel_l1(want, download(d_y, (size_t) n_embd));
+    verdict(bad, err <= kCombineTol, "native_moe_combine against the reference", num("rel", err));
+    // a null `shared` means no shared expert: the routed sum alone
+    K::native_moe_combine(d_p, d_w, nullptr, d_y, n_embd, k, stream);
+    check(cudaStreamSynchronize(stream), "combine, no shared");
+    const double none = rel_l1(ref(true, false, false), download(d_y, (size_t) n_embd));
+    const double apart = rel_l1(want, ref(true, false, false));
+    verdict(bad, none <= kCombineTol && apart > kReadingFloor, "a null `shared` omits it",
+            num("rel", none) + ", " + num("apart", apart));
+    cudaFree(d_p);
+    cudaFree(d_w);
+    cudaFree(d_s);
+    cudaFree(d_y);
 }
 
 }   // namespace
@@ -74,427 +323,12 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    lamina::kernels::shared_expert_set_native_bf16(false);   // the canonical gate first (the native one below)
-
-    const long long n_embd = 256, n_ff = 64;   // small, so the host reference can be a plain loop
-    const int tpr = 32;
-    std::mt19937 rng(77);
-    std::normal_distribution<float> gauss(0.0f, 1.0f);
-
-    // POSITIVE activations, so the sign of each projection is set by the sign of its weights.
-    std::vector<float> fx((size_t) n_embd);
-    for (auto& v : fx) v = std::fabs(gauss(rng)) + 0.5f;
-    std::vector<uint16_t> hx((size_t) n_embd);
-    std::vector<uint8_t> hx0;   // filled below, once the Q8_0 image exists; the reference reads it
-    for (long long i = 0; i < n_embd; ++i) hx[(size_t) i] = f32_to_f16(fx[(size_t) i]);
-
-    // GATE CODES ALL 3 (+2d) AND UP CODES ALL 0 (-d): with positive scales and positive activations the gate
-    // projection is strongly POSITIVE and the up projection strongly NEGATIVE, which is the configuration where
-    // `silu(g)*u` and `silu(u)*g` differ by orders of magnitude rather than by percent.
-    std::vector<uint8_t> gc((size_t) n_ff * n_embd / 4, 0xFF), uc((size_t) n_ff * n_embd / 4, 0x00),
-        dc((size_t) n_embd * n_ff / 4);
-    for (auto& v : dc) v = (uint8_t) (rng() & 0xFF);
-    std::vector<float> gs((size_t) n_ff * (n_embd / 64)), us((size_t) n_ff * (n_embd / 64)),
-        ds((size_t) n_embd * (n_ff / 64));
-    // GATE/UP SCALES ARE 10x SMALLER THAN THE DOWN SCALES, and that asymmetry is load-bearing.
-    //
-    // The SwiGLU intermediate `h = silu(gate) * up` was converted to fp16 before the down projection when this
-    // fixture was set (it is quantized to Q8_0 now), so the fixture keeps it inside fp16's range, which is also
-    // the range the model reaches.  At 0.2..0.69 for ALL THREE, `h` reached **67,684 against
-    // fp16's 65,504** - every one of the 256 outputs came out non-finite, and the test still reported
-    // "0 failures" and "worst rel 0.000e+00" (see the note on the metric below).  An earlier round raised all
-    // three by 100x to fix a CONDITIONING problem in the 64-term down dot; that fix was right about the down
-    // dot and wrong about the gate/up pair, which is what pushed the intermediate out of range.
-    //
-    // Keeping the DOWN scales large preserves the conditioning the raise was for; the gate/up pair only sets
-    // the intermediate's magnitude, and `assert h stays in range` below now guards it.
-    auto fill_gu = [&](std::vector<float>& v) {
-        for (auto& s : v) s = 0.02f + 0.001f * (float) (rng() % 50);
-    };
-    auto fill_d = [&](std::vector<float>& v) {
-        for (auto& s : v) s = 0.2f + 0.01f * (float) (rng() % 50);
-    };
-    fill_gu(gs);
-    fill_gu(us);
-    fill_d(ds);
-    std::vector<float> ginp((size_t) n_embd);
-    for (auto& v : ginp) v = gauss(rng) * 0.05f;
-
-    // THE SCALAR GATE'S TWO OPERANDS ARE BF16, because `ffn_gate_inp_shexp` is a BF16 weight and ggml converts
-    // the activation to the weight's `vec_dot_type`.  The reference therefore dots the bf16 IMAGES of both, not
-    // the originals - and the kernel is handed the same bf16 images.  Rounding both here rather than only on
-    // the device is what keeps the comparison honest: rounding one side alone would show up as a fixed offset
-    // in the gate and be blamed on the kernel.
-    std::vector<uint16_t> hx_bf16((size_t) n_embd), hginp_bf16((size_t) n_embd);
-    for (long long i = 0; i < n_embd; ++i) {
-        hx_bf16[(size_t) i] = lamina::kernels::bf16_from_f32(fx[(size_t) i]);
-        hginp_bf16[(size_t) i] = lamina::kernels::bf16_from_f32(ginp[(size_t) i]);
-    }
-
-    // ---- host reference
-    auto reference = [&](bool silu_on_up, bool elementwise_gate) {
-        std::vector<float> gp((size_t) n_ff, 0.0f), upp((size_t) n_ff, 0.0f);
-        for (long long r = 0; r < n_ff; ++r) {
-            double a = 0, b = 0;
-            for (long long i = 0; i < n_embd; ++i) {
-                const double xv = q8_0_host(hx0, i);
-                a += xv * (double) s2_weight(gc, gs, r, n_embd, i);
-                b += xv * (double) s2_weight(uc, us, r, n_embd, i);
-            }
-            gp[(size_t) r] = (float) a;
-            upp[(size_t) r] = (float) b;
-        }
-        std::vector<float> h((size_t) n_ff);
-        for (long long r = 0; r < n_ff; ++r) {
-            const double gv = silu_on_up ? upp[(size_t) r] : gp[(size_t) r];
-            const double other = silu_on_up ? gp[(size_t) r] : upp[(size_t) r];
-            h[(size_t) r] = (float) (gv / (1.0 + std::exp(-gv))) * (float) other;
-        }
-        // THE INTERMEDIATE IS QUANTIZED TO Q8_0, which is what the DOWN weight's contract asks for and what the
-        // kernel now does.  ggml's `quantize_row_q8_0`: `d = amax / 127`, `q = round(x / d)`, value `q * d`.
-        // Written out here rather than reused, so that it CAN disagree with the kernel.
-        std::vector<float> h16((size_t) n_ff);
-        for (long long b = 0; b < n_ff; b += 32) {
-            const long long e = (b + 32 < n_ff) ? b + 32 : n_ff;
-            double amax = 0;
-            for (long long r = b; r < e; ++r) amax = std::fmax(amax, std::fabs((double) h[(size_t) r]));
-            const double dd = amax / 127.0;
-            const double id = dd > 0 ? 1.0 / dd : 0.0;
-            for (long long r = b; r < e; ++r) {
-                double q = std::round((double) h[(size_t) r] * id);
-                q = std::fmax(-127.0, std::fmin(127.0, q));
-                h16[(size_t) r] = (float) (q * dd);
-            }
-        }
-        std::vector<float> out((size_t) n_embd, 0.0f);
-        for (long long o = 0; o < n_embd; ++o) {
-            double a = 0;
-            for (long long r = 0; r < n_ff; ++r) a += (double) h16[(size_t) r] * (double) s2_weight(dc, ds, o, n_ff, r);
-            out[(size_t) o] = (float) a;
-        }
-        double dot = 0;
-        for (long long i = 0; i < n_embd; ++i)
-            dot += (double) lamina::kernels::f32_from_bf16(hx_bf16[(size_t) i]) *
-                   (double) lamina::kernels::f32_from_bf16(hginp_bf16[(size_t) i]);
-        const double sg = 1.0 / (1.0 + std::exp(-dot));
-        for (long long o = 0; o < n_embd; ++o) {
-            out[(size_t) o] =
-                elementwise_gate ? (float) ((double) out[(size_t) o] * sg) : (float) ((double) out[(size_t) o] * sg);
-        }
-        return out;
-    };
-
-    // ---- device side
-    uint16_t* d_x = nullptr;
-    uint8_t* d_x_used = nullptr;   // the Q8_0 image the kernel now takes
-    uint16_t *d_xb = nullptr, *d_ginpb = nullptr;
-    uint8_t *d_gc = nullptr, *d_uc = nullptr, *d_dc = nullptr;
-    float *d_gs = nullptr, *d_us = nullptr, *d_ds = nullptr, *d_ginp = nullptr, *d_out = nullptr;
-    check(cudaMalloc(&d_x, hx.size() * sizeof(uint16_t)), "m x");
-    check(cudaMalloc(&d_gc, gc.size()), "m gc");
-    check(cudaMalloc(&d_uc, uc.size()), "m uc");
-    check(cudaMalloc(&d_dc, dc.size()), "m dc");
-    check(cudaMalloc(&d_gs, gs.size() * sizeof(float)), "m gs");
-    check(cudaMalloc(&d_us, us.size() * sizeof(float)), "m us");
-    check(cudaMalloc(&d_ds, ds.size() * sizeof(float)), "m ds");
-    check(cudaMalloc(&d_ginp, ginp.size() * sizeof(float)), "m ginp");
-    check(cudaMalloc(&d_xb, hx_bf16.size() * sizeof(uint16_t)), "m xb");
-    check(cudaMalloc(&d_ginpb, hginp_bf16.size() * sizeof(uint16_t)), "m ginpb");
-    check(cudaMalloc(&d_out, (size_t) n_embd * sizeof(float)), "m out");
-    check(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "c x");
-    check(cudaMemcpy(d_gc, gc.data(), gc.size(), cudaMemcpyHostToDevice), "c gc");
-    check(cudaMemcpy(d_uc, uc.data(), uc.size(), cudaMemcpyHostToDevice), "c uc");
-    check(cudaMemcpy(d_dc, dc.data(), dc.size(), cudaMemcpyHostToDevice), "c dc");
-    check(cudaMemcpy(d_gs, gs.data(), gs.size() * sizeof(float), cudaMemcpyHostToDevice), "c gs");
-    check(cudaMemcpy(d_us, us.data(), us.size() * sizeof(float), cudaMemcpyHostToDevice), "c us");
-    check(cudaMemcpy(d_ds, ds.data(), ds.size() * sizeof(float), cudaMemcpyHostToDevice), "c ds");
-    check(cudaMemcpy(d_ginp, ginp.data(), ginp.size() * sizeof(float), cudaMemcpyHostToDevice), "c ginp");
-    check(cudaMemcpy(d_xb, hx_bf16.data(), hx_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "c xb");
-    check(cudaMemcpy(d_ginpb, hginp_bf16.data(), hginp_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
-          "c ginpb");
-
-    const lamina::kernels::SForm f{2, -1, 64, lamina::kernels::Codebook::Affine, false, /*act_kind=*/0};
-    // **THE ACTIVATION IS Q8_0, NOT FP16, AND THE FIXTURE HAS TO MATCH THE CONTRACT.**  The kernel used to take
-    // an fp16 activation for all three projections, which was simply the wrong `vec_dot_type` - and the
-    // reference here computed with the fp16 values, so the two agreed on a number the reference model would not
-    // produce.  A fixture that agrees with the kernel about the wrong activation is not a check.
-    hx0.assign((size_t) (n_embd / 32) * 34, 0);
-    {
-        float* d_xf = nullptr;
-        uint8_t* d_x0 = nullptr;
-        check(cudaMalloc(&d_xf, (size_t) n_embd * 4), "xf");
-        check(cudaMalloc(&d_x0, hx0.size()), "x0");
-        check(cudaMemcpy(d_xf, fx.data(), (size_t) n_embd * 4, cudaMemcpyHostToDevice), "cxf");
-        lamina::kernels::quantize_q8_0(d_xf, d_x0, n_embd, nullptr);
-        check(cudaMemcpy(hx0.data(), d_x0, hx0.size(), cudaMemcpyDeviceToHost), "cx0");
-        d_x_used = d_x0;
-        cudaFree(d_xf);
-    }
-    // THE SCRATCH IS THE CALLER'S NOW.  It used to be four `cudaMalloc`s inside the kernel - illegal during
-    // stream capture AND an allocation on the token path, which allocates nothing.  The fixture owns it here,
-    // exactly as the layer does, so the test exercises the real contract instead of a private one.
-    float* d_scratch = nullptr;
-    check(cudaMalloc(&d_scratch, lamina::kernels::shared_expert_scratch_bytes(n_ff)), "m scratch");
-    lamina::kernels::shared_expert(d_x_used, nullptr, d_xb, f, d_gc, d_gs, nullptr, f, d_uc, d_us, nullptr, f, d_dc,
-                                   d_ds, nullptr, d_ginpb, d_scratch, d_out, n_embd, n_ff, tpr, nullptr);
-    std::vector<float> got((size_t) n_embd);
-    check(cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "c out");
-
+    cudaStream_t stream;
+    check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
     int bad = 0;
-    const std::vector<float> want = reference(false, false);
-    const std::vector<float> wrong_silu = reference(true, false);
-
-    // ---- the trap, asserted observable BEFORE the kernel is judged
-    double d_wrong = 0, mag = 0;
-    for (long long o = 0; o < n_embd; ++o) {
-        d_wrong += std::fabs((double) want[(size_t) o] - (double) wrong_silu[(size_t) o]);
-        mag += std::fabs((double) want[(size_t) o]);
-    }
-    const double rel_wrong = d_wrong / (mag > 1e-30 ? mag : 1e-30);
-    std::printf("  %-40s %s (%.2f%% apart)\n", "silu-on-gate vs silu-on-up is observable",
-                rel_wrong > 0.5 ? "yes" : "*** NO - THE TEST CANNOT SEE THE TRAP ***", rel_wrong * 100);
-    // The threshold is 50%, not 5%: with opposite-signed projections the two readings differ by ORDERS OF
-    // MAGNITUDE, so a fixture that only manages a few percent is not exercising the trap at all.
-    //
-    // **WRITTEN `!(x > floor)` AND NOT `x <= floor`.**  The two agree everywhere except NaN, and on NaN they
-    // disagree in the worst possible way: the line above PRINTS "cannot see the trap", while `rel_wrong <= 0.5`
-    // is FALSE for NaN and therefore counted no failure.  The test reported "0 failures" with a NaN fixture -
-    // a test that lies about the one thing it exists to check.  A comparison written `x <= t` is a check that
-    // NaN silently passes, and this project writes them by habit.
-    if (!(rel_wrong > 0.5)) ++bad;
-
-    // ---- the kernel against the correct reference
-    double worst = 0, sum = 0;
-    long long nonfinite = 0;
-    for (long long o = 0; o < n_embd; ++o) {
-        const double a = want[(size_t) o], b = got[(size_t) o];
-        sum += std::fabs(a);
-        if (!std::isfinite(a) || !std::isfinite(b)) ++nonfinite;
-        const double rel = std::fabs(a - b) / (std::fabs(a) > 1e-30 ? std::fabs(a) : 1e-30);
-        // `!(rel <= worst)` rather than `rel > worst`: with NaN, `rel > worst` never fires, `worst` stays at
-        // its initial 0, and the summary line reports **worst rel 0.000e+00** for a fixture that is entirely
-        // NaN.  That is how this check reported a clean pass while computing nothing.
-        if (!(rel <= worst)) worst = rel;
-    }
-    if (nonfinite) {
-        std::printf("    *** %lld of %lld outputs are NOT FINITE - the fixture is out of range and every\n", nonfinite,
-                    n_embd);
-        std::printf("        comparison below is meaningless ***\n");
-        ++bad;
-    }
-    // The tolerance is 1e-2 and the MEASURED figure is 2.177e-07 - five orders better - because both sides
-    // perform the SAME quantization of the intermediate, so it cancels rather than contributing.  The
-    // earlier comment here claimed 1e-2 was "the activation-format floor"; the measurement says otherwise,
-    // and it could not have said anything at all while the fixture was non-finite and the metric was
-    // reporting 0.000e+00 for it.
-    //
-    // The tolerance is left loose ON PURPOSE: this test is for the STRUCTURE, and a tight bound here would be
-    // asserting the summation order of a 64-term dot.  The number that matters is printed next to it.
-    std::printf("  %-40s worst rel %.3e over %lld outputs (mean |ref| %.4f)\n", "structure vs reference", worst, n_embd,
-                sum / (double) n_embd);
-    if (!(worst <= 1e-2)) {
-        std::printf("    *** over 1e-2 - that is beyond the activation-format floor, so it is structural ***\n");
-        ++bad;
-    }
-
-    // ---- THE FIXTURE MUST STAY INSIDE FP16, the range the model's intermediate reaches.
-    //
-    // A fixture whose intermediate exceeds 65504 is testing a range the model never reaches, and while the
-    // kernel converted the intermediate to fp16 it was testing it with non-finite numbers on both sides.  The
-    // scales here were once raised 100x to fix a
-    // CONDITIONING problem in the 64-term down dot, and that raise is what pushed the intermediate out of
-    // range - a fix for one metric defect that introduced a worse one, invisible because NaN passes `<=`.
-    {
-        double hmax = 0;
-        for (long long r = 0; r < n_ff; ++r) {
-            // reconstruct the same intermediate the reference forms
-            double a = 0, b = 0;
-            for (long long i = 0; i < n_embd; ++i) {
-                const double xv = q8_0_host(hx0, i);
-                a += xv * (double) s2_weight(gc, gs, r, n_embd, i);
-                b += xv * (double) s2_weight(uc, us, r, n_embd, i);
-            }
-            const double h = (a / (1.0 + std::exp(-a))) * b;
-            hmax = std::fmax(hmax, std::fabs(h));
-        }
-        const bool in_range = hmax < 65504.0 && std::isfinite(hmax);
-        std::printf("  %-40s %s (max |h| %.1f, fp16 max 65504)\n", "the fixture's SwiGLU stays in fp16 range",
-                    in_range ? "yes" : "*** NO ***", hmax);
-        if (!in_range) ++bad;
-    }
-
-    // Isolate the BF16 scalar gate: keep the quantized expert inputs fixed and vary only its F32/BF16
-    // activation. A zero scalar weight first exposes half the ungated output without duplicating the GEMVs.
-    {
-        using namespace lamina::kernels;
-        std::vector<uint16_t> zeros((size_t) n_embd, 0), basis(zeros);
-        basis[0] = bf16_from_f32(1.0f);
-        std::vector<float> witness((size_t) n_embd, 0.0f);
-        witness[0] = 1.00390625f;
-        std::vector<uint16_t> witness_bf16((size_t) n_embd, 0);
-        witness_bf16[0] = bf16_from_f32(witness[0]);
-        float* d_witness = nullptr;
-        check(cudaMalloc(&d_witness, witness.size() * sizeof(float)), "native shared x");
-        check(cudaMemcpy(d_witness, witness.data(), witness.size() * sizeof(float), cudaMemcpyHostToDevice),
-              "native shared upload x");
-        auto run = [&](void* stream, const float* x_float = nullptr) {
-            shared_expert(d_x_used, nullptr, d_xb, f, d_gc, d_gs, nullptr, f, d_uc, d_us, nullptr, f, d_dc, d_ds,
-                          nullptr, d_ginpb, d_scratch, d_out, n_embd, n_ff, tpr, stream, x_float);
-        };
-        check(cudaMemcpy(d_ginpb, zeros.data(), zeros.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
-              "zero shared gate");
-        run(nullptr);
-        std::vector<float> half_output((size_t) n_embd), legacy((size_t) n_embd), native((size_t) n_embd),
-            replay((size_t) n_embd);
-        check(cudaMemcpy(half_output.data(), d_out, half_output.size() * sizeof(float), cudaMemcpyDeviceToHost),
-              "half shared output");
-        check(cudaMemcpy(d_ginpb, basis.data(), basis.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
-              "basis shared gate");
-        check(cudaMemcpy(d_xb, witness_bf16.data(), witness_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
-              "witness shared bf16");
-        run(nullptr);
-        check(cudaMemcpy(legacy.data(), d_out, legacy.size() * sizeof(float), cudaMemcpyDeviceToHost),
-              "legacy witness output");
-        shared_expert_set_native_bf16(true);
-        bool refused_missing = false;
-        try {
-            run(nullptr);
-        } catch (const std::invalid_argument&) {
-            refused_missing = true;
-        }
-        if (!refused_missing) ++bad;
-        cudaStream_t stream;
-        check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "native shared stream");
-        run(stream, d_witness);
-        check(cudaStreamSynchronize(stream), "native shared sync");
-        check(cudaMemcpy(native.data(), d_out, native.size() * sizeof(float), cudaMemcpyDeviceToHost),
-              "native witness output");
-        const float expected_gate = 1.0f / (1.0f + std::exp(-witness[0]));
-        double error = 0.0, magnitude = 0.0;
-        for (size_t i = 0; i < native.size(); ++i) {
-            const float expected = (half_output[i] * 2.0f) * expected_gate;
-            error += std::fabs((double) native[i] - expected);
-            magnitude += std::fabs((double) expected);
-        }
-        const double rel = error / (magnitude > 1e-30 ? magnitude : 1e-30);
-        const double visible = rel_l1(native, legacy);
-        const bool correct = std::isfinite(rel) && rel < 2e-6 && visible > 1e-5 && refused_missing;
-        std::printf("  native shared scalar gate: %s (ref rel %.3e, BF16 separation %.3e, missing input %s)\n",
-                    correct ? "pass" : "FAIL", rel, visible, refused_missing ? "refused" : "FAIL");
-        if (!correct) ++bad;
-        cudaGraph_t graph;
-        cudaGraphExec_t executable;
-        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "native shared capture");
-        run(stream, d_witness);
-        check(cudaStreamEndCapture(stream, &graph), "native shared capture end");
-        check(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "native shared graph instantiate");
-        shared_expert_set_native_bf16(false);
-        check(cudaGraphLaunch(executable, stream), "native shared graph replay");
-        check(cudaStreamSynchronize(stream), "native shared graph sync");
-        check(cudaMemcpy(replay.data(), d_out, replay.size() * sizeof(float), cudaMemcpyDeviceToHost),
-              "native shared graph read");
-        const bool captured = std::memcmp(native.data(), replay.data(), native.size() * sizeof(float)) == 0;
-        std::printf("  native shared captured selection: %s\n", captured ? "byte-identical" : "FAIL");
-        if (!captured) ++bad;
-        check(cudaGraphExecDestroy(executable), "native shared graph exec destroy");
-        check(cudaGraphDestroy(graph), "native shared graph destroy");
-        check(cudaStreamDestroy(stream), "native shared stream destroy");
-        check(cudaMemcpy(d_ginpb, hginp_bf16.data(), hginp_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
-              "restore shared gate");
-        check(cudaMemcpy(d_xb, hx_bf16.data(), hx_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
-              "restore shared bf16");
-        run(nullptr);
-        check(cudaMemcpy(replay.data(), d_out, replay.size() * sizeof(float), cudaMemcpyDeviceToHost),
-              "restored shared output");
-        const bool restored = std::memcmp(got.data(), replay.data(), got.size() * sizeof(float)) == 0;
-        std::printf("  restored shared default: %s\n", restored ? "byte-identical" : "FAIL");
-        if (!restored) ++bad;
-        cudaFree(d_witness);
-    }
-
-    // ================= moe_combine: the two readings it exists to pin =================
-    //
-    // The layer's output is `routed + shared_expert(...)`, and the routed half is `out[t] += w[t,i] * g[0]`.
-    // Two rival readings both produce a plausible vector of the right shape:
-    //
-    //   A. the routed sum is UNWEIGHTED (a plain sum of the k expert outputs), and
-    //   B. the SHARED output is router-weighted like the routed ones.
-    //
-    // Each is computed and required to differ before the kernel is judged, because a test that only compared
-    // the kernel against the correct reference would pass against either.
-    {
-        const long long n_embd2 = 256, k2 = 10;
-        std::mt19937 rng2(31337);
-        std::normal_distribution<float> g2(0.0f, 1.0f);
-        std::vector<float> parts((size_t) (k2 * n_embd2)), w((size_t) k2), shared((size_t) n_embd2);
-        for (auto& v : parts) v = g2(rng2);
-        // Weights that genuinely VARY, and genuinely miss 1/k: with uniform weights the unweighted reading
-        // would coincide with the weighted one and the fixture could not see reading A.
-        double wsum = 0;
-        for (auto& v : w) {
-            v = std::fabs(g2(rng2)) + 0.05f;
-            wsum += v;
-        }
-        for (auto& v : w) v = (float) (v / wsum);   // already renormalised, as the router emits
-        for (auto& v : shared) v = g2(rng2) * 3.0f;
-
-        auto ref = [&](bool weight_routed, bool weight_shared) {
-            std::vector<float> y((size_t) n_embd2, 0.0f);
-            for (long long j = 0; j < n_embd2; ++j) {
-                double a = 0;
-                for (long long e = 0; e < k2; ++e)
-                    a += (weight_routed ? (double) w[(size_t) e] : 1.0) * (double) parts[(size_t) (e * n_embd2 + j)];
-                a += weight_shared ? (double) w[0] * (double) shared[(size_t) j] : (double) shared[(size_t) j];
-                y[(size_t) j] = (float) a;
-            }
-            return y;
-        };
-        const std::vector<float> want_mc = ref(true, false);
-
-        float *d_p = nullptr, *d_w = nullptr, *d_s = nullptr, *d_y = nullptr;
-        check(cudaMalloc(&d_p, parts.size() * 4), "mc p");
-        check(cudaMalloc(&d_w, w.size() * 4), "mc w");
-        check(cudaMalloc(&d_s, shared.size() * 4), "mc s");
-        check(cudaMalloc(&d_y, (size_t) n_embd2 * 4), "mc y");
-        check(cudaMemcpy(d_p, parts.data(), parts.size() * 4, cudaMemcpyHostToDevice), "mc cp");
-        check(cudaMemcpy(d_w, w.data(), w.size() * 4, cudaMemcpyHostToDevice), "mc cw");
-        check(cudaMemcpy(d_s, shared.data(), shared.size() * 4, cudaMemcpyHostToDevice), "mc cs");
-        lamina::kernels::moe_combine(d_p, d_w, d_s, d_y, n_embd2, k2, nullptr);
-        std::vector<float> got_mc((size_t) n_embd2);
-        check(cudaMemcpy(got_mc.data(), d_y, got_mc.size() * 4, cudaMemcpyDeviceToHost), "mc cy");
-
-        for (const auto& trap : {std::make_pair(false, false), std::make_pair(true, true)}) {
-            const std::vector<float> wrong = ref(trap.first, trap.second);
-            const double rel = rel_l1(want_mc, wrong);
-            const char* what = (!trap.first && !trap.second) ? "routed sum left UNWEIGHTED is observable"
-                                                             : "shared output router-WEIGHTED is observable";
-            const bool visible = rel > 0.05;
-            std::printf("  %-42s %-4s (%.2f%% apart)\n", what, visible ? "yes" : "*** NO ***", rel * 100);
-            if (!visible) ++bad;
-        }
-
-        const double rel_k = rel_l1(want_mc, got_mc);
-        std::printf("  %-42s rel %.3e\n", "moe_combine vs reference", rel_k);
-        // Both sides accumulate in double over the same k terms, so this is order-only.
-        if (!(rel_k <= 1e-6)) {
-            std::printf("    *** over 1e-6 ***\n");
-            ++bad;
-        }
-
-        // a null `shared` must mean "no shared expert", not "add nothing but leave it undefined"
-        lamina::kernels::moe_combine(d_p, d_w, nullptr, d_y, n_embd2, k2, nullptr);
-        check(cudaMemcpy(got_mc.data(), d_y, got_mc.size() * 4, cudaMemcpyDeviceToHost), "mc cy2");
-        const double rel_no_shared = rel_l1(want_mc, got_mc);
-        const bool differs = rel_no_shared > 0.05;
-        std::printf("  %-42s %s (%.2f%% apart - null shared really omits it)\n", "a null `shared` is observable",
-                    differs ? "yes" : "*** NO ***", rel_no_shared * 100);
-        if (!differs) ++bad;
-        cudaFree(d_p);
-        cudaFree(d_w);
-        cudaFree(d_s);
-        cudaFree(d_y);
-    }
-
+    shared_expert_checks(bad, stream);
+    combine_checks(bad, stream);
+    check(cudaStreamDestroy(stream), "stream destroy");
     std::printf("\nshared_expert: %d failures\n", bad);
     if (bad) return 1;
     if (selftest) std::printf("shared_expert_parity OK\n");

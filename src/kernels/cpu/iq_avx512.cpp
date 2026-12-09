@@ -13,44 +13,19 @@
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
+#include "f16c.hpp"
 #include "ggml-common.h"
+#include "swiglu.hpp"
 
 #include <immintrin.h>
 
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
 namespace lamina::kernels::cpu {
 namespace {
 
-inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
-inline uint32_t u32(const uint8_t* p) {
-    uint32_t v;
-    std::memcpy(&v, p, 4);
-    return v;
-}
-inline uint16_t u16(const uint8_t* p) {
-    uint16_t v;
-    std::memcpy(&v, p, 2);
-    return v;
-}
-inline uint64_t u64(const uint8_t* p) {
-    uint64_t v;
-    std::memcpy(&v, p, 8);
-    return v;
-}
-
-// E-2: software prefetch distance in bytes (LAMINA_IQ_PREFETCH; 0 = off): -2-3% gate/up time on IQ3_S decode
-// (the rows are read at ~30 GB/s by 6 cores, near what DDR5 with 4 KB pages gives: the pool is memory-bound)
-// (read on first use, as every switch of a file of a wider ISA: no initializer runs before main on every CPU)
-inline int prefetch_ahead() {
-    static const int bytes = [] {
-        const char* v = std::getenv("LAMINA_IQ_PREFETCH");
-        return v ? std::atoi(v) : 2048;
-    }();
-    return bytes;
-}
+#include "iq_common.inc"
 
 // lanes 0-7 -> s0, 8-15 -> s1, 16-23 -> s2, 24-31 -> s3 (int16 lanes of a maddubs result: two values each)
 inline __m512i scales4(int s0, int s1, int s2, int s3) {
@@ -166,16 +141,10 @@ template <int TY, int NT> inline void row_dot(const uint8_t* row, int nblocks, c
     __m512 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm512_setzero_ps();
     const __m512i zero = _mm512_setzero_si512();
-    const int ahead_bytes = prefetch_ahead();
+    const int pf = prefetch_distance();
     for (int i = 0; i < nblocks; ++i) {
         const uint8_t* blk = row + (size_t) i * Fmt<TY>::bytes;
-        // E-2: the weight rows stream from DRAM (4 KB pages when large pages are refused): ask for the bytes a few
-        // blocks ahead (the next row's start included) before the decode needs them
-        if (ahead_bytes > 0) {
-            const uint8_t* ahead = blk + (size_t) ahead_bytes;
-            _mm_prefetch((const char*) ahead, _MM_HINT_T0);
-            _mm_prefetch((const char*) ahead + 64, _MM_HINT_T0);
-        }
+        rows_ahead(blk, pf);
         __m512i acci[NT];
         for (int t = 0; t < NT; ++t) acci[t] = _mm512_setzero_si512();
         for (int j = 0; j < 4; ++j) {
@@ -195,23 +164,9 @@ template <int TY, int NT> inline void row_dot(const uint8_t* row, int nblocks, c
     for (int t = 0; t < NT; ++t) res[t] = _mm512_reduce_add_ps(accf[t]);
 }
 
+#define LAMINA_ROWS_FN
 #include "iq_rows.inc"
-
-template <int TY>
-void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
-                 int r1) {
-    switch (nt) {
-        case 1: dot_rows<TY, 1>(w, row_bytes, n, act, out, r0, r1); break;
-        case 2: dot_rows<TY, 2>(w, row_bytes, n, act, out, r0, r1); break;
-        case 3: dot_rows<TY, 3>(w, row_bytes, n, act, out, r0, r1); break;
-        case 4: dot_rows<TY, 4>(w, row_bytes, n, act, out, r0, r1); break;
-        default:
-            for (int t0 = 0; t0 < nt; t0 += 4) {
-                const int k = nt - t0 < 4 ? nt - t0 : 4;
-                dot_rows_nt<TY>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
-            }
-    }
-}
+#undef LAMINA_ROWS_FN
 
 }   // namespace
 

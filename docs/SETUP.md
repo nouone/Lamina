@@ -27,9 +27,11 @@ linked in. CMake options after the preset's name go to its configure (`build.bat
 `--fresh` for a new start of the build folder). The presets work with CMake alone too: `cmake --preset native`,
 `cmake --build --preset native` (on Windows in a Visual Studio developer prompt).
 
-- **llama.cpp**: the first configure downloads it at the commit the engine is built against, checks its SHA-256 and
-  unpacks it into `third_party/llama.cpp`, without llama.cpp's web app (`tools/ui`, whose deep paths pass Windows'
-  260-character limit). `-DLAMINA_GGML_DIR=<folder>` names another checkout.
+- **ggml**: the first configure downloads it (github.com/ggml-org/ggml, 5 MB) at the commit the engine is built
+  against, checks its SHA-256 and unpacks it into `third_party/ggml-src`; with the tests on, llama.cpp's files they
+  compare against too (`third_party/llama.cpp-ref`, 6 MB). `-DLAMINA_GGML_DIR=<folder>` names another ggml tree
+  (ggml's own, or a llama.cpp checkout's). The other libraries are in `third_party` (cpp-httplib, nlohmann/json,
+  stb_image, gguf-py, libwebp: each folder's `VERSION.txt`).
 - **The tools**: `build.bat` takes the MSVC the prompt has set up (a developer prompt's, or a portable one's: below),
   else finds Visual Studio 2022 (else 2019 or 2026) itself, and its CMake and Ninja unless the PATH has others; on
   Windows on Arm it compiles C and C++ with LLVM's clang-cl (Visual Studio's "C++ Clang Compiler for Windows" or
@@ -247,11 +249,11 @@ AlmaLinux), Amazon Linux 2023, openSUSE Leap 15.6 and newer systems have them (t
 Other GPUs (an A100's 8.0, a GH200's 9.0) and a native build for the PC's CPU need a build from the source
 ([above](#building)). The arm64 builds are made and their CPU tests run on each release, not yet run with a GPU.
 
-The releases come from the `release` branch, which holds the latest released state: a push of it runs
-`.github/workflows/release.yml`, which builds with `.github/workflows/build.yml` and publishes the release
-`v<version>`, the version the programs report, its tag made on that commit. `build.yml` also builds every push to `main`
-and every pull request, and runs the tests that need no GPU. Its steps are `.github/ci.py`'s, which runs on a PC the
-same way (`toolkit`, `build`, `test`, `package`).
+The releases come from `v*` tags on the `release` branch, which holds the latest released state: a pushed tag runs
+`.github/workflows/release.yml`, which builds with `.github/workflows/build.yml` and publishes the release, the tag
+being the version the programs report. `build.yml` also builds every push to `main` and every pull request, and runs
+the tests that need no GPU. Its steps are `.github/ci.py`'s, which runs on a PC the same way (`toolkit`, `build`,
+`test`, `package`).
 
 ## The config
 
@@ -303,14 +305,15 @@ RTX 5070 Ti that drives its display first). It leaves 700 MiB of its VRAM free (
 draws on it, or where NVML cannot say) and fills the rest with experts.
 
 **The cards after it are expert tiers**; `auto` after the first (the examples' setting) makes every other GPU one, the
-fastest link first: a short copy test at the start measures each GPU's rate from the host, and the log shows it. Each
-tier holds the next experts of the profile and of the conversation and computes them beside the CPU; the first one also
-computes the experts of a prompt that the main GPU lacks and part of the output head. A tier may drive the display: one
-that does keeps 2 GiB free, a headless one 512 MiB. Only the first tier takes part in prompts (and the second with
-`--prompt-tiers 2`). The others help generation, where an expert crosses the link once and stays, so a GPU on a slow
-link (an x1 or x4 slot) still pays as a later tier. Such a tier gets only short pieces of work, and Windows' driver
-lowers its clocks between them until its results come late: its `clocks` lock them while the engine generates (Linux's
-driver keeps a working card's clocks up by itself).
+fastest link first: a short copy test measures each GPU's rate from the host at the first start after a boot (kept
+until the next one in the user's cache folder, `gpu-links.txt` beside the peer checks: delete it to measure again),
+and the log shows it. Each tier holds the next experts of the profile and of the conversation and computes them beside
+the CPU; the first one also computes the experts of a prompt that the main GPU lacks and part of the output head. A
+tier may drive the display: one that does keeps 2 GiB free, a headless one 512 MiB. Only the first tier takes part in
+prompts (and the second with `--prompt-tiers 2`). The others help generation, where an expert crosses the link once
+and stays, so a GPU on a slow link (an x1 or x4 slot) still pays as a later tier. Such a tier gets only short pieces
+of work, and Windows' driver lowers its clocks between them until its results come late: its `clocks` lock them while
+the engine generates (Linux's driver keeps a working card's clocks up by itself).
 
 A card's settings (`cache=`, `reserve=`, `vram-only=`, `prefetch=`, `clocks=`, `sleep=`, Inkling 2 Mini's `layers=`),
 each optional, and what each trades: [PARAMETERS.md](PARAMETERS.md#gpus). `"gpu"` as numbers alone (`[0, 1]`,
@@ -385,8 +388,9 @@ yours before keeping them.
 ## Control vectors
 
 A control vector in llama.cpp's format (a GGUF of `direction.<layer>` tensors, `general.architecture`
-`controlvector`) steers Qwen3.8-Flash-Next at every token: after each layer of `--control-vector-layer-range A B`
-(default 1-47, inclusive), on every hyper-connection stream h, as llama.cpp applies it with `build_cvec`:
+`controlvector`) steers Qwen3.8-Flash-Next, or Qwen4-35B-A3B (a vector of its width, 2048 values a layer), at every
+token: after each layer of `--control-vector-layer-range A B` (default 1 to the last, 47 or 39, inclusive), on every
+hyper-connection stream h, as llama.cpp applies it with `build_cvec`:
 
 | `--cvec-mode` | |
 | --- | --- |
@@ -450,7 +454,7 @@ hold the most: its full 262,144 cells with K and V in q8_0 take ~36 GB of VRAM (
 The prompt cache is Flash-Next's, with its options ([PARAMETERS.md](PARAMETERS.md#the-prompt-cache)): checkpoints of the recurrent
 state (64 MiB each for Qwen3.6, 151 MiB for the 27B) and conversations parked in RAM with their K and V; the same
 request again reads nothing. Not on this
-path yet: `/v1/choose` and the GPU tiers. The config's `parallel` (batch slots) runs on one GPU: each of its sessions
+path yet: the GPU tiers. The config's `parallel` (batch slots) runs on one GPU: each of its sessions
 holds a conversation with checkpoints of its own, a request runs in the session that holds its conversation, and
 the conversations the sessions do not hold are parked in RAM (`--prompt-cache 0`: each slot keeps its conversation
 and continues it only when the request extends it).
@@ -603,5 +607,5 @@ layer's folder `mtp/rt-distilled` still loads.
   ([above](#a-model-file)), which downloads nothing. The image generator `tools/image/install.py` built
   (`build-image-cuda`) and the config's `images` section keep working; it is built again by hand
   ([USING.md](USING.md#image-generation)).
-- **What nothing uses now**: `build-vision/` and `build-vision-cuda/` (setup's encoders). `third_party/llama.cpp` is
-  the build's.
+- **What nothing uses now**: `build-vision/` and `build-vision-cuda/` (setup's encoders). `third_party/llama.cpp`, the
+  download of earlier versions' builds (the next configure removes it).

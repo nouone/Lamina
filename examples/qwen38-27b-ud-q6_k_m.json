@@ -9,7 +9,7 @@
     "kv": "q8_0",
     "drafts-per-step": 7,
     "spec-min-p": 0.3,
-    "draft-vocab": 65536
+    "draft-vocab": 98304
   },
   "cwd": "..",
   "model_name": "qwen3.8-27b-ud-q6_k_m",

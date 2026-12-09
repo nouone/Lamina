@@ -1,10 +1,10 @@
 // include/lamina/kernels/fa_tile64.cuh - flash attention on the tensor cores for a block of 64 query rows, its tiles
-// and a tile's step: the qwen35 path's prompt attention (src/qwen35/q36_attn.cuh) and the image encoder's
-// (src/vision/cuda_encoder.cu), which keep their queries' loads, their tiles' loads and their outputs.  Block 256: warp
-// w takes the rows of m-tile w & 3 and half w >> 2 of a tile's 32 cells in the scores, of the values in the outputs.
-// K and V tiles in shared memory: cell c's 16-byte chunk j at j ^ (c & 7) of the cell's S halves; the probabilities:
-// row r's chunk j at j ^ ((r >> 1) & 3) (ldmatrix's eight rows on distinct banks).  Both files are precise: expf is
-// the same there.
+// and a tile's step: the image encoder's attention (src/vision/cuda_encoder.cu), which keeps its queries' loads, its
+// tiles' loads and its outputs; the K and V tiles' layout and loader are the qwen35 path's prompt attention's too
+// (src/qwen35/q36_attn.cuh).  Block 256: warp w takes the rows of m-tile w & 3 and half w >> 2 of a tile's 32 cells
+// in the scores, of the values in the outputs.  K and V tiles in shared memory: cell c's 16-byte chunk j at j ^ (c & 7)
+// of the cell's S halves; the probabilities: row r's chunk j at j ^ ((r >> 1) & 3) (ldmatrix's eight rows on distinct
+// banks).  Precise: expf.
 #pragma once
 
 #include "lamina/kernels/warp.cuh"

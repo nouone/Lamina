@@ -45,7 +45,6 @@ struct SamplerParams {
     float top_p = 0.95f;        // 1.0 disables the filter
     float min_p = 0.0f;         // 0 disables; keeps tokens with p >= min_p * p_max (a prefix of the top_k list)
     float temperature = 1.0f;   // <= 0 means greedy
-    int min_keep = 1;           // top_p keeps at least this many
     int penalty_last_n = 0;     // 0 disables; the window over `history` to count occurrences in
     float penalty_repeat = 1.0f;
     float penalty_freq = 0.0f;
@@ -74,11 +73,6 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
 // flags[t] = 1 where row t of `logits` (n floats a row) holds a NaN or an infinity, else 0.  Device pointers; the
 // launch zeroes the flags first.
 void rows_nonfinite(const float* logits, int n_rows, int n, int32_t* flags, void* stream);
-
-// The greedy pick (no penalties) on a thread-block cluster of 8 CTAs per row (sm_90+, CUDA; S19): the same token as
-// sample_tokens' one-block argmax, which takes it unless LAMINA_ARGMAX_MULTI=0.  False (nothing launched) where it
-// cannot run: a card or a build below sm_90.  Device pointers; capturable.
-bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* out, void* stream);
 
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
 // tokens of `tail[0..n_tail)` followed by `window[0..t]`, most recent LAST, -1 in the unused front slots.

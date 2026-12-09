@@ -1,0 +1,4 @@
+#!/bin/sh
+# The commit message's lengths (tools/commit_msg.py: a subject of 100 characters at most, a body of 400), on once per
+# clone: git config core.hooksPath .githooks
+exec sh "$(dirname "$0")/python.sh" tools/commit_msg.py "$1"

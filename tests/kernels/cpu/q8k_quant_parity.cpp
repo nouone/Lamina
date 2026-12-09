@@ -3,10 +3,9 @@
 // rows of random, scaled, sparse and degenerate values; then the same through native_quant_act / native_quant_h with
 // an IQ3_S expert's format, which is what the engine calls.  No GPU, no model.
 //
-//     q8k_quant_parity            (LAMINA_FORCE_ISA=avx: the AVX-2 copy is skipped, native_quant_* must equal ggml's)
+//     q8k_quant_parity            (LAMINA_NO_Q8K_AVX2=1: native_quant_* through ggml-cpu's quantizer)
 //     q8k_quant_parity --bench    ns per 2560-value row, ggml-cpu's and the AVX-2 copy
 #include "lamina/kernels/cpu/expert_layout.hpp"
-#include "lamina/kernels/cpu/iq_avx1.hpp"
 #include "lamina/kernels/cpu/iq_avx2.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
 
@@ -94,7 +93,6 @@ int main(int argc, char** argv) {
     const ggml_from_float_t ref = quantize_row_q8_K_ref;
     const ggml_from_float_t gcpu = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
     const bool avx2 = cpu::cpu_avx2_ok();
-    const bool avx1 = !avx2 && cpu::cpu_avx1_ok();   // the older CPUs' copy (checked wherever AVX exists)
     int failures = 0, checked = 0;
     for (const int n : {256, 512, 2560, 6144}) {
         const size_t bytes = ggml_row_size(GGML_TYPE_Q8_K, n);
@@ -102,7 +100,6 @@ int main(int argc, char** argv) {
         for (int ci = 0; ci < (int) cs.size(); ++ci) {
             failures += !same("ggml-cpu vs reference", n, ci, ref, gcpu, cs[(size_t) ci], bytes);
             if (avx2) failures += !same("AVX-2 vs reference", n, ci, ref, cpu::q8k_quant_avx2, cs[(size_t) ci], bytes);
-            if (avx1) failures += !same("AVX1 vs reference", n, ci, ref, cpu::q8k_quant_avx1, cs[(size_t) ci], bytes);
             ++checked;
         }
     }
@@ -118,11 +115,9 @@ int main(int argc, char** argv) {
         failures += !same("native_quant_act", 2560, 0, ref, via_act, x, ggml_row_size(GGML_TYPE_Q8_K, 2560));
     for (const auto& x : cases(512))
         failures += !same("native_quant_h", 512, 0, ref, via_h, x, ggml_row_size(GGML_TYPE_Q8_K, 512));
-    std::printf("q8k_quant_parity: %d rows x 4 sizes, AVX-2 copy %s, AVX1 copy %s: %s\n", checked / 4,
-                avx2 ? "checked" : "skipped (no AVX2, or LAMINA_FORCE_ISA)",
-                avx1 ? "checked" : "skipped (AVX2 present, no AVX, or LAMINA_FORCE_ISA)",
-                failures ? "FAILED" : "identical");
-    if (bench && (avx2 || avx1)) {
+    std::printf("q8k_quant_parity: %d rows x 4 sizes, AVX-2 copy %s: %s\n", checked / 4,
+                avx2 ? "checked" : "skipped (no AVX2)", failures ? "FAILED" : "identical");
+    if (bench && avx2) {
         std::mt19937 rng(3);
         std::normal_distribution<float> nd(0.f, 1.f);
         const int n = 2560, rows = 4096;
@@ -143,7 +138,7 @@ int main(int argc, char** argv) {
             return best;
         };
         const double a = time("ggml-cpu", gcpu);
-        const double b = avx2 ? time("AVX-2", cpu::q8k_quant_avx2) : time("AVX1", cpu::q8k_quant_avx1);
+        const double b = time("AVX-2", cpu::q8k_quant_avx2);
         std::printf("  %.1fx\n", a / b);
     }
     return failures ? 1 : 0;

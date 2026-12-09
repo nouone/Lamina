@@ -1,12 +1,12 @@
 // src/prefill/kernels.cu - see include/lamina/prefill/kernels.hpp.
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
-#include "lamina/kernels/cpu/expert.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_router.hpp"
+#include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "lamina/prefill/kernels.hpp"
@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cfloat>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -57,7 +58,6 @@ template <int SH> struct Dims {
     static constexpr int FF_SH = (int) lamina::core::kCompiledShapes[SH].n_ff_shexp;      // the shared expert's
     static_assert(C == 2 * HK * S + HV * S && HV % HK == 0 && C % 256 == 0, "the GDN's heads and channels");
 };
-namespace ce = lamina::kernels::cpu;   // the experts' blob (cpu/expert.hpp)
 
 __device__ __forceinline__ uint16_t bf(float f) { return lamina::kernels::bf16_from_f32(f); }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
@@ -72,8 +72,7 @@ __device__ __forceinline__ float block_sum(float v, float* sh) { return lamina::
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "prefill %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        lamina::kernels::cuda_failed("prefill %s: %s", what, cudaGetErrorString(e));
     }
 }
 unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t); }
@@ -81,8 +80,7 @@ unsigned blocks_for(int64_t n, int t = 256) { return (unsigned) ((n + t - 1) / t
 // shape's index, else the prompt path stops: a kernel of another shape's widths would read past its rows
 template <class F> void on_shape(int shape, const char* what, F&& f) {
     if (shape < 0 || shape >= lamina::core::kShapeCount) {
-        std::fprintf(stderr, "prefill %s: no compiled shape %d\n", what, shape);
-        std::exit(1);
+        lamina::kernels::refuse("prefill %s: no compiled shape %d", what, shape);
     }
     lamina::core::with_shape(shape, f);
 }
@@ -374,7 +372,20 @@ __global__ void __launch_bounds__(S) gdn_norm_kernel(float* __restrict__ y, cons
 }
 
 // ---------------------------------------------------------------- MoE
-// a template of the routing (NE experts, TOPK a token: lamina::kernels::with_routing)
+// A lane's largest value and its slot, the lower slot of equals (constant indices: the slots stay in registers).
+template <int N> __device__ __forceinline__ void lane_best(const float (&v)[N], float& best, int& at) {
+    best = v[0];
+    at = 0;
+#pragma unroll
+    for (int i = 1; i < N; ++i)
+        if (v[i] > best) {
+            best = v[i];
+            at = i;
+        }
+}
+// a template of the routing (NE experts, TOPK a token: lamina::kernels::with_routing), a warp a token.  Each pick takes
+// the largest probability, the lower expert of equals: the lanes' bests through two integer reductions (their order
+// keys order alike: the probabilities hold no NaN and no -0), then the winning lane clears its slot and rescans.
 template <int NE, int TOPK>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
                              int64_t T) {
@@ -401,19 +412,21 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
         v[i] *= rcp;
         if (isnan(v[i])) v[i] = -FLT_MAX;
     }
+    float lbest;
+    int li;
+    lane_best(v, lbest, li);
     float selected = 0.0f, selected_sum = 0.0f;
-    for (int rank = 0; rank < TOPK; ++rank) {
-        float best = v[0];
-        int ex = lane;
 #pragma unroll
-        for (int i = 1; i < NE / 32; ++i)
-            if (v[i] > best) {
-                best = v[i];
-                ex = lane + i * 32;
-            }
-        lamina::kernels::warp_argmax(best, ex);
+    for (int rank = 0; rank < TOPK; ++rank) {
+        const unsigned mine = lamina::kernels::order_key(lbest);
+        const unsigned top = __reduce_max_sync(lamina::kernels::kFullMask, mine);
+        const int ex = __reduce_min_sync(lamina::kernels::kFullMask, mine == top ? lane + li * 32 : INT_MAX);
+        const float best = lamina::kernels::order_key_float(top);
         if ((ex & 31) == lane) {
-            v[ex / 32] = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < NE / 32; ++i)
+                if (i == li) v[i] = -INFINITY;
+            lane_best(v, lbest, li);
             selected_sum += best;
         }
         if (lane == 0) ids[t * TOPK + rank] = ex;
@@ -421,37 +434,6 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
     }
     selected_sum = fmaxf(warp_sum(selected_sum), lamina::kernels::kF16MinNormal);
     if (lane < TOPK) wout[t * TOPK + lane] = selected / selected_sum;
-}
-// The CPU experts' blob (kernels/cpu/expert.hpp): gate/up codes [2 FF][ROW_GU B], down codes [H][ROW_D B], gate/up
-// scales [2 FF][SC_GU] f16, down scales [H][SC_D] f16; 2-bit codes, four a byte
-template <bool HALF>
-__global__ void blob_dequant_kernel(const uint8_t* __restrict__ blob, uint16_t* __restrict__ gu16,
-                                    uint16_t* __restrict__ d16) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;   // one thread per 4 weights (one code byte)
-    const int64_t n_gu = 2LL * ce::FF * ce::ROW_GU, n_d = (int64_t) ce::H * ce::ROW_D;
-    if (i < n_gu) {
-        const int64_t row = i / ce::ROW_GU, byte = i % ce::ROW_GU;
-        const uint8_t c = blob[row * ce::ROW_GU + byte];
-        const uint8_t* sp = blob + ce::O_GU_SCALES + (size_t) (row * ce::SC_GU + (byte * 4) / ce::QK) * 2;
-        const float d = __half2float(__ushort_as_half((uint16_t) (sp[0] | (sp[1] << 8))));
-        uint16_t* o = gu16 + row * ce::H + byte * 4;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const float v = (float) (((c >> (2 * k)) & 3) - 1) * d;
-            o[k] = HALF ? hf(v) : bf(v);
-        }
-    } else if (i < n_gu + n_d) {
-        const int64_t j = i - n_gu, row = j / ce::ROW_D, byte = j % ce::ROW_D;
-        const uint8_t c = blob[ce::O_D_CODES + row * ce::ROW_D + byte];
-        const uint8_t* sp = blob + ce::O_D_SCALES + (size_t) (row * ce::SC_D + (byte * 4) / ce::QK) * 2;
-        const float d = __half2float(__ushort_as_half((uint16_t) (sp[0] | (sp[1] << 8))));
-        uint16_t* o = d16 + row * ce::FF + byte * 4;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const float v = (float) (((c >> (2 * k)) & 3) - 1) * d;
-            o[k] = HALF ? hf(v) : bf(v);
-        }
-    }
 }
 template <int SH>
 __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h16, int64_t n) {
@@ -522,17 +504,16 @@ __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__
     __syncthreads();
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) r[c] = s * r[c] * w[c];
 }
-template <int MODE>
+template <bool SCALED>
 __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
-                            float theta_scale, const int32_t* __restrict__ mtab, lamina::kernels::RopeKernelArgs k,
-                            lamina::kernels::RopeTab rt) {
+                            float theta_scale, const int32_t* __restrict__ mtab, lamina::kernels::RopeKernelArgs k) {
     const int64_t row = blockIdx.x;   // t * heads + h
     const int pair = threadIdx.x;     // 0..31
     const int64_t t = row / heads, h = row % heads;
     float* p = x + t * ld + h * dim;
     float c, s;
-    lamina::kernels::rope_cs<MODE>(rt, k, theta_scale, lamina::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair,
-                                   c, s);
+    lamina::kernels::rope_cs<SCALED>(k, theta_scale, lamina::kernels::mrope_pos(mtab, (int) (pos0 + t), pair), pair, c,
+                                     s);
     const float a = p[pair], b = p[pair + 32];
     p[pair] = a * c - b * s;
     p[pair + 32] = a * s + b * c;
@@ -1116,14 +1097,17 @@ void gdn_scan_of(float* state, const float* h, const float* gate, const float* b
     static std::atomic<bool> smem_set[lamina::kernels::kMaxDevices] = {};
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev < 0 || dev >= lamina::kernels::kMaxDevices ||
-        (!smem_set[dev].load() &&
-         cudaFuncSetAttribute(gdn_chunk_kernel<SH>, cudaFuncAttributeMaxDynamicSharedMemorySize, Gdn<SH>::SMEM) !=
-             cudaSuccess)) {
-        std::fprintf(stderr, "gdn_scan: the kernel's shared memory\n");
-        std::exit(1);
+    if (dev < 0 || dev >= lamina::kernels::kMaxDevices)
+        lamina::kernels::refuse("gdn_scan: device %d (at most %d)", dev, lamina::kernels::kMaxDevices);
+    if (!smem_set[dev].load()) {
+        const cudaError_t e =
+            cudaFuncSetAttribute(gdn_chunk_kernel<SH>, cudaFuncAttributeMaxDynamicSharedMemorySize, Gdn<SH>::SMEM);
+        if (e != cudaSuccess) {
+            (void) cudaGetLastError();   // (reported here, not by the next launch's check)
+            lamina::kernels::cuda_failed("gdn_scan: the kernel's shared memory: %s", cudaGetErrorString(e));
+        }
+        smem_set[dev].store(true);
     }
-    smem_set[dev].store(true);
     gdn_chunk_kernel<SH><<<dim3(HK, S / GCW), Gdn<SH>::THREADS, Gdn<SH>::SMEM, (cudaStream_t) stream>>>(
         state, h, gate, beta, y, (int) T);
 }
@@ -1155,8 +1139,7 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, void* s
     if (!lamina::kernels::with_routing(n_expert, k, [&](auto ne, auto tk) {
             route_kernel<ne, tk><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
         })) {
-        std::fprintf(stderr, "prefill route: no kernel of %d experts, %d a token\n", n_expert, k);
-        std::exit(1);
+        lamina::kernels::refuse("prefill route: no kernel of %d experts, %d a token", n_expert, k);
     }
     check("route");
 }
@@ -1257,15 +1240,11 @@ void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t p
     using namespace lamina::kernels;
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
     const RopeKernelArgs k = scaling.kernel_args(64);
-    RopeTab rt;
-    const int mode = rope_mode(scaling, rt);
     const unsigned grid = (unsigned) (T * heads);
     const cudaStream_t st = (cudaStream_t) stream;
-    if (mode == ROPE_TABLE)
-        rope_kernel<ROPE_TABLE><<<grid, 32, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, mrope_table(), k, rt);
-    else if (mode == ROPE_SCALED)
-        rope_kernel<ROPE_SCALED><<<grid, 32, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, mrope_table(), k, rt);
-    else rope_kernel<ROPE_PLAIN><<<grid, 32, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, mrope_table(), k, rt);
+    if (rope_scaled(scaling))
+        rope_kernel<true><<<grid, 32, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, mrope_table(), k);
+    else rope_kernel<false><<<grid, 32, 0, st>>>(x, heads, dim, ld, pos0, theta_scale, mrope_table(), k);
     check("rope");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream, int shape) {

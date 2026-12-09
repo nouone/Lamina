@@ -444,10 +444,6 @@
    "400 | Connection: close | Content-Type: application/json",
    "{\"error\": {\"type\": \"invalid_request_error\", \"message\": \"logit_bias: token IDs must be non-negative integers\"}}"
   ],
-  "logit-bias": [
-   "400 | Connection: close | Content-Type: application/json",
-   "{\"error\": {\"type\": \"invalid_request_error\", \"message\": \"logit_bias: this engine does not support token biases; use a supporting CUDA/HIP build\"}}"
-  ],
   "too-long": [
    "200 | Connection: close | Content-Type: application/json",
    "{\"id\": \"chatcmpl_<id>\", \"object\": \"chat.completion\", \"created\": \"<t>\", \"model\": \"qwen3.8-flash-next\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"One. Two. STOP here. Three.\", \"reasoning_content\": \"Short thought.\"}, \"finish_reason\": \"stop\"}], \"usage\": {\"prompt_tokens\": 58, \"completion_tokens\": 15, \"total_tokens\": 73, \"prompt_tokens_details\": {\"cached_tokens\": 0}}}"
@@ -574,6 +570,10 @@
   "media-check-no-url": [
    "400 | Connection: close | Content-Type: application/json",
    "{\"error\": {\"type\": \"invalid_request_error\", \"message\": \"the body must be a JSON object with the video's \\\"url\\\" (and its part's \\\"video_start\\\" and \\\"video_end\\\", seconds, where it names one)\"}}"
+  ],
+  "logit-bias": [
+   "200 | Connection: close | Content-Type: application/json",
+   "{\"id\": \"chatcmpl_<id>\", \"object\": \"chat.completion\", \"created\": \"<t>\", \"model\": \"qwen3.8-flash-next\", \"choices\": [{\"index\": 0, \"message\": {\"role\": \"assistant\", \"content\": \"The file says: <think> is a tag and </tool_call> too.\", \"reasoning_content\": \"Thinking.\"}, \"finish_reason\": \"stop\"}], \"usage\": {\"prompt_tokens\": 58, \"completion_tokens\": 19, \"total_tokens\": 77, \"prompt_tokens_details\": {\"cached_tokens\": 0}}}"
   ]
  },
  "s0": {

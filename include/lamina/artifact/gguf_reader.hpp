@@ -116,6 +116,11 @@ public:
         pos_ += (size_t) n;
         return s;
     }
+    /// Past `n` bytes
+    void skip(uint64_t n) {
+        need((size_t) n);
+        pos_ += (size_t) n;
+    }
     size_t pos() const { return pos_; }
 
 private:
@@ -143,6 +148,25 @@ inline bool meta_type_is_int(MetaType t) {
 inline bool meta_type_is_signed(MetaType t) {
     return t == MetaType::I8 || t == MetaType::I16 || t == MetaType::I32 || t == MetaType::I64;
 }
+/// A value's bytes in the file where its type has a size of its own (0: STRING, ARRAY, a type unknown)
+inline size_t meta_type_bytes(MetaType t) {
+    switch (t) {
+        case MetaType::U8:
+        case MetaType::I8:
+        case MetaType::BOOL: return 1;
+        case MetaType::U16:
+        case MetaType::I16: return 2;
+        case MetaType::U32:
+        case MetaType::I32:
+        case MetaType::F32: return 4;
+        case MetaType::U64:
+        case MetaType::I64:
+        case MetaType::F64: return 8;
+        default: return 0;
+    }
+}
+/// An array's length past which the file is taken for corrupt
+inline constexpr uint64_t kMetaArrayMax = uint64_t{1} << 24;
 
 // An array's values are kept in MetaValue::items where it has kMetaArrayKept or fewer (prism.hadamard's 3,200 signs,
 // a layer list) and the header's room for kept values, kMetaKeptTotal, lasts; a longer one (the vocabulary) keeps
@@ -168,6 +192,29 @@ struct MetaValue {
         return meta_type_is_signed(type) ? (double) (int64_t) u : (double) u;
     }
 };
+
+/// Past `count` values of type `t` at the cursor, `depth` theirs (read_value's), none of them made: an array not kept
+/// (a vocabulary's hundreds of thousands of strings), refused where read_value would refuse it
+inline void skip_values(Cursor& c, MetaType t, uint64_t count, int depth) {
+    if (count == 0) return;
+    if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
+    if (const size_t w = meta_type_bytes(t); w > 0) {
+        c.skip(count * w);
+        return;
+    }
+    for (uint64_t i = 0; i < count; ++i) {
+        if (t == MetaType::STRING) {
+            c.skip(c.read<uint64_t>());
+        } else if (t == MetaType::ARRAY) {
+            const MetaType elem = (MetaType) c.read<uint32_t>();
+            const uint64_t n = c.read<uint64_t>();
+            if (n > kMetaArrayMax) throw std::runtime_error("GGUF: implausible array length");
+            skip_values(c, elem, n, depth + 1);
+        } else {
+            throw std::runtime_error("GGUF: unknown metadata value type");
+        }
+    }
+}
 
 /// A value of type `t` at the cursor; `room`: the values the header's arrays may still keep (kMetaKeptTotal)
 inline MetaValue read_value(Cursor& c, MetaType t, uint64_t& room, int depth = 0) {
@@ -195,17 +242,15 @@ inline MetaValue read_value(Cursor& c, MetaType t, uint64_t& room, int depth = 0
         case MetaType::ARRAY: {
             v.elem = (MetaType) c.read<uint32_t>();
             v.count = c.read<uint64_t>();
-            if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
+            if (v.count > kMetaArrayMax) throw std::runtime_error("GGUF: implausible array length");
             v.data = c.pos();
-            const bool keep = v.count <= kMetaArrayKept && v.count <= room;
-            if (keep) {
-                room -= v.count;
-                v.items.reserve((size_t) v.count);
+            if (v.count > kMetaArrayKept || v.count > room) {   // its values read from the mapping when asked
+                skip_values(c, v.elem, v.count, depth + 1);
+                break;
             }
-            for (uint64_t i = 0; i < v.count; ++i) {
-                MetaValue e = read_value(c, v.elem, room, depth + 1);
-                if (keep) v.items.push_back(std::move(e));
-            }
+            room -= v.count;
+            v.items.reserve((size_t) v.count);
+            for (uint64_t i = 0; i < v.count; ++i) v.items.push_back(read_value(c, v.elem, room, depth + 1));
             break;
         }
         default: throw std::runtime_error("GGUF: unknown metadata value type");
@@ -421,6 +466,12 @@ public:
             if (t.name == name) return &t;
         return nullptr;
     }
+    /// Whether `t` (a tensor of this file's) has a known byte count that lies inside the file.
+    bool in_bounds(const TensorInfo& t) const {
+        const uint64_t bytes = tensor_payload_bytes(t);
+        const uint64_t payload = size_ - data_start_;
+        return bytes != 0 && t.offset <= payload && bytes <= payload - t.offset;
+    }
     uint64_t count_type(const char* tn) const {
         uint64_t n = 0;
         for (const auto& t : tensors_)
@@ -540,6 +591,17 @@ public:
         for (const char* text : kEndTexts)
             if (const int64_t id = token_id(text); id >= 0) ids.insert(id);
         return {ids.begin(), ids.end()};
+    }
+    /// The vocabulary's control and user-defined tokens (tokenizer.ggml.token_type's: Qwen's turns, thinking and
+    /// tool-call tags), ascending; none where the file has no token types
+    std::vector<int32_t> special_ids() const {
+        constexpr uint64_t kControl = 3, kUserDefined = 4;   // llama.cpp's token types
+        std::vector<uint64_t> types;
+        std::vector<int32_t> ids;
+        if (!numbers("tokenizer.ggml.token_type", &types)) return ids;
+        for (size_t i = 0; i < types.size(); ++i)
+            if (types[i] == kControl || types[i] == kUserDefined) ids.push_back((int32_t) i);
+        return ids;
     }
     /// Qwen's chat grammar's tokens in this vocabulary, by their text
     ChatTokens chat_tokens() const {
@@ -719,7 +781,8 @@ struct MetaNumbers {
 // holds it.
 //
 // Refused at construction: a later shard whose split keys disagree with shard 1's (another model's shard, or a
-// shard renamed into the family), a split model whose tensor directories do not add up to split.tensors.count,
+// shard renamed into the family) or that names another architecture, a split model whose tensor directories do not
+// add up to split.tensors.count,
 // and a tensor name present in two shards (GGUF has no index to say which one is meant).  Shards left out
 // (gguf_split_paths' table_apart) are taken where they held the per-layer embedding table alone: one tensor short of
 // split.tensors.count, per_layer_token_embd.weight in none of the shards present.
@@ -756,12 +819,7 @@ public:
         return it->second.second;
     }
     /// Whether `t` (a tensor of shard `s`) has a known byte count that lies inside its file.
-    bool in_bounds(const TensorInfo& t, size_t s) const {
-        const GgufFile& g = *shards_[s];
-        const uint64_t bytes = tensor_payload_bytes(t);
-        const uint64_t payload = g.file_size() - g.data_start();
-        return bytes != 0 && t.offset <= payload && bytes <= payload - t.offset;
-    }
+    bool in_bounds(const TensorInfo& t, size_t s) const { return shards_[s]->in_bounds(t); }
 
 private:
     /// A split key of `g`, nullptr where it has none; one that is not an integer is refused, as llama.cpp's split
@@ -786,6 +844,7 @@ private:
                                      " has no general.architecture; the first shard "
                                      "of a split model carries the metadata");
         const MetaValue* total = split_key(*shards_[0], "split.tensors.count");
+        const std::string arch = shards_[0]->get("general.architecture")->s;
         uint64_t tensors = 0, last = 0;
         bool table = false;
         for (size_t i = 0; i < n; ++i) {
@@ -800,6 +859,10 @@ private:
                                          std::to_string(i + 1) + " of " + std::to_string(declared) +
                                          " of this model (split.count / split.no / "
                                          "split.tensors.count)");
+            // a later shard naming an architecture (a re-split repeats it on every shard) names the first's
+            if (const MetaValue* a = g.get("general.architecture"); a != nullptr && a->s != arch)
+                throw std::runtime_error("GGUF: " + g.path() + " is a shard of a " + a->s + " model, " +
+                                         shards_[0]->path() + " of a " + arch + " model");
             last = no->u;
             tensors += g.stored_tensors();
             for (const auto& t : g.tensors()) table = table || t.name == "per_layer_token_embd.weight";
@@ -826,12 +889,14 @@ inline ModelFamily model_family(const GgufFile& g) {
     return arch ? model_family_from_arch(arch->s) : ModelFamily::Unknown;
 }
 /// The metadata shard's own architecture string, "" where it has none: its keys' prefix ("<arch>.block_count"), and
-/// the name a message gives the file.  A family may have more than one (Inkling 2: inkling2, inkling2_loop), so
-/// model_family_arch's one name a family is not it.
-inline std::string architecture(const GgufFile& g) {
-    const MetaValue* arch = g.get("general.architecture");
-    return arch && arch->type == MetaType::STRING ? arch->s : std::string();
+/// the name a message gives the file.  A family may have more than one (Inkling 2: inkling2, inkling2_loop).
+/// The string key `key` of `g`, "" where it is absent or of another type
+inline std::string meta_string(const GgufFile& g, const std::string& key) {
+    const MetaValue* v = g.get(key);
+    return v != nullptr && v->type == MetaType::STRING ? v->s : std::string();
 }
+
+inline std::string architecture(const GgufFile& g) { return meta_string(g, "general.architecture"); }
 
 /// The guard of Qwen3.6-35B-A3B (qwen35moe) and Qwen3.8-27B (qwen35, a dense FFN): every key the geometry is read
 /// from must be present (core::geometry_from_gguf), and the few that the layer pattern depends on must have the values

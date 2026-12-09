@@ -1,5 +1,5 @@
 # Lamina for Windows and Linux on x64 and arm64: each push to main (but a docs-only one), each pull request, by hand,
-# and for release.yml, which publishes a release from the release branch.  The runners have no GPU: the CUDA code
+# and for release.yml, which publishes a release from a v* tag on the release branch.  The runners have no GPU: the CUDA code
 # compiles, a C++ warning an error, and the tests that need no GPU run; each platform's download of the programs (the
 # CUDA runtime linked in) is the run's artifact.  The sources' checks are lint.yml's.  The steps are .github/ci.py's,
 # which runs the same way on a PC.
@@ -24,7 +24,7 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/release' }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
   build:

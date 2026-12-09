@@ -2,8 +2,8 @@
 //
 // Per 128-weight block: the 64 states from the lanes' words in scalar code, their table entries into YMMs (eight states
 // make the 16 int16 weights of a register, two registers a q8_1 block's 32), then per token VPMADDWD against the
-// sign-extended int8 activations, one exact int32 sum per q8_1 block, and the scalar kernel's float steps lane for
-// lane.  The weights are decoded once per block for all the tokens of the group.
+// sign-extended int8 activations, one exact int32 sum per q8_1 block (the four in one unpack/add tree), and the scalar
+// kernel's float steps lane for lane.  The weights are decoded once per block for all the tokens of the group.
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/tq_cpu.hpp"
 
@@ -13,6 +13,15 @@
 
 namespace lamina::kernels::cpu::tq_detail {
 namespace {
+
+// four YMM of 8 int32 partial sums -> [S0, S1, S2, S3] (exact integer adds)
+inline __m128i reduce4(__m256i p0, __m256i p1, __m256i p2, __m256i p3) {
+    const __m256i a = _mm256_add_epi32(_mm256_unpacklo_epi32(p0, p1), _mm256_unpackhi_epi32(p0, p1));
+    const __m256i b = _mm256_add_epi32(_mm256_unpacklo_epi32(p2, p3), _mm256_unpackhi_epi32(p2, p3));
+    const __m256i c = _mm256_add_epi32(_mm256_unpacklo_epi64(a, b), _mm256_unpackhi_epi64(a, b));
+    // c: per 128-bit lane [p0, p1, p2, p3] partial sums; add the two lanes
+    return _mm_add_epi32(_mm256_castsi256_si128(c), _mm256_extracti128_si256(c, 1));
+}
 
 template <int KB> inline __m256i lane_weights(const uint32_t* tab, uint64_t word) {
     const auto at = [&](int j) { return tab[(uint32_t) (word >> ((7 - j) * KB)) & kTqStateMask]; };
@@ -38,19 +47,15 @@ void rows_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* a, int nt, f
             const __m128 dx = _mm_set1_ps(tq_half_to_float(tq_ld16(blk)));
             for (int t = 0; t < nt; ++t) {
                 const uint8_t* q = a[t].blocks + (size_t) (4 * i) * kQ8_1Bytes + 4;
-                int32_t sum[4];
+                __m256i p[4];
                 for (int k = 0; k < 4; ++k) {
                     const __m128i lo = _mm_loadu_si128((const __m128i*) (q + (size_t) k * kQ8_1Bytes));
                     const __m128i hi = _mm_loadu_si128((const __m128i*) (q + (size_t) k * kQ8_1Bytes + 16));
-                    const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(wv[2 * k], _mm256_cvtepi8_epi16(lo)),
-                                                       _mm256_madd_epi16(wv[2 * k + 1], _mm256_cvtepi8_epi16(hi)));
-                    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
-                    s = _mm_hadd_epi32(s, s);
-                    s = _mm_hadd_epi32(s, s);
-                    sum[k] = _mm_cvtsi128_si32(s);
+                    p[k] = _mm256_add_epi32(_mm256_madd_epi16(wv[2 * k], _mm256_cvtepi8_epi16(lo)),
+                                            _mm256_madd_epi16(wv[2 * k + 1], _mm256_cvtepi8_epi16(hi)));
                 }
                 const __m128 sc = _mm_mul_ps(dx, _mm_loadu_ps(a[t].d + 4 * i));
-                const __m128i s4 = _mm_set_epi32(sum[3], sum[2], sum[1], sum[0]);
+                const __m128i s4 = reduce4(p[0], p[1], p[2], p[3]);
                 acc[t] = _mm_fmadd_ps(_mm_cvtepi32_ps(s4), sc, acc[t]);
             }
         }

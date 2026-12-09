@@ -1,5 +1,6 @@
 // src/program/prompt_path.cpp - the batched prompt path on the start's GPUs, a part's chunk and buffers, and its lent
 // slots given back (prompt_path.hpp).
+#include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/platform/units.hpp"
 
@@ -111,9 +112,7 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
         } else {
             std::fprintf(stderr, "lamina: --prompt-tiers: the %s GPU's share of prompts is off: %s\n", kTierName[1],
                          he.c_str());
-            pbuf.helper.~ExpertRunner();
-            new (&pbuf.helper) lamina::prefill::ExpertRunner();
-            cudaSetDevice(rv.main_gpu);
+            pbuf.helper = lamina::prefill::ExpertRunner();
         }
     }
     if (off && rv.prompt_split > 0) {
@@ -138,11 +137,7 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
         stage_devs.push_back(rv.second_gpu);
         for (const int dev : stage_devs) {
             if (mrope.empty() || mrope.on(dev) || !se.empty()) continue;
-            if (!mrope.add(dev, mrope_host)) {
-                (void) cudaGetLastError();
-                se = "no VRAM for the image position table on a stage's GPU";
-            }
-            cudaSetDevice(rv.main_gpu);
+            if (!mrope.add(dev, mrope_host)) se = "no VRAM for the image position table on a stage's GPU";
         }
         std::vector<lamina::prefill::PromptSplit::Stage> stages;
         const int32_t* const res2 = host_res2.empty() ? nullptr : host_res2.data();
@@ -155,7 +150,6 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
                 stages.push_back(
                     {(int64_t) o.prompt_split2, rv.second_gpu, &cache2, res2, nullptr, rv.transfer_for(rv.second_gpu)});
             }
-            cudaSetDevice(rv.main_gpu);
         } else if (se.empty()) {
             stages.push_back({split_at, rv.second_gpu, &cache2, res2, nullptr, rv.transfer_for(rv.second_gpu)});
         }
@@ -208,9 +202,10 @@ bool PromptPath::setup(const Options& o, const Resolved& rv, const Inputs& in, s
     if (pbuf.help) {
         // its own buffers where the card has the room beside its cache and its reserve: nothing to refill
         size_t free3 = 0, total3 = 0;
-        cudaSetDevice(rv.tier_gpus[1]);
-        lamina::core::device_mem_info(&free3, &total3);
-        cudaSetDevice(rv.main_gpu);
+        {
+            const lamina::core::OnDevice on(rv.tier_gpus[1]);
+            lamina::core::device_mem_info(&free3, &total3);
+        }
         const uint64_t need3 = pbuf.helper_bytes(rv.prefill_chunk);
         pbuf.own3 = free3 >= need3 + ((uint64_t) 512 << 20);
         std::fprintf(stderr,

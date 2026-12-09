@@ -1,48 +1,40 @@
 // src/core/gpu_select.cpp - see include/lamina/core/gpu_select.hpp.
 #include "lamina/core/gpu_select.hpp"
 
+#include "lamina/core/boot_cache.hpp"
 #include "lamina/core/cuda_fault.hpp"
+#include "lamina/core/cuda_host.hpp"
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/platform/notice.hpp"
+#include "lamina/platform/nvml.hpp"
+#include "lamina/platform/text.hpp"
 
 #include <cuda_runtime.h>
-
-#if defined(_WIN32)
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
-#include <regex>
+#include <set>
+#include <sstream>
 #include <thread>
 
 namespace lamina::core {
 namespace {
 
-std::string lower(std::string s) {
-    for (char& c : s) c = (char) std::tolower((unsigned char) c);
-    return s;
-}
+using platform::lower;
 
-std::string trimmed(const std::string& s) {
-    const size_t a = s.find_first_not_of(" \t\"'"), b = s.find_last_not_of(" \t\"'");
-    return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
-}
+/// What a GPU's name is trimmed of: white space, a line's end, a config's quotes
+constexpr std::string_view kSpaceAndQuotes = " \t\n\v\f\r\"'";
 
 GpuInfo info_of(int ordinal) {
     GpuInfo g;
@@ -67,12 +59,11 @@ GpuInfo info_of(int ordinal) {
     return g;
 }
 
-// NVML from the driver (nvml.dll, libnvidia-ml.so.1), loaded at the first use: whether a display is active on a GPU and
+// NVML's entry points (platform/nvml.hpp), at the first use: whether a display is active on a GPU and
 // how many processes hold graphics contexts there, its PCIe link's generation now and at most (the lower of the
 // card's and its root port's), and its clock locks (null where the library has none).  Without NVML every handle is
 // null.
 struct Nvml {
-    using Init = int (*)();
     using ByBus = int (*)(const char*, void**);
     using Get = int (*)(void*, int*);
     using GetU = int (*)(void*, unsigned*);
@@ -89,14 +80,7 @@ struct Nvml {
     ErrorString error = nullptr;
     bool ok = false;
     Nvml() {
-#if defined(_WIN32)
-        HMODULE h = LoadLibraryA("nvml.dll");
-        auto sym = [&](const char* n) { return h ? (void*) GetProcAddress(h, n) : nullptr; };
-#else
-        void* h = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
-        auto sym = [&](const char* n) { return h ? dlsym(h, n) : nullptr; };
-#endif
-        const auto init = (Init) sym("nvmlInit_v2");
+        auto sym = [](const char* n) { return platform::nvml_symbol(n); };
         by_bus = (ByBus) sym("nvmlDeviceGetHandleByPciBusId_v2");
         display = (Get) sym("nvmlDeviceGetDisplayActive");
         gen = (GetU) sym("nvmlDeviceGetCurrPcieLinkGeneration");
@@ -107,8 +91,8 @@ struct Nvml {
         reset_graphics = (Reset) sym("nvmlDeviceResetGpuLockedClocks");
         reset_memory = (Reset) sym("nvmlDeviceResetMemoryLockedClocks");
         error = (ErrorString) sym("nvmlErrorString");
-        ok = init != nullptr && by_bus != nullptr && display != nullptr && gen != nullptr && max_gen != nullptr &&
-             graphics != nullptr && init() == 0;
+        ok = by_bus != nullptr && display != nullptr && gen != nullptr && max_gen != nullptr && graphics != nullptr &&
+             platform::nvml_ready();
     }
     static Nvml& get() {
         static Nvml n;
@@ -119,6 +103,14 @@ struct Nvml {
         return ok && !bus_id.empty() && by_bus(bus_id.c_str(), &d) == 0 ? d : nullptr;
     }
 };
+
+// NVML's handle of the card at `bus_id` where it reads the card's link generation, else null (WSL2, a GPU on no PCIe
+// link: the wake then waits as without NVML, its fixed time)
+void* link_handle(const std::string& bus_id) {
+    void* h = Nvml::get().handle(bus_id);
+    unsigned g = 0;
+    return h != nullptr && Nvml::get().gen(h, &g) == 0 && Nvml::get().max_gen(h, &g) == 0 ? h : nullptr;
+}
 
 // a link at its full generation: one the copies woke (idle, PCIe 1.0 or 2.0)
 bool awake(void* h) {
@@ -132,17 +124,15 @@ bool awake(void* h) {
 // lists none of that card's.  `bus_id` as CUDA or nvidia-smi write it ("0000:01:00.0", "00000000:01:00.0").
 int drm_display(const std::string& bus_id) {
     namespace fs = std::filesystem;
-    unsigned dom = 0, bus = 0, dev = 0;
-    if (std::sscanf(bus_id.c_str(), "%x:%x:%x", &dom, &bus, &dev) != 3) return -1;
+    const std::optional<PciBus> want = parse_pci_bus(bus_id);
+    if (!want) return -1;
     std::error_code ec;
     int found = -1;
     for (const fs::directory_entry& card : fs::directory_iterator("/sys/class/drm", ec)) {
         const std::string name = card.path().filename().string();
         if (name.rfind("card", 0) != 0 || name.find('-') != std::string::npos) continue;
-        unsigned d2 = 0, b2 = 0, v2 = 0;
         const std::string pci = fs::canonical(card.path() / "device", ec).filename().string();
-        if (ec || std::sscanf(pci.c_str(), "%x:%x:%x", &d2, &b2, &v2) != 3 || d2 != dom || b2 != bus || v2 != dev)
-            continue;
+        if (ec || parse_pci_bus(pci) != want) continue;
         for (const fs::directory_entry& conn : fs::directory_iterator(card.path(), ec)) {
             const std::string cn = conn.path().filename().string();
             if (cn.rfind(name + "-", 0) != 0) continue;
@@ -237,25 +227,96 @@ std::vector<GpuInfo> list_gpus(bool all) {
     return out;
 }
 
-int pick_main_gpu(const std::vector<GpuInfo>& gpus) {
+int pick_main_card(const std::vector<MainCard>& cards) {
+    constexpr int kMinCc = 80;   // compute capability 8.0
     int best = -1;
-    bool best_display = false;
-    for (const GpuInfo& g : gpus) {
-        if (g.cc < 80) continue;
-        const bool display = gpu_in_desktop_use(g.bus_id);
+    for (size_t i = 0; i < cards.size(); ++i) {
+        const MainCard& g = cards[i];
+        if (!g.allowed || (g.cc != 0 && g.cc < kMinCc)) continue;
         if (best >= 0) {
-            const GpuInfo& b = gpus[(size_t) best];
-            if (display != best_display ? display : g.memory != b.memory ? g.memory < b.memory : g.ordinal > b.ordinal)
+            const MainCard& b = cards[(size_t) best];
+            if (g.display != b.display ? g.display : g.memory != b.memory ? g.memory < b.memory : g.number > b.number)
                 continue;
         }
-        best = g.ordinal;
-        best_display = display;
+        best = (int) i;
     }
     return best;
 }
 
+int pick_main_gpu(const std::vector<GpuInfo>& gpus) {
+    std::vector<MainCard> cards;
+    for (const GpuInfo& g : gpus) cards.push_back({g.ordinal, g.cc, gpu_in_desktop_use(g.bus_id), (int64_t) g.memory});
+    const int i = pick_main_card(cards);
+    return i < 0 ? -1 : gpus[(size_t) i].ordinal;
+}
+
+std::optional<PciBus> parse_pci_bus(std::string_view id) {
+    const auto hex = [](std::string_view t, uint64_t& out) {
+        const auto [end, ec] = std::from_chars(t.data(), t.data() + t.size(), out, 16);
+        return !t.empty() && ec == std::errc() && end == t.data() + t.size();
+    };
+    uint64_t function = 0;
+    if (const size_t dot = id.find('.'); dot != std::string_view::npos) {
+        if (!hex(id.substr(dot + 1), function)) return std::nullopt;
+        id = id.substr(0, dot);
+    }
+    PciBus b;
+    const size_t last = id.rfind(':');
+    if (last == std::string_view::npos || !hex(id.substr(last + 1), b.device)) return std::nullopt;
+    const std::string_view head = id.substr(0, last);
+    const size_t first = head.rfind(':');
+    const bool read = first == std::string_view::npos
+                          ? hex(head, b.bus)
+                          : hex(head.substr(first + 1), b.bus) && hex(head.substr(0, first), b.domain);
+    return read ? std::optional<PciBus>(b) : std::nullopt;
+}
+
+std::optional<int> card_number(std::string_view spec) {
+    int n = 0;
+    const auto [end, ec] = std::from_chars(spec.data(), spec.data() + spec.size(), n, 10);
+    if (spec.empty() || spec[0] < '0' || spec[0] > '9' || ec != std::errc() || end != spec.data() + spec.size())
+        return std::nullopt;
+    return n;
+}
+
+std::vector<size_t> find_cards(const std::vector<CardName>& cards, std::string_view spec) {
+    if (const std::optional<int> k = card_number(spec))   // a number, else a word of a name ("3090")
+        for (size_t i = 0; i < cards.size(); ++i)
+            if (cards[i].number == *k) return {i};
+    const std::string ls = lower(spec);
+    std::vector<size_t> hits;
+    if (ls.rfind("gpu-", 0) == 0) {   // a UUID, or its start
+        for (size_t i = 0; i < cards.size(); ++i)
+            if (!cards[i].uuid.empty() && lower(cards[i].uuid).rfind(ls, 0) == 0) hits.push_back(i);
+        return hits;
+    }
+    if (const std::optional<PciBus> b = parse_pci_bus(spec)) {
+        for (size_t i = 0; i < cards.size(); ++i)
+            if (parse_pci_bus(cards[i].bus_id) == b) hits.push_back(i);
+        return hits;
+    }
+    // a name: a whole one first, then a part of one (digits only as a word of it: "3090", not "7")
+    const bool digits =
+        !spec.empty() && std::all_of(spec.begin(), spec.end(), [](char c) { return c >= '0' && c <= '9'; });
+    auto part = [&](const std::string& name) {
+        for (size_t at = name.find(ls); at != std::string::npos; at = name.find(ls, at + 1)) {
+            const size_t end = at + ls.size();
+            if (!digits || ((at == 0 || !std::isalnum((unsigned char) name[at - 1])) &&
+                            (end == name.size() || !std::isalnum((unsigned char) name[end]))))
+                return true;
+        }
+        return false;
+    };
+    for (size_t i = 0; i < cards.size(); ++i)
+        if (lower(cards[i].name) == ls) hits.push_back(i);
+    if (hits.empty())
+        for (size_t i = 0; i < cards.size(); ++i)
+            if (part(lower(cards[i].name))) hits.push_back(i);
+    return hits;
+}
+
 int find_gpu(const std::vector<GpuInfo>& gpus, const std::string& spec_in, std::string& why) {
-    const std::string spec = trimmed(spec_in), ls = lower(spec);
+    const std::string spec(platform::trim(spec_in, kSpaceAndQuotes));
     if (spec.empty()) {
         why = "no GPU named";
         return -1;
@@ -265,57 +326,24 @@ int find_gpu(const std::vector<GpuInfo>& gpus, const std::string& spec_in, std::
         const cudaError_t e = cudaGetDeviceCount(&n);
         (void) cudaGetLastError();
         why = "no CUDA device is visible";
-        if (e != cudaSuccess) why += std::string(" (") + cudaGetErrorString(e) + ")";
+        if (e != cudaSuccess) why += std::string(" (") + cuda_error_text(e) + ")";
         if (e == cudaErrorInsufficientDriver)
             why += ": install an NVIDIA driver for CUDA " + std::to_string(CUDART_VERSION / 1000) + " or newer";
         return -1;
     }
-    std::vector<const GpuInfo*> hits;
-    const bool number =
-        std::all_of(spec.begin(), spec.end(), [](char c) { return std::isdigit((unsigned char) c) != 0; });
-    if (number) {   // an ordinal, else a part of a name ("3090")
-        const int k = std::atoi(spec.c_str());
-        for (const GpuInfo& g : gpus)
-            if (g.ordinal == k) return k;
-    }
-    static const std::regex bus(R"(^(?:([0-9a-fA-F]+):)?([0-9a-fA-F]+):([0-9a-fA-F]+)(?:\.[0-9a-fA-F]+)?$)");
-    std::smatch m;
-    if (ls.rfind("gpu-", 0) == 0) {   // a UUID, or its start
-        for (const GpuInfo& g : gpus)
-            if (!g.uuid.empty() && lower(g.uuid).rfind(ls, 0) == 0) hits.push_back(&g);
-    } else if (std::regex_match(spec, m, bus)) {   // [domain:]bus:device[.function], hexadecimal
-        const unsigned long dom = m[1].matched ? std::strtoul(m[1].str().c_str(), nullptr, 16) : 0;
-        const unsigned long b = std::strtoul(m[2].str().c_str(), nullptr, 16);
-        const unsigned long d = std::strtoul(m[3].str().c_str(), nullptr, 16);
-        for (const GpuInfo& g : gpus) {
-            unsigned gd = 0, gb = 0, gv = 0;
-            if (std::sscanf(g.bus_id.c_str(), "%x:%x:%x", &gd, &gb, &gv) == 3 && gd == dom && gb == b && gv == d)
-                hits.push_back(&g);
-        }
-    } else {   // a name: a whole one first, then a part of one (a number only as a word of it: "3090", not "7")
-        auto part = [&](const std::string& name) {
-            for (size_t at = name.find(ls); at != std::string::npos; at = name.find(ls, at + 1)) {
-                const size_t end = at + ls.size();
-                if (!number || ((at == 0 || !std::isalnum((unsigned char) name[at - 1])) &&
-                                (end == name.size() || !std::isalnum((unsigned char) name[end]))))
-                    return true;
-            }
-            return false;
-        };
-        for (const GpuInfo& g : gpus)
-            if (lower(g.name) == ls) hits.push_back(&g);
-        if (hits.empty())
-            for (const GpuInfo& g : gpus)
-                if (part(lower(g.name))) hits.push_back(&g);
-    }
-    if (hits.size() == 1) return hits[0]->ordinal;
-    if (hits.empty() && number) {
+    std::vector<CardName> cards;
+    for (const GpuInfo& g : gpus) cards.push_back({g.ordinal, g.name, g.bus_id, g.uuid});
+    const std::vector<size_t> hits = find_cards(cards, spec);
+    if (hits.size() == 1) return gpus[hits[0]].ordinal;
+    const bool digits = std::all_of(spec.begin(), spec.end(), [](char c) { return c >= '0' && c <= '9'; });
+    if (hits.empty() && digits) {
         why = "no visible CUDA device " + spec + " (" + std::to_string(gpus.size()) + " visible) or GPU named so";
     } else if (hits.empty()) {
         why = "no visible GPU is " + spec;
     } else {
         why = "several GPUs match " + spec + " (name one by its UUID):";
-        for (const GpuInfo* g : hits) why += " " + std::to_string(g->ordinal) + " " + g->name + " " + g->uuid + ";";
+        for (const size_t i : hits)
+            why += " " + std::to_string(gpus[i].ordinal) + " " + gpus[i].name + " " + gpus[i].uuid + ";";
         why.pop_back();
     }
     return -1;
@@ -334,11 +362,10 @@ void gpu_keep(int device, bool keep) {
 }
 
 void gpu_reset_unused(int device) {
+    // the keeps asked and the reset under one lock: a keep taken meanwhile waits until the context is gone
+    const std::lock_guard<std::mutex> lk(g_keep_mu);
+    if ((size_t) device < g_keep.size() && g_keep[(size_t) device] > 0) return;
     (void) cudaSetDevice(device);
-    {
-        const std::lock_guard<std::mutex> lk(g_keep_mu);
-        if ((size_t) device < g_keep.size() && g_keep[(size_t) device] > 0) return;
-    }
     (void) cudaDeviceReset();
     (void) cudaGetLastError();
 }
@@ -359,90 +386,174 @@ uint64_t gpu_loan_asked(int device) {
     return device >= 0 && (size_t) device < g_loan.size() ? g_loan[(size_t) device] : 0;
 }
 
-std::vector<GpuProbe> probe_gpus(const std::vector<int>& devices, int main_device) {
-    struct Dev {
-        void* buf = nullptr;
-        cudaStream_t s = nullptr;
-        cudaEvent_t a = nullptr, b = nullptr;   // timing
-        cudaEvent_t done[2] = {};               // the copies in flight, in turn
-        long queued = 0;
-        void* nvml = nullptr;
-        bool ok = false, up = false;
-    };
-    const size_t n = devices.size();
-    constexpr size_t kBytes = 64ull << 20;
-    std::vector<GpuProbe> out(n);
-    std::vector<Dev> d(n);
-    const Nvml& nvml = Nvml::get();
-    void* host = nullptr;
-    const bool pinned = cudaHostAlloc(&host, kBytes, cudaHostAllocPortable) == cudaSuccess;
-    bool all_known = true;   // every GPU's P-state readable
-    for (size_t i = 0; i < n; ++i) {
-        Dev& x = d[i];
-        x.nvml = nvml.handle(info_of(devices[i]).bus_id);
-        out[i].display = desktop(x.nvml, info_of(devices[i]).bus_id, out[i].display_known) || !out[i].display_known;
-        x.ok = pinned && cudaSetDevice(devices[i]) == cudaSuccess && cudaMalloc(&x.buf, kBytes) == cudaSuccess &&
-               cudaStreamCreateWithFlags(&x.s, cudaStreamNonBlocking) == cudaSuccess &&
-               cudaEventCreate(&x.a) == cudaSuccess && cudaEventCreate(&x.b) == cudaSuccess &&
-               cudaEventCreateWithFlags(&x.done[0], cudaEventDisableTiming) == cudaSuccess &&
-               cudaEventCreateWithFlags(&x.done[1], cudaEventDisableTiming) == cudaSuccess;
-        all_known = all_known && (!x.ok || x.nvml != nullptr);
+namespace {
+
+// this boot's link rates (boot_cache.hpp): a line a card, "BUS UUID MB/S" (an integer: no locale's decimal point)
+constexpr const char* kLinkCache = "gpu-links.txt";
+constexpr const char* kLinkCacheEnv = "LAMINA_LINK_CACHE";
+
+std::string link_id(const GpuInfo& g) { return lower(g.bus_id) + " " + lower(g.uuid); }
+
+// measure_links' copies of 64 MiB: the wake until every link is at its full generation, 1 s at most (0.6 s where one's
+// cannot be read), polled every 2 ms; then each link's best of 5 copies, 5 more while 5% faster, 40 rounds at most
+constexpr size_t kLinkBytes = 64ull << 20;
+constexpr double kWakeMs = 1000.0, kWakeBlindMs = 600.0;
+constexpr int kWakePollMs = 2, kLinkReps = 5, kLinkRounds = 40;
+constexpr double kLinkFaster = 1.05;
+
+// A card whose link is measured: its buffer, stream and events, made on it
+struct LinkCard {
+    int dev = -1;
+    DeviceBuffer buf;
+    Stream s;
+    Event a, b;      // timing
+    Event done[2];   // the copies in flight, in turn
+    long queued = 0;
+    void* nvml = nullptr;   // NVML's handle where it reads the link's generation
+    bool ok = false, up = false;
+};
+
+// card `dev`'s objects made on it (ok: all of them)
+void make_link_card(int dev, LinkCard& x) {
+    x.dev = dev;
+    x.nvml = link_handle(info_of(dev).bus_id);
+    x.ok = cudaSetDevice(dev) == cudaSuccess && x.buf.alloc(kLinkBytes) && x.s.create(cudaStreamNonBlocking) &&
+           x.a.create(cudaEventDefault) && x.b.create(cudaEventDefault) && x.done[0].create(cudaEventDisableTiming) &&
+           x.done[1].create(cudaEventDisableTiming);
+}
+
+// two copies from `host` in flight on x's link, a new one as soon as one is done: false where one cannot be queued
+bool keep_two_copies(LinkCard& x, const void* host) {
+    if (cudaSetDevice(x.dev) != cudaSuccess) return false;
+    while (x.queued < 2 || cudaEventQuery(x.done[x.queued % 2]) == cudaSuccess) {
+        if (cudaMemcpyAsync(x.buf, host, kLinkBytes, cudaMemcpyHostToDevice, x.s) != cudaSuccess ||
+            cudaEventRecord(x.done[x.queued % 2], x.s) != cudaSuccess)
+            return false;
+        ++x.queued;
     }
-    // The links woken, all at once: an idle one runs at PCIe 1.0 or 2.0 rates until 0.2-0.5 s of copies raise its
-    // P-state (P8, or a display's P5), and its link with it.  Two copies in flight on each, a new one as soon as one is
-    // done: with the link idle between pairs of copies, for no more than the 2 ms between the polls, the 5070 Ti stayed
-    // in P5.  Until each link is at its full generation, at most 1 s; without NVML 0.6 s.  (Waiting for a P-state of P2
-    // or faster ran into the 1 s limit on cold starts, the 5070 Ti's link at PCIe 5.0 by then.)
+    return true;
+}
+
+// The links woken, all at once: an idle one runs at PCIe 1.0 or 2.0 rates until 0.2-0.5 s of copies raise its
+// P-state (P8, or a display's P5), and its link with it.  Two copies in flight on each: with the link idle between
+// pairs of copies, for no more than the 2 ms between the polls, the 5070 Ti stayed in P5.  Until each link is at its
+// full generation (`all_known`: every card's readable), else for the fixed time.  (Waiting for a P-state of P2 or
+// faster ran into the 1 s limit on cold starts, the 5070 Ti's link at PCIe 5.0 by then.)  A card whose copies fail is
+// left out (ok false).
+void wake_links(std::vector<LinkCard>& cards, const void* host, bool all_known) {
     const auto t0 = std::chrono::steady_clock::now();
     for (;;) {
         bool up = true;
-        for (size_t i = 0; i < n; ++i) {
-            Dev& x = d[i];
+        for (LinkCard& x : cards) {
             if (!x.ok) continue;
-            cudaSetDevice(devices[i]);
-            while (x.queued < 2 || cudaEventQuery(x.done[x.queued % 2]) == cudaSuccess) {
-                cudaMemcpyAsync(x.buf, host, kBytes, cudaMemcpyHostToDevice, x.s);
-                cudaEventRecord(x.done[x.queued % 2], x.s);
-                ++x.queued;
-            }
+            x.ok = keep_two_copies(x, host);
             x.up = x.up || awake(x.nvml);
             up = up && x.up;
         }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        if ((all_known && up) || ms >= (all_known ? 1000.0 : 600.0)) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        if ((all_known && up) || ms >= (all_known ? kWakeMs : kWakeBlindMs)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(kWakePollMs));
     }
-    for (Dev& x : d)
-        if (x.ok) cudaStreamSynchronize(x.s);
-    // then each link alone: the best of five copies, and of five more while those were still faster.  A link can
-    // report its full generation before it copies at it: about one start in fifty the 5070 Ti's first five read 7.3
-    // GB/s here (54 in the others), which left its prefetch off and, with "auto", would put it behind a 3090.
-    for (size_t i = 0; i < n; ++i) {
-        Dev& x = d[i];
-        for (int fives = 0; x.ok && fives < 40; ++fives) {
-            double best = 0;
-            for (int r = 0; r < 5; ++r) {
-                float ms = 0;
-                cudaSetDevice(devices[i]);
-                cudaEventRecord(x.a, x.s);
-                cudaMemcpyAsync(x.buf, host, kBytes, cudaMemcpyHostToDevice, x.s);
-                cudaEventRecord(x.b, x.s);
-                if (cudaEventSynchronize(x.b) == cudaSuccess && cudaEventElapsedTime(&ms, x.a, x.b) == cudaSuccess &&
-                    ms > 0)
-                    best = std::max(best, (double) kBytes / (double) ms / 1e6);
-            }
-            const bool faster = best > 1.05 * out[i].h2d_gbps;
-            out[i].h2d_gbps = std::max(out[i].h2d_gbps, best);
-            if (!faster) break;
+    for (LinkCard& x : cards)
+        if (x.ok) x.ok = cudaSetDevice(x.dev) == cudaSuccess && cudaStreamSynchronize(x.s) == cudaSuccess;
+}
+
+// one timed copy from `host` into x: GB/s, 0 where it failed
+double one_copy(LinkCard& x, const void* host) {
+    float ms = 0;
+    const bool done = cudaSetDevice(x.dev) == cudaSuccess && cudaEventRecord(x.a, x.s) == cudaSuccess &&
+                      cudaMemcpyAsync(x.buf, host, kLinkBytes, cudaMemcpyHostToDevice, x.s) == cudaSuccess &&
+                      cudaEventRecord(x.b, x.s) == cudaSuccess && cudaEventSynchronize(x.b) == cudaSuccess &&
+                      cudaEventElapsedTime(&ms, x.a, x.b) == cudaSuccess;
+    return done && ms > 0 ? (double) kLinkBytes / (double) ms / 1e6 : 0.0;
+}
+
+// x's link alone, GB/s: the best of five copies, and of five more while those were still faster.  A link can report its
+// full generation before it copies at it: about one start in fifty the 5070 Ti's first five read 7.3 GB/s here (54 in
+// the others), which left its prefetch off and, with "auto", would put it behind a 3090.
+double time_link(LinkCard& x, const void* host) {
+    double rate = 0;
+    for (int round = 0; x.ok && round < kLinkRounds; ++round) {
+        double best = 0;
+        for (int r = 0; r < kLinkReps; ++r) best = std::max(best, one_copy(x, host));
+        const bool faster = best > kLinkFaster * rate;
+        rate = std::max(rate, best);
+        if (!faster) break;
+    }
+    return rate;
+}
+
+// The links of `devices` measured: their pinned host-to-device rates (GB/s, 0 where a card's copies could not be
+// made), and in `sure` whether NVML saw each link at its full generation before its copies were timed.
+std::vector<double> measure_links(const std::vector<int>& devices, std::vector<char>& sure) {
+    const size_t n = devices.size();
+    std::vector<double> out(n, 0.0);
+    sure.assign(n, 0);
+    {
+        HostAlloc host;
+        std::vector<LinkCard> cards(n);
+        const bool pinned = host.alloc(kLinkBytes, cudaHostAllocPortable);
+        bool all_known = true;   // every GPU's link generation readable
+        for (size_t i = 0; i < n && pinned; ++i) {
+            make_link_card(devices[i], cards[i]);
+            all_known = all_known && (!cards[i].ok || cards[i].nvml != nullptr);
         }
-        cudaSetDevice(devices[i]);
-        for (cudaEvent_t e : {x.a, x.b, x.done[0], x.done[1]})
-            if (e) cudaEventDestroy(e);
-        if (x.s) cudaStreamDestroy(x.s);
-        if (x.buf) cudaFree(x.buf);
+        wake_links(cards, host, all_known);
+        for (size_t i = 0; i < n; ++i) {
+            out[i] = time_link(cards[i], host);
+            sure[i] = cards[i].ok && cards[i].up;
+        }
     }
-    if (pinned) cudaFreeHost(host);
-    (void) cudaGetLastError();
+    (void) cudaGetLastError();   // (the cards' objects given back)
+    return out;
+}
+
+}   // namespace
+
+std::vector<GpuProbe> probe_gpus(const std::vector<int>& devices, int main_device) {
+    const size_t n = devices.size();
+    std::vector<GpuProbe> out(n);
+    const std::filesystem::path file = boot_cache_file(kLinkCache, kLinkCacheEnv);
+    const std::string key = boot_key();
+    std::map<std::string, double> kept;   // this boot's rates, by link_id
+    for (const std::string& line : boot_cache_read(file, key)) {
+        std::istringstream in(line);
+        std::string bus, uuid;
+        long long mbps = 0;
+        if (in >> bus >> uuid >> mbps && mbps > 0) kept[bus + " " + uuid] = (double) mbps / 1000.0;
+    }
+    std::vector<int> fresh;   // the devices this boot has no rate of, and their places in `out`
+    std::vector<size_t> at;
+    std::vector<std::string> ids(n);
+    for (size_t i = 0; i < n; ++i) {
+        const GpuInfo g = info_of(devices[i]);
+        out[i].display = desktop(Nvml::get().handle(g.bus_id), g.bus_id, out[i].display_known) || !out[i].display_known;
+        ids[i] = link_id(g);
+        if (const auto it = kept.find(ids[i]); it != kept.end()) {
+            out[i].h2d_gbps = it->second;
+            continue;
+        }
+        fresh.push_back(devices[i]);
+        at.push_back(i);
+    }
+    if (!fresh.empty()) {
+        std::vector<char> sure;
+        const std::vector<double> rate = measure_links(fresh, sure);
+        std::vector<std::string> lines;
+        std::set<std::string> now;
+        for (size_t k = 0; k < fresh.size(); ++k) {
+            out[at[k]].h2d_gbps = rate[k];
+            if (rate[k] <= 0 || !sure[k]) continue;   // a link not seen at its full generation is measured again
+            lines.push_back(ids[at[k]] + " " + std::to_string(std::llround(rate[k] * 1000.0)));
+            now.insert(ids[at[k]]);
+        }
+        auto keep = [&](const std::string& line) {
+            std::istringstream in(line);
+            std::string bus, uuid;
+            return in >> bus >> uuid && now.count(bus + " " + uuid) == 0;
+        };
+        if (!lines.empty()) boot_cache_write(file, key, keep, lines);
+    }
     cudaSetDevice(main_device);
     return out;
 }
@@ -452,6 +563,7 @@ struct GpuClocks::State {
     std::condition_variable cv;
     std::thread thread;
     std::atomic<bool> want{false}, off{false};   // generation nears or runs; a lock was refused
+    std::atomic<bool> released{false};           // release_now() came (set under g_nvml_mu): nothing is set after
     bool quit = false;
     uint64_t wishes = 0;                           // counts the calls that change what the locks should be
     std::chrono::steady_clock::time_point due{};   // a release's time
@@ -461,19 +573,24 @@ struct GpuClocks::State {
 };
 
 namespace {
-std::atomic<GpuClocks*> g_clocks{nullptr};   // the one that has held locks (an engine at a time), for release_now
-}
+// The one that has held locks (an engine at a time), for release_now.  g_nvml_mu guards it and orders the locking
+// thread's calls to NVML with release_now's: a release waits for a lock in flight, and no lock is set after it.
+std::mutex g_nvml_mu;
+GpuClocks* g_clocks = nullptr;
+}   // namespace
 
 void GpuClocks::release_now() {
-    GpuClocks* c = g_clocks.load();
-    if (c != nullptr) c->set(false);
+    const std::lock_guard<std::mutex> lk(g_nvml_mu);
+    if (g_clocks == nullptr) return;
+    g_clocks->st_->released = true;
+    g_clocks->set(false);
 }
 
 GpuClocks::~GpuClocks() {
     if (st_ == nullptr) return;
     {
-        GpuClocks* self = this;
-        g_clocks.compare_exchange_strong(self, nullptr);
+        const std::lock_guard<std::mutex> lk(g_nvml_mu);
+        if (g_clocks == this) g_clocks = nullptr;
     }
     {
         const std::lock_guard<std::mutex> lk(st_->mu);
@@ -560,12 +677,19 @@ bool GpuClocks::set(bool lock) {
     return all;
 }
 
+// One GPU's lock set or released by the locking thread, after a release_now() in flight; false, nothing asked of NVML,
+// once release_now() has come.
+bool GpuClocks::set_from_thread(const Gpu& g, bool lock) {
+    const std::lock_guard<std::mutex> lk(g_nvml_mu);
+    return !st_->released && set_one(g, lock);
+}
+
 void GpuClocks::run() {
     using clock = std::chrono::steady_clock;
     State& s = *st_;
     std::unique_lock<std::mutex> lk(s.mu);
     const size_t n = gpus_.size();
-    while (!s.quit && !s.off.load()) {
+    while (!s.quit && !s.off.load() && !s.released.load()) {
         // the locks as they should stand: each GPU's whose tier is awake, while generation nears or runs and until
         // a release that is still to come; one call to the driver, then the wishes are read again
         const bool held = s.want.load() || clock::now() < s.due;
@@ -575,7 +699,7 @@ void GpuClocks::run() {
         if (todo < n) {
             const bool lock = !s.locked[todo];
             lk.unlock();
-            const bool ok = set_one(gpus_[todo], lock);
+            const bool ok = set_from_thread(gpus_[todo], lock);
             lk.lock();
             if (lock && !ok) break;   // refused (`off`): none stays locked alone
             s.locked[todo] = lock ? 1 : 0;
@@ -592,7 +716,7 @@ void GpuClocks::run() {
     for (size_t i = 0; i < n; ++i) {
         if (!s.locked[i]) continue;
         lk.unlock();
-        set_one(gpus_[i], false);
+        set_from_thread(gpus_[i], false);   // (released already where release_now came)
         lk.lock();
         s.locked[i] = 0;
     }
@@ -604,10 +728,13 @@ void GpuClocks::start() {
     st_->asleep.assign(gpus_.size(), 0);
     st_->locked.assign(gpus_.size(), 0);
     st_->since.assign(gpus_.size(), std::chrono::steady_clock::time_point{});
+    {   // (before its thread: a release_now from here on reaches it)
+        const std::lock_guard<std::mutex> lk(g_nvml_mu);
+        g_clocks = this;
+    }
     st_->thread = std::thread([this] { run(); });
-    g_clocks.store(this);
     set_cuda_fault_release(&GpuClocks::release_now);   // a CUDA fault releases them before it is handed on
-    static const int at_exit = std::atexit([] { GpuClocks::release_now(); });   // std::exit from a failed launch
+    static const int at_exit = std::atexit([] { GpuClocks::release_now(); });   // an exit that skips destructors
     (void) at_exit;
 }
 

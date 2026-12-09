@@ -68,11 +68,11 @@ struct DoneFigures {
     std::optional<double> prompt_ms, decode_ms;
     std::string finish;   ///< the finish word (serve_protocol.hpp's), "" before one came
     std::optional<int64_t> drafts_accepted, drafts_offered, reused;   ///< the speculative drafts, the reused prompt
-    std::optional<int64_t> hits, lookups;                             ///< the expert cache's
-    std::optional<int64_t> ram_blobs, file_blobs;                     ///< the experts read from RAM and the file
+    std::optional<int64_t> hits, lookups;           ///< the expert caches' hits, of every routed (token, expert) entry
+    std::optional<int64_t> ram_blobs, file_blobs;   ///< the experts read from RAM and the file
     std::optional<double> file_mb;
     std::optional<int64_t> prompt_read;   ///< the prompt's tokens the engine read (a cancel's: in part)
-    std::optional<int64_t> offloaded;     ///< routed experts another GPU computed or the GPU read over PCIe
+    std::optional<int64_t> offloaded;     ///< of the lookups, those the GPU read over PCIe
     json scores = nullptr;                ///< LP's: a token's logprob by its id (null: no LP line)
     json expert_tiers = nullptr;          ///< TIERS' fields (null: no TIERS line)
 };
@@ -282,10 +282,13 @@ public:
     std::string death_note() override;
     std::string given_up() override;
     static std::string sampling_keys(const json& sampling);
-    /// the scheduler's own keys in a request's sampling, for sampling_keys: the pictures' keys (#2228) and the
-    /// LoRA adapters' scales
+    /// the scheduler's own keys in a request's sampling, for sampling_keys: the pictures' keys (#2228), the LoRA
+    /// adapters' scales and the chat route's logit_bias as it normalized it ({"<id>": bias})
     static constexpr const char* kImgKeysKey = "lamina_img_keys";
     static constexpr const char* kLoraKey = "lamina_lora";
+    static constexpr const char* kBiasKey = "lamina_logit_bias";
+    /// logit_bias's range; its least bans the token (OpenAI's meaning), the engine's -inf
+    static constexpr double kBiasMax = 100.0;
     /// the engine's start: READY within this many seconds (0: no limit)
     static double ready_timeout_s;
     DoneFigures last_figures() const override;

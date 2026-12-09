@@ -30,8 +30,8 @@ std::optional<json> stream_error(const Failure& f) {
     }
 }
 
-// ---- logit_bias (upstream's serve/logit_bias.py): the engine has no token biases, so a non-empty one is refused
-// before streaming
+// ---- logit_bias (upstream's serve/logit_bias.py's checks), refused before streaming where it is wrong: {"<id>":
+// bias}, a bias within +-100, -100 a ban (false a ban too, in the pair list's form)
 json normalize_bias(const json& value, int64_t vocab) {
     json out = json::object();
     if (value.is_null()) return out;
@@ -59,23 +59,16 @@ json normalize_bias(const json& value, int64_t vocab) {
             throw RequestError("logit_bias: token ID outside the model vocabulary");
         if (out.contains(std::to_string(id))) throw RequestError("logit_bias: duplicate token ID");
         json b = bias;
-        if (pairs && b.is_boolean() && !b.get<bool>()) b = -100.0;
-        if (b.is_boolean() || !b.is_number() || !std::isfinite(b.get<double>()) || b.get<double>() < -100 ||
-            b.get<double>() > 100)
+        if (pairs && b.is_boolean() && !b.get<bool>()) b = -LaminaEngine::kBiasMax;
+        if (b.is_boolean() || !b.is_number() || !std::isfinite(b.get<double>()) ||
+            std::fabs(b.get<double>()) > LaminaEngine::kBiasMax)
             throw RequestError(
                 "logit_bias: biases must be finite numbers between -100 and 100; false is a pair-list ban");
         out[std::to_string(id)] = b.get<double>();
-        bans += b.get<double>() == -100;
+        bans += b.get<double>() == -LaminaEngine::kBiasMax;
     }
     if (vocab > 0 && bans == vocab) throw RequestError("logit_bias: cannot ban the entire vocabulary");
     return out;
-}
-
-void validate_bias(const json& req, const Engine& engine, int64_t vocab) {
-    if (normalize_bias(jget(req, "logit_bias"), vocab).empty()) return;
-    if (jget(engine.info(), "logit_bias") != 1)
-        throw RequestError("logit_bias: this engine does not support token biases; use a supporting CUDA/HIP build");
-    if (engine.batch()) throw RequestError("logit_bias: continuous batching is not supported; run without --batch");
 }
 
 /// well-formed UTF-8: no overlong forms, surrogates or code points past U+10FFFF
@@ -104,7 +97,7 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
     Exchange& x = *xp;
     Service& svc = x.svc;
     req = svc.with_shared(req, "openai");
-    normalize_bias(jget(req, "logit_bias"), svc.tok.n_vocab());
+    json bias = normalize_bias(jget(req, "logit_bias"), svc.tok.n_vocab());   // a bad one: a 400 before the model loads
     Converted conv = openai_to_messages(req, svc.convert_options());
     json messages = std::move(conv.messages), tools = std::move(conv.tools);
     const json kw = std::move(conv.kwargs);
@@ -123,7 +116,11 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
     int64_t max_new = max_req;
     check_fields(svc, req);   // a bad one is a 400 before the model loads
     svc.load();
-    validate_bias(req, *svc.engine, svc.tok.n_vocab());
+    if (!bias.empty()) {   // the engine's to add; a window's batch slots share one sampler chain
+        if (svc.engine->batch())
+            throw RequestError("logit_bias: continuous batching is not supported; run without --batch");
+        req[LaminaEngine::kBiasKey] = std::move(bias);
+    }
     bool use_mcp = jget(req, "lamina_mcp") == true && svc.mcp != nullptr;   // the web app's opt-in
     std::set<std::string> own;                                              // #592: a second line of defence
     if (tools.is_array())

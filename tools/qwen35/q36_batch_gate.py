@@ -12,7 +12,7 @@
 """
 from pathlib import Path
 import argparse, json, shlex, sys
-sys.path.insert(0, __file__.rsplit("/", 1)[0] if "/" in __file__ else ".")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from q36_harness import Eng, load_prompts
 
 

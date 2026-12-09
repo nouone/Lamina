@@ -1,5 +1,6 @@
 // src/program/gpu_cards.cpp - --gpu's cards and the units of sizes and times (gpu_cards.hpp).
 #include "lamina/program/gpu_cards.hpp"
+#include "lamina/platform/text.hpp"
 #include "lamina/platform/units.hpp"
 
 #include <cctype>
@@ -10,17 +11,8 @@
 namespace lamina::program {
 namespace {
 
-std::string_view trim(std::string_view s) {
-    while (!s.empty() && std::isspace((unsigned char) s.front())) s.remove_prefix(1);
-    while (!s.empty() && std::isspace((unsigned char) s.back())) s.remove_suffix(1);
-    return s;
-}
-
-std::string lower(std::string_view s) {
-    std::string out(s);
-    for (char& c : out) c = (char) std::tolower((unsigned char) c);
-    return out;
-}
+using lamina::platform::lower;
+using lamina::platform::trim;
 
 /// The number at the start of `s` and the rest; false when it does not start with one (or is not finite).
 bool number_then(std::string_view s, double& v, std::string_view& rest) {

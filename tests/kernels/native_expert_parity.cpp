@@ -16,8 +16,8 @@
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
 #include "lamina/kernels/cpu/iq_avx512.hpp"
-#include "lamina/kernels/cpu/kq_avx2.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
+#include "lamina/kernels/cpu/nvfp4_avx2.hpp"
 #include "lamina/kernels/cpu/tq_cpu.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/quantize_act.hpp"
@@ -78,7 +78,7 @@ int q8_0_tie_fixture(cudaStream_t s) {
     return failures;
 }
 
-// NVFP4 rows of 1 to 8 tokens at once (kq_avx2.cpp's nvfp4_dots, Inkling 2's CPU experts) against ggml-cpu's
+// NVFP4 rows of 1 to 8 tokens at once (nvfp4_avx2.cpp's nvfp4_dots, Inkling 2's CPU experts) against ggml-cpu's
 // vec_dot a token: the same bits.  Random rows quantized by ggml (NVFP4), random Q8_0 activations.
 int nvfp4_mt_fixture() {
 #if LAMINA_X86
@@ -318,7 +318,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             std::vector<float> alt((size_t) NT * H);
             float* altp[NT];
             for (int k = 0; k < NT; ++k) {
-                cpu::act_quant_q8_1(ff[k].data(), (int) FF, a2[k]);
+                cpu::act_quant(ff[k].data(), (int) FF, a2[k]);
                 ap[k] = &a2[k];
                 altp[k] = alt.data() + k * H;
             }
@@ -352,17 +352,25 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         cudaMemcpy(dn, &one, 4, cudaMemcpyHostToDevice);
         cudaMemcpy(ddst, idx, NT * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dtok, idx, NT * 4, cudaMemcpyHostToDevice);
+        // the rotated experts' sign vectors on the device (none: identity signs)
+        auto device_signs = [](const float* host, int64_t width) -> float* {
+            float* d = nullptr;
+            if (host == nullptr) return d;
+            cudaMalloc((void**) &d, (size_t) width * 4);
+            cudaMemcpy(d, host, (size_t) width * 4, cudaMemcpyHostToDevice);
+            return d;
+        };
+        float* d_signs = f.had_d ? device_signs(f.d_signs, FF) : nullptr;
+        float* gu_signs = f.had_gu ? device_signs(f.gu_signs, H) : nullptr;
         auto run = [&](bool contract, std::vector<float>& out) {
             auto L = contract ? lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF, f.gu_act, f.d_act)
                               : lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF);
             L.q5k_fma = f.q5k_fma;
             if (f.had_d) {
                 L.had_block = f.had_block;
-                L.d_signs = lamina::kernels::hadamard_device_signs(f.d_signs, (int) FF);
+                L.d_signs = d_signs;
             }
-            if (f.had_gu)
-                lamina::kernels::hadamard_rows((const float*) dx, (float*) dx, NT, H,
-                                               lamina::kernels::hadamard_device_signs(f.gu_signs, (int) H), s);
+            if (f.had_gu) lamina::kernels::hadamard_rows((const float*) dx, (float*) dx, NT, H, gu_signs, s);
             if (L.gu_act == 15) lamina::kernels::quantize_q8_K((const float*) dx, (uint8_t*) dxq, (int64_t) NT * H, s);
             else lamina::kernels::quantize_q8_1_rows((const float*) dx, NT, H, dxq, s);
             const int64_t xstride = L.gu_act == 15 ? (H / 256) * 292 : (H / 32) * 36;
@@ -466,6 +474,8 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         cudaFree(dn);
         cudaFree(ddst);
         cudaFree(dtok);
+        cudaFree(d_signs);
+        cudaFree(gu_signs);
     }
     const double ec = rel(got_c, ref), eg = rel(got_g, ref), ecg = rel(got_c, got_g);
     const bool ok = ec < 3e-2 && eg < 3e-2 && std::isfinite(ec) && std::isfinite(eg);

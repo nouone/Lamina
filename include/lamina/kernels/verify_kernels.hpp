@@ -4,9 +4,8 @@
 // The GDN recurrence is the one piece of state that cannot simply be overwritten by the next window, so its
 // kernels come in two halves:
 //
-//   * the verify half reads the conv history and the recurrent state, runs all T tokens in order (bitwise the
-//     single-token kernels' arithmetic per token) and writes ONLY the per-token outputs - the state is left
-//     untouched;
+//   * the verify half reads the conv history and the recurrent state, runs all T tokens in order (each token bitwise
+//     a one-token window's) and writes ONLY the per-token outputs - the state is left untouched;
 //   * the commit half, launched once acceptance is known, replays the first `n_keep` tokens from the inputs the
 //     verify half stored and writes the state.  Rejected tokens therefore never touch the state and there is no
 //     snapshot of the 113 MB recurrent state to keep.
@@ -18,26 +17,57 @@
 
 #include <cstdint>
 
+#if defined(__CUDACC__)
+#define LAMINA_PLAN_HD __host__ __device__
+#else
+#define LAMINA_PLAN_HD
+#endif
+
 namespace lamina::kernels {
 
 inline constexpr int kVerifyMaxT = kMmvqMaxCols;
 
-/// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
-/// `history` is NOT written, but with `commit` (one token): it then keeps the token, as gdn_conv_commit.  Bitwise
-/// `fused_gdn_conv_l2` per token.  Up to 65535 tokens (the prompt path runs a whole chunk through it).
+/// A verify window's plan block (one a token group) for `cap` entries (the window's T x k), its fields' offsets in
+/// int32 words: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1),
+/// the u64 arrays 8-byte aligned.  The main GPU's hits (the router's plan, verify_hit_plan) fill counts [groups,
+/// entries], start, dst, tok and ptr; the pool's PCIe share (core::GpuPlanSink) counts [-, entries, groups], dst, tok,
+/// ptr2 and start2.
+struct PlanLayout {
+    int64_t cap;
+    LAMINA_PLAN_HD constexpr int64_t start() const { return 4; }
+    LAMINA_PLAN_HD constexpr int64_t dst() const { return start() + cap + 1; }
+    LAMINA_PLAN_HD constexpr int64_t tok() const { return dst() + cap; }
+    LAMINA_PLAN_HD constexpr int64_t ptr() const { return (tok() + cap + 1) & ~1ll; }
+    LAMINA_PLAN_HD constexpr int64_t ptr2() const { return ptr() + 2 * cap; }
+    LAMINA_PLAN_HD constexpr int64_t start2() const { return ptr() + 4 * cap; }
+    /// The block's words (an even count)
+    LAMINA_PLAN_HD constexpr int64_t words() const { return (start2() + cap + 1 + 2) & ~1ll; }
+};
+
+/// For token t of T: the 4-tap conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
+/// The history [channel][3], oldest first; conv_w [channel][4] (ggml's ne = [4, channels]), tap 0 on the oldest entry;
+/// the norm x / sqrt(sum(x^2) + eps) over each of the first qk_heads 128-channel heads (q then k).  `history` is NOT
+/// written, but with `commit` (one token): it then keeps the token, as gdn_conv_commit.  Token t bitwise a one-token
+/// window's after tokens < t were kept.  Up to 65535 tokens (the prompt path runs a whole chunk through it).
 void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin = 0, bool commit = false);
 /// history <- the last 3 entries of [history | qkv_0 .. qkv_{n-1}], n = *n_keep (0 leaves it as it was).
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);
-/// alpha/beta for T columns of x (T, n_embd): gate (T, h_v), beta (T, h_v).  Bitwise `fused_gdn_ab` per column.
+/// alpha and beta for T columns of x (T, n_embd), w_alpha and w_beta (h_v, n_embd) BF16: gate (T, h_v) =
+/// softplus(w_alpha x + dt) * ssm_a, beta (T, h_v) = sigmoid(w_beta x).  A warp a row; each column bitwise a one-column
+/// launch's.
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream);
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
-/// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
+/// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Each token's y and the state after it
+/// bitwise a one-token commit's in turn, and fused_gdn_seq's with the sigmoid gate (Flash-Next's).
+/// With `y_q8_1` the output tokens' y rows also as native_quantize_q8_1 writes them (token t_out_begin + c in column
+/// c), with 2+ of them and `y_il` their interleaved copy (native_quantize_q8_1_il's).
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin = 0);
+                         const int32_t* n_keep, void* stream, int t_out_begin = 0, void* y_q8_1 = nullptr,
+                         void* y_il = nullptr);
 /// The commit's replay: the state after the first *n_keep of n_tok tokens, no outputs.  Bitwise gdn_step_norm_multi's
 /// state.
 void gdn_step_commit(float* state, const float* h, int conv_channels, const float* gate, const float* beta, int h_k,
@@ -75,10 +105,9 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 /// The main GPU's share of a verify window's layer, decided on the device: the entries of `ids` (n = tokens * k,
 /// n <= 128) whose expert its VRAM tier holds (`res[e]` = slot, else < 0; `slot_ptr[slot]` = the slot's address).  One
 /// group per distinct resident expert, in the order of their first entries, its entries in routing order; written in
-/// the plan block's layout (`Verifier`): counts [groups, entries, 0, 0] | start (cap + 1) | dst (cap) | tok (cap) |
-/// ptr (cap u64, at int32 offset `ptr_off`).
+/// PlanLayout{cap}'s fields: counts [groups, entries, 0, 0], start, dst, tok and ptr.
 void verify_hit_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_expert,
-                     const unsigned long long* slot_ptr, int32_t* plan, int64_t cap, int64_t ptr_off, void* stream);
+                     const unsigned long long* slot_ptr, int32_t* plan, int64_t cap, void* stream);
 
 // ---- the MTP draft layer (src/core/mtp.cpp)
 /// R[t][c][:] = h[t][c][:] + e[t][:]  (the embedding branch added to every stream).

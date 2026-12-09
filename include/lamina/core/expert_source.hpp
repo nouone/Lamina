@@ -1,35 +1,38 @@
 // include/lamina/core/expert_source.hpp - the expert pool's adapter to the host loop.
 //
-// `session_loop` publishes, per layer, the NORMED activation `x_f`, the ten routed expert ids and their router
-// weights, and expects `k x n_embd` floats back.  This is the piece that turns those four things into an
-// `ExpertPool::run` call.  Nothing here is clever, and that is the point: the pool, the kernel and the loop are
-// each already verified, so this file has exactly one job - get the CONTRACT between them right.
+// The verify window's ring hands the pool, per layer and token group, the NORMED activation rows `x_f`, each token's k
+// routed expert ids and their router weights, and takes `n_tok * k` rows of n_embd back.  This is the piece that turns
+// those into the pool's native runs.  Nothing here is clever, and that is the point: the pool, the kernel and the
+// window are each verified, so this file has exactly one job - get the CONTRACT between them right.
 //
 // THE CONTRACT, and each clause is a way to be wrong:
 //
 //   1. **`x_f` IS THE SAME PINNED BUFFER EVERY LAYER.**  Its ADDRESS never changes, so the `ActQ` cannot be
-//      cached by pointer - a cache keyed on `x_f` would quantize layer 0 and reuse it for all 47 remaining
-//      layers, which is a finite, plausible, completely wrong token.  There is no cache here at all: the
-//      conversion is one 2560-element pass against a 0.3 ms/layer budget, and a correct answer is worth more
-//      than the microseconds.
-//   2. **THE POOL DOES NOT APPLY THE ROUTER WEIGHT.**  `moe_combine` (`src/core/layer.cpp:479`) sums
-//      `w[i] * parts[i]` on the device.  `ExpertJob::weight` is a diagnostic field; setting it here would
-//      apply the weight twice, which is invisible in a single layer and compounds over 48.
-//   3. **THE KERNEL'S GEOMETRY IS FIXED BY THE ARTIFACT** (`H = 2560`, `FF = 640`, `BLOB = 1,382,400`).  A
-//      different `n_embd` or a different expert width is REFUSED rather than mis-indexed, because the blob's
-//      internal offsets are compile-time constants and reading a 640-wide expert as a 2560-wide one walks off
-//      the end into the next expert's bytes without faulting.
+//      cached by pointer - a cache keyed on `x_f` would quantize layer 0 and reuse it for every later layer, which
+//      is a finite, plausible, completely wrong token.  There is no cache here at all: the conversion is one pass
+//      over a row, and a correct answer is worth more than the microseconds.
+//   2. **THE POOL DOES NOT APPLY THE ROUTER WEIGHT.**  The combine (`native_moe_gather_combine`) sums
+//      `w[i] * parts[i]` on the device.  Applying it here as well would apply the weight twice, which is
+//      invisible in a single layer and compounds over the layers.
+//   3. **EACH LAYER'S BLOBS ARE ITS LAYOUT'S** (`ExpertLayout`, read from the pack): formats, widths and blob size,
+//      and a model whose expert tensors do not match them is REFUSED rather than mis-indexed - a blob read with
+//      another layer's sizes walks into the next expert's bytes without faulting.
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
+#include "lamina/platform/slice_read.hpp"
 
 #include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+namespace lamina::platform {
+class MadeGate;
+}
 
 namespace lamina::core {
 
@@ -44,11 +47,9 @@ class ExpertSource {
 public:
     virtual ~ExpertSource() = default;
 
-    /// The 1,382,400-byte blob for `(layer, expert)`, or nullptr if it cannot be produced.
-    ///
-    /// The pointer only has to stay valid until the next `blob()` call: with `h = 0` every expert is computed
-    /// immediately and nothing is retained.  A CACHING source must return pointers into the cache, not into a
-    /// reused staging buffer - otherwise the pool would read the next expert's bytes while computing this one.
+    /// The blob (layout().blob_bytes(layer) bytes) for `(layer, expert)`, or nullptr if it cannot be produced.  Callers
+    /// hold many at once (a window's jobs, a cache's fills): it stays valid while the source is open, until the source
+    /// moves its blobs (ArenaExpertSource's placement: before generation and between requests, nothing reading them).
     virtual const uint8_t* blob(int64_t layer, int64_t expert) = 0;
 
     /// The experts' layout: each layer's formats and blob bytes (the model's, as its run read them from the pack).
@@ -64,13 +65,6 @@ public:
         return false;
     }
 
-    /// Called once before the first expert of a layer.  A source that reads from disk wants to start the read
-    /// here so it overlaps the quantisation, and a prefetching one wants the ids.
-    virtual void begin_layer(int64_t layer, const int32_t* ids, int64_t k) {
-        (void) layer;
-        (void) ids;
-        (void) k;
-    }
     /// The DEVICE address of a pinned, mapped blob (the GPU can read it over PCIe), or null.
     virtual const uint8_t* device_alias(int64_t layer, int64_t expert) const {
         (void) layer;
@@ -90,11 +84,21 @@ public:
     }
 };
 
+/// How a PCIe group reaches the main GPU (--pcie-mode): the copy engine stages it (DMA: `GpuPlanSink::fetch`), the
+/// grouped kernel reads the mapped arena directly, or a copy kernel stages it inside the window's graph.
+enum class PcieMode : int { Dma, Direct, Kernel };
+
+/// `ExpertDispatch::pcie_num`'s unit: 1 / (1 << kPcieShareBits) of a layer's distinct missed experts
+constexpr int kPcieShareBits = 8;
+constexpr int kPcieShareOne = 1 << kPcieShareBits;
+
 /// The PCIe share of a verify window's layer - missed experts the main GPU reads over PCIe - written by
 /// the pool (mapped host memory) right after the ring and published before the CPU starts its own share.  (The
 /// experts in its VRAM tier the window decides itself, from the residency the pool reads too.)  Groups of entries
 /// that share a blob: `ptr2[q]` is staging slot q (DMA) or the arena's device alias, its entries dst/tok
 /// [start2[q], start2[q + 1]).  counts[1] = entries, counts[2] = groups.
+/// The GPU tiers' list's header (GpuPlanSink::gpu2_list): the entries' count, then each tier's end
+constexpr int kTierListHeader = 1 + kMaxGpuTiers;
 struct GpuPlanSink {
     int32_t* counts = nullptr;
     int32_t* dst = nullptr;               ///< cap: the entry's row of parts (token * k + j)
@@ -110,16 +114,12 @@ struct GpuPlanSink {
     /// Starts the DMA copies of `n` host blobs (pinned) into staging slots 0..n-1 and signals the GPU when they land.
     void (*fetch)(void* ctx, const uint8_t* const* src, int n, size_t bytes) = nullptr;
     void* ctx = nullptr;
-    /// How a PCIe group reaches the GPU.  0 = the copy engine stages it (DMA, `fetch`); 1 = the grouped
-    /// kernel reads the mapped arena directly; 2 = a copy kernel stages it inside the graph.  For 1 and 2 `ptr2`
-    /// holds the arena's device alias.
-    int pcie_mode = 0;
-    /// The GPU reads only the rows it did not compute, so the pool leaves the GPU's rows of `out` unwritten.
-    bool host_rows_only = false;
+    /// How a PCIe group reaches the GPU: but by DMA (`fetch`), `ptr2` holds the arena's device alias.
+    PcieMode pcie_mode = PcieMode::Dma;
     /// The GPU tiers' shares of this token group (mapped; null without a tier): their entries, tier by tier,
-    /// [n, end of tier 0's, of tier 1's, of tier 2's, entries], and per tier the flag its graph raises to `ring` once
-    /// its rows are in `out`, which the main GPU waits for.  The pool raises a tier's flag itself when that tier takes
-    /// no share, and sets its `tier_ring` to `ring` once the flag is raised or a share is submitted.
+    /// [n, each tier's end (kTierListHeader words so far), entries], and per tier the flag its graph raises to `ring`
+    /// once its rows are in `out`, which the main GPU waits for.  The pool raises a tier's flag itself when that tier
+    /// takes no share, and sets its `tier_ring` to `ring` once the flag is raised or a share is submitted.
     int32_t* gpu2_list = nullptr;
     uint32_t* tier_flag[kMaxGpuTiers] = {};
     uint32_t ring = 0, tier_ring[kMaxGpuTiers] = {};
@@ -149,26 +149,31 @@ struct ExpertDispatch {
     ExpertSource* src = nullptr;
     int64_t n_expert = lamina::kernels::cpu::NE;
 
-    /// Counters, for the driver to report rather than for control flow.
-    int64_t layers = 0;
-    int64_t experts = 0;
-    int64_t missing = 0;
+    /// The layer being dispatched (the window's ring sets it before each call).
+    int64_t layer = 0;
 
-    /// The verify windows' routed experts a GPU held and those none held (the stats line).
+    /// The verify windows' routed (token, expert) entries the main GPU's VRAM held, and those it read over PCIe (its
+    /// share of the misses, below); the tiers' and the CPU's are tier_entries and multi_entries: every routed entry
+    /// is one of the four (vram_entries, routed_entries).
     int64_t cache_hits = 0;
-    int64_t cache_refused = 0;
+    int64_t pcie_entries = 0;
+    /// The routed entries a GPU's VRAM held (the main GPU's cache, the tiers'): the hits a request's DONE counts
+    int64_t vram_entries() const { return cache_hits + tier_entries; }
+    /// Every routed entry: the VRAM's, the PCIe share's and the CPU's (a request's lookups)
+    int64_t routed_entries() const { return vram_entries() + pcie_entries + multi_entries; }
     /// The residency table (`n_layers x n_expert`, slot or -1): the host's copy of what the device hit path reads
     /// (`Verifier::residency`).  The pool leaves a resident expert's rows to the GPU.
     const int32_t* host_res = nullptr;
-    /// The verify window: one quantized activation per token, the multi-token jobs, and the expert ->
-    /// job map (reset after every layer).
+    /// The verify window: one quantized activation per token, the multi-token jobs, and each expert's last entry
+    /// while a layer's entries are grouped by expert (-1 between layers).
     std::vector<lamina::kernels::cpu::ActQ> act_multi;
     /// A native pack's per-token activations (MAXT x kNativeActBytes).
     std::vector<uint8_t> nact_multi;
     std::vector<lamina::kernels::cpu::ExpertJobMulti> jobs_multi;
-    std::vector<int16_t> job_of;
-    /// The verify window's PCIe share; `pcie_num`/256 of each layer's distinct missed experts (the last
-    /// ones in routing order) are read by the GPU over PCIe.
+    std::vector<int16_t> last_of;
+    /// The verify window's plan (required: a window without one is refused), its PCIe share: `pcie_num` /
+    /// kPcieShareOne of each layer's distinct missed experts (the last ones in routing order) read by the GPU over
+    /// PCIe.
     GpuPlanSink* plan = nullptr;
     int pcie_num = 0;
     int64_t pcie_experts = 0;                                   ///< distinct experts the GPU read
@@ -200,17 +205,16 @@ struct ExpertDispatch {
     int n_tiers = 0;
     int64_t tier_entries = 0;      ///< routed entries the tiers served, all of them
     int64_t tier_skipped = 0;      ///< layers the CPU took the tiers' shares of (it was quicker)
-    bool tier_used = false;        ///< this layer's decision
     uint64_t tier_min_bytes = 0;   ///< a layer's miss bytes from which the tiers take their shares
     std::string tier_err;          ///< `fail` points here when a tier's GPU failed
-    /// Set when `dispatch` could not produce an answer.  The loop itself has no error channel, so this is
-    /// where a source failure surfaces: the driver checks it after `session_loop` returns rather than the
-    /// engine computing from a half-filled `parts`.
+    /// Set when the dispatch could not produce an answer.  The window's ring has no error channel, so this is
+    /// where a source failure surfaces: the driver checks it after the window rather than the engine computing
+    /// from a half-filled `out`.
     ///
     /// **`failed` LATCHES AND `fail` IS ONLY THE MESSAGE.**  Clearing the message must not re-arm the adapter:
-    /// a session that failed at layer 5 has already fed `moe_combine` whatever `parts` held, so every layer
-    /// after it is built on a hole - and resuming into a plausible-looking token is the exact outcome this
-    /// whole mechanism exists to prevent.  `failed` is what the short-circuit reads.
+    /// a window that failed at layer 5 has already fed the combine whatever `out` held, so every layer after it
+    /// is built on a hole - and resuming into a plausible-looking token is the exact outcome this whole
+    /// mechanism exists to prevent.  `failed` is what the short-circuit reads.
     bool failed = false;
     const char* fail = nullptr;
     int64_t fail_layer = -1;
@@ -219,7 +223,7 @@ struct ExpertDispatch {
 
 /// The pool for a verify window of `n_tok` tokens.  `x_f` is (n_tok, n_embd), `ids` (n_tok, k) and
 /// `out` (n_tok * k, n_embd).  Each distinct missed expert is computed once for all the tokens routed to it;
-/// resident experts' rows are the main GPU's (zeroed, or left unwritten with `GpuPlanSink::host_rows_only`), and each
+/// resident experts' rows are the main GPU's (left unwritten: it reads its own from VRAM), and each
 /// GPU tier writes its share's rows itself, after this returns (`GpuPlanSink::tier_flag`).
 void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32_t* ids, int64_t n_tok, int64_t k,
                                 float* out);
@@ -260,14 +264,13 @@ public:
     /// one from the model for the GPU that keeps it.
     void set_vram_only(std::vector<uint8_t> mask) { vram_only_ = std::move(mask); }
     /// Before open(), --no-file-cache: the experts read from the GGUF past the OS file cache (Windows: unbuffered
-    /// reads; Linux: the pages read dropped from the page cache), which then keeps no second copy of them.  Where
-    /// the RAM holds the arena and the cached file together, the cache settles on pages the later starts' arenas
-    /// would have had (on this PC the faster ones).  Each start reads the experts from the drive.
+    /// reads; Linux: the pages read dropped from the page cache), read_file_blob's too, which then keeps no second
+    /// copy of them.  Where the RAM holds the arena and the cached file together, the cache settles on pages the
+    /// later starts' arenas would have had (on this PC the faster ones).  Each start reads the experts from the drive.
     void set_uncached(bool on) { uncached_ = on; }
     void close();
 
     bool mapped() const { return !layer_base_.empty(); }
-    int64_t blobs() const { return blobs_; }
     const uint8_t* blob(int64_t layer, int64_t expert) override;
     int64_t reads() const override { return reads_.load(std::memory_order_relaxed); }
     bool pinned(int64_t layer, int64_t expert) const override;
@@ -278,8 +281,14 @@ public:
     bool in_ram(int64_t layer, int64_t expert) const override {
         return idx_.empty() || idx_[(size_t) (layer * n_expert_ + expert)] >= 0;
     }
-    /// One expert's blob read from the model into `dst` (blob_bytes(layer) bytes; any expert, thread-safe).
+    /// One expert's blob read from the model into `dst` (blob_bytes(layer) bytes; any expert, thread-safe): a read a
+    /// role from the model's shards, a handle each reading thread holds until release_files.
     bool read_file_blob(int64_t layer, int64_t expert, uint8_t* dst, std::string& err) const;
+    /// read_file_blob's handles closed once the start's reads are done (a later read opens them again): under Windows
+    /// a cached handle held on a shard slowed the PLE table's unbuffered reads in it, IQ3_S's verify windows by 2.6 ms.
+    void release_files() {
+        for (lamina::platform::FileAt& f : files_) f.release();
+    }
     /// The bytes the arena left out (set_vram_only).
     uint64_t vram_only_bytes() const { return vram_only_bytes_; }
     /// --arena-place (off by default: for RAM whose regions read at different rates, as unpaired DIMMs make):
@@ -288,7 +297,8 @@ public:
     /// pinned layer: the GPU-resident ones the hottest first (the last to move to the CPU as the tiers adapt), the
     /// others the coldest first.  `rank` and `on_gpu` per (layer, expert): the profile's rank (lower: routed more),
     /// whether it stays on a GPU.  Before generation (nothing may read the arena meanwhile).  `line`: what it found
-    /// and did, for the startup print; false: LAMINA_LOAD_VERIFY found a moved blob unlike the model's.
+    /// and did, for the startup print; false: LAMINA_LOAD_VERIFY found a moved blob unlike the model's, or could not
+    /// read one.
     bool place(const std::vector<int32_t>& rank, const std::vector<uint8_t>& on_gpu, std::string& line);
     /// Between requests, after place(): the swaps for `rank` and `on_gpu` as they are now, on the places it timed
     /// (none with LAMINA_ARENA_PLACE_DRY), the CPU's hottest experts' first; returns how many.  replace_some() makes
@@ -302,6 +312,22 @@ public:
     double load_gib_per_second() const { return gib_per_s_; }
 
 private:
+    // open()'s steps, its state between them (expert_source.cpp)
+    struct OpenState;
+    bool index_kept(OpenState& st, std::string& err);
+    void map_anonymous(OpenState& st);
+    void place_blocks(OpenState& st, lamina::platform::MadeGate& gate);
+    void place_tail(OpenState& st, int64_t first);
+    void load_layers(OpenState& st, int threads);
+    bool settle(OpenState& st, std::string& err);
+    void settle_anonymous(OpenState& st);
+    bool verify_loaded(const OpenState& st, std::string& err);
+    /// LAMINA_LOAD_VERIFY=1: the arena's blobs read again from the model and compared, after the load and each move
+    /// (a test)
+    static bool load_verify();
+    void compose_note(const OpenState& st);
+    bool open_files(const OpenState& st, std::string& err);
+
     const lamina::kernels::cpu::ExpertLayout* lay_ = nullptr;   ///< set_layout's
     std::vector<uint8_t*> layer_base_;        ///< each layer's experts: a pinned block, or a part of `tail_`
     std::vector<const uint8_t*> layer_dev_;   ///< the device alias of each pinned layer (null for the others)
@@ -318,7 +344,6 @@ private:
     uint8_t* anon_lock_ = nullptr;
     uint64_t anon_lock_bytes_ = 0;
     int64_t pinned_layers_ = 0;   ///< layers [0, pinned_layers_) are page-locked and mapped
-    int64_t blobs_ = 0;
     int64_t n_expert_ = 0;
     std::atomic<int64_t> reads_{0};   ///< (a counter only; two threads can read blobs at once)
     std::string note_;
@@ -343,11 +368,18 @@ private:
     int64_t place_block(size_t q) const;
     uint8_t* place_addr(size_t q) const;
     void note_swap(size_t q1, size_t q2);
+    // place()'s steps (arena_place.cpp)
+    size_t index_places();
+    int64_t cpu_places(const std::vector<uint8_t>& on_gpu, bool slow_only) const;
+    void swap_places(size_t q1, size_t q2, uint8_t* tmp);
+    uint64_t swap_now(const std::vector<std::pair<size_t, size_t>>& swaps);
+    bool swap_verified(size_t q1, size_t q2, uint8_t* buf, std::string& why);
+    bool verify_swaps(const std::vector<std::pair<size_t, size_t>>& swaps, std::string& line);
     std::vector<std::pair<size_t, size_t>> plan_swaps(const std::vector<int32_t>& rank,
                                                       const std::vector<uint8_t>& on_gpu) const;
     uint64_t vram_only_bytes_ = 0;
     std::vector<std::pair<size_t, uint64_t>> spans_;   ///< per (layer, role): its shard and the tensor's offset
-    std::vector<int> fds_;                             ///< the shards, open for read_file_blob
+    std::vector<lamina::platform::FileAt> files_;      ///< the shards, read by read_file_blob
 };
 
 }   // namespace lamina::core

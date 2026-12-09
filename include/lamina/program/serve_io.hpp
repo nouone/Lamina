@@ -65,20 +65,32 @@ void serve_vprint(const char* fmt, va_list ap);
 void serve_warn(bool serving, const std::string& text);
 
 /// The serve loop's input.  A thread of its own reads the lines (serve_io()'s, a line's CR dropped), so a STOP line
-/// reaches a request that is still running: it sets `stop` at once (a request clears it as it starts and looks at it
-/// between its steps), and every other line is queued for the loop.  Out of the process and with `console_quit` (a
-/// loop with exit work), Ctrl+C in the console stands for a QUIT ahead of every line queued, `stop` set too; in-process
+/// reaches a request that is still running: it sets `stop` at once (a request looks at it between its steps), and
+/// every other line is queued for the loop with the count of STOP lines read before it.  A request's start clears
+/// `stop` unless a STOP came after its line (start_request): one before the line, between requests, is stale; one
+/// after it is the request's, though read before the loop took the line.  Out of the process and with `console_quit`
+/// (a loop with exit work), Ctrl+C in the console stands for a QUIT ahead of every line queued, a STOP too; in-process
 /// the host handles it.  At its end the input is ended and the reader joined in-process; stdin's reader ends with the
 /// process.
 class ServeInput {
+public:
+    /// A queued line and the STOP lines read before it
+    struct Line {
+        std::string text;
+        uint64_t stops = 0;
+    };
+
+private:
     struct Queue {
         std::mutex mu;
         std::condition_variable cv;
-        std::deque<std::string> lines;
+        std::deque<Line> lines;
         bool eof = false;
+        uint64_t stops = 0;   // the STOP lines read (and Ctrl+C's)
         std::atomic<bool> stop{false};
     };
     std::shared_ptr<Queue> q_;   // the reader's too: a reader left to the process's end reads no freed memory
+    uint64_t taken_stops_ = 0;   // the STOPs read before the line next() or poll() gave last
 
 public:
     explicit ServeInput(bool console_quit);
@@ -87,9 +99,13 @@ public:
     ServeInput& operator=(const ServeInput&) = delete;
 
     std::atomic<bool>& stop;   ///< set by a STOP line (and a Ctrl+C)
+    /// A request's start, on the line next() or poll() gave last: `stop` cleared unless a STOP came after that line
+    void start_request();
 
     /// The next line, waited for; false once the input has ended with no line queued
     bool next(std::string& line);
+    /// The same, `idle`'s steps run first while no line is queued (each returns whether work is left)
+    bool next(std::string& line, const std::function<bool()>& idle);
     /// The next line where one is queued, else false at once
     bool poll(std::string& line);
     /// Whether a line is queued or the input has ended
@@ -102,7 +118,7 @@ public:
     /// The queue under its lock (`eof`: the input has ended), for a loop that takes lines out of turn; `wait_for` waits
     /// there up to `d` for the reader's next line, the lock let go meanwhile
     struct Held {
-        std::deque<std::string>& lines;
+        std::deque<Line>& lines;
         const bool& eof;
         std::unique_lock<std::mutex>& lk;
         std::condition_variable& cv;
@@ -162,16 +178,17 @@ struct GenRequest {
     long long max_new = 0;
     Sampling smp;
     std::vector<uint64_t> img_keys;   ///< img_keys=<hex>,..: each picture's key from the server, in prompt order
-    std::string emb;                  ///< GENI: the file of the pictures' rows (the image encoder's)
+    std::vector<int32_t> score;   ///< score=<id>:<id>..: an `LP` line of these ids after the prompt (print_logprobs)
+    std::string emb;              ///< GENI: the file of the pictures' rows (the image encoder's)
     std::vector<int32_t> ids;
 };
 /// The line after GEN / GENI (and BGEN's slot) into `r`: "" or the ERR text.  max_new, then the key=value words up to
-/// the first without '=' (the sampler's keys, img_keys, the others to `own`: the path's own keys, else left), GENI's
-/// file, then the ids (parse_id_list's rule)
+/// the first without '=' (the sampler's keys, img_keys, score, the others to `own`: the path's own keys, else left),
+/// GENI's file, then the ids (parse_id_list's rule)
 std::string parse_gen(const char* p, bool geni, GenRequest& r,
                       const std::function<void(const std::string& key, const char* value)>& own = nullptr);
-/// The request's ids inside the vocabulary, and its prompt with max_new inside `room` tokens of context (the room
-/// left, not the sum, which overflows for a huge max_new): "" or the ERR text
+/// The request's ids and its logit_bias inside the vocabulary (bias_problem), and its prompt with max_new inside `room`
+/// tokens of context (the room left, not the sum, which overflows for a huge max_new): "" or the ERR text
 std::string gen_fits(const GenRequest& r, int64_t n_vocab, int64_t room);
 
 /// Generate mode's inputs (--tokens, --force, --n): the prompt's and the forced continuation's ids (parse_id_list's
@@ -184,6 +201,10 @@ std::string gen_inputs(const std::string& tokens, const std::string& force, int6
 std::string read_tokens_file(const std::string& path, std::string& text);
 /// Generate mode's answer: "gen: <id> <id> ..." on the serve output (stdout)
 void print_gen(const std::vector<int32_t>& gen);
+/// score='s answer, before the request's first `T`: "LP <id>:<log-probability> ..." of the ids in `row`, the logits
+/// right after the prompt (each logit less the log-sum-exp of the row's finite ones; -inf for an id outside it or a
+/// non-finite logit), or "LP" alone where the row could not be read (null): the request fails, the engine goes on
+void print_logprobs(const std::vector<int32_t>& ids, const float* row, int64_t n_vocab);
 
 /// Why an answer ends after the token just out, every path's rule: the end-of-text token ("stop"), a stop the client
 /// asked for ("cancel", where the length is reached too), the request's max_new or the context ("length"); null: it
@@ -194,7 +215,8 @@ inline const char* finish_of(bool eos, bool stopped, bool at_length) {
 
 /// A request's DONE line, the server's fields in their order (parse_done): the tokens generated, the prompt's tokens,
 /// its and the answer's milliseconds, the finish word, the drafts accepted and offered, the prompt's tokens reused, the
-/// expert caches' hits and lookups, three of upstream's (0), the prompt's tokens read, one more (0).
+/// expert caches' hits and lookups (every routed entry), three of upstream's (0), the prompt's tokens read, the
+/// lookups the GPU read over PCIe.
 struct DoneLine {
     long long produced = 0;
     size_t prompt = 0;
@@ -202,7 +224,7 @@ struct DoneLine {
     const char* finish = proto::kFinishLength;
     long long accepted = 0, offered = 0;
     size_t reused = 0;
-    long long hits = 0, lookups = 0, read = 0;
+    long long hits = 0, lookups = 0, read = 0, offloaded = 0;
 };
 void print_done(const DoneLine& d);
 /// A request's line on stderr, the one the tools that follow a server's log read: "lamina serve: N prompt tokens (R

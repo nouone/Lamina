@@ -236,24 +236,11 @@ void Engine::rates() {
     const int N = (int) g.n_embd;
     cpu_job_ms.assign(m->layers.size(), 0.12f);
     cpu_row_ms.assign(m->layers.size(), 0.035f);
-    if (m->arena_bytes >= ((size_t) 64 << 20)) {
-        void* d = nullptr;
-        if (cudaMalloc(&d, (size_t) 64 << 20) == cudaSuccess) {
-            up_ms_mb = 1e9;
-            const auto first = Clock::now();
-            // (the first: the driver's own start; then until three in a row gain nothing - a link at rest takes
-            // its speed up under traffic - for 0.4 s at most)
-            for (int i = 0, flat = 0; i < 64 && flat < 3 && (i < 2 || ms_since(first) < 400.0); ++i) {
-                const auto t0 = Clock::now();
-                CK(cudaMemcpy(d, m->arena, (size_t) 64 << 20, cudaMemcpyHostToDevice));
-                const double v = ms_since(t0) / 64.0;
-                if (i == 0) continue;
-                flat = v < 0.9 * up_ms_mb ? 0 : flat + 1;
-                up_ms_mb = std::min(up_ms_mb, v);
-            }
-            cudaFree(d);
-        }
-        (void) cudaGetLastError();
+    {   // the link's rate as the GPUs' probe saw it (kept for the boot), until the uploads measure their own
+        int dev = 0;
+        CK(cudaGetDevice(&dev));
+        const std::vector<lamina::core::GpuProbe> pr = lamina::core::probe_gpus({dev}, dev);
+        if (!pr.empty() && pr[0].h2d_gbps > 0) up_ms_mb = 1.0 / pr[0].h2d_gbps;   // (GB/s: MB a ms)
     }
     std::vector<float> x((size_t) kMaxT * N), out((size_t) 8 * kMaxT * N);
     std::mt19937 rng(1);
@@ -282,7 +269,7 @@ void Engine::rates() {
                 jobs.push_back(j);
             }
             const auto t0 = Clock::now();
-            pool->run_split_multi_native(L.fmt, jobs.data(), 8);
+            pool->run_native(L.fmt, jobs.data(), 8);
             ms[pass & 1] = std::min(ms[pass & 1], ms_since(t0) / 8.0);
         }
         cpu_job_ms[li] = (float) ms[0];
@@ -326,7 +313,7 @@ void Engine::pool_bench() {
                         j.nt = nt;
                         jobs.push_back(j);
                     }
-                    pool->run_split_multi_native(L.fmt, jobs.data(), ne);
+                    pool->run_native(L.fmt, jobs.data(), ne);
                 }
                 const double ms = ms_since(t0) / reps;
                 std::fprintf(
@@ -433,7 +420,7 @@ void Engine::moe_cut(int v, int T) {
         seg_cut(sg);
     }
     moe_host(v, T);
-    if (capturing) CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    if (capturing) capture_begin(st);
 }
 
 int Engine::bell_wait() {
@@ -453,6 +440,7 @@ int Engine::bell_wait() {
             throw Fatal{1};
         }
     }
+    lamina::platform::device_load_fence();   // (the routing, which the GPU wrote before the bell)
     return *bell;
 }
 
@@ -535,7 +523,7 @@ void Engine::moe_host(int v, int T) {
                                  x.xq_d, (int64_t) (N / 32) * kQ8_1Bytes, x.scratch, x.rows_d, x.st);
         CK(cudaEventRecord(x.ev, x.st));
     } else {
-        pool->run_split_multi_native(L.fmt, jobs.data(), (int) jobs.size());
+        pool->run_native(L.fmt, jobs.data(), (int) jobs.size());
     }
     if (xc) CK(cudaStreamWaitEvent(st, xc->ev, 0));
     CK(cudaMemcpyAsync(D.crows, rows_h, (size_t) k * N * 4, cudaMemcpyHostToDevice, st));

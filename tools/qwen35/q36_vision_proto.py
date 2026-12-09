@@ -12,7 +12,7 @@ Start the engine without --drafts-per-step for the cache check: the held tokens 
 its last emitted token, so a prompt that does not repeat them reads from the start (correct, but the check wants the reuse)."""
 from pathlib import Path
 import argparse, os, shlex, sys
-sys.path.insert(0, __file__.rsplit("/", 1)[0] if "/" in __file__ else ".")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from q36_harness import Eng, load_prompts
 
 PAD = 248056

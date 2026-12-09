@@ -123,15 +123,16 @@ keeps the placement the model file has, for native-template compatibility.
 Lamina is under the MIT license ([LICENSE](LICENSE)), as Strata is. Some parts carry their own: `third_party/ggml`
 (MIT, llama.cpp's), the web app's font, [Outfit](https://github.com/Outfitio/Outfit-Fonts) (SIL Open Font License 1.1,
 `src/server/web/fonts/OFL.txt`), froggeric's chat template (Apache-2.0, unmodified,
-`data/chat-template-froggeric-v22.5.LICENSE`), and what lamina takes from llama.cpp's checkout (its Jinja engine,
-cpp-httplib, nlohmann/json, stb_image: MIT). It builds on:
+`data/chat-template-froggeric-v22.5.LICENSE`), llama.cpp's Jinja engine (`src/server/vendor`, MIT) and the libraries in
+`third_party` (cpp-httplib, nlohmann/json, gguf-py: MIT; stb_image: public domain or MIT; libwebp: BSD-3-Clause). It
+builds on:
 
 - [Strata](https://github.com/Niko1221/Strata) by Niko1221 and its contributors: the engine Lamina grew from, with ideas
   Strata took from [Splash](https://github.com/incoai/splash), [ninfer](https://github.com/Neroued/ninfer) and
   [HyperQwen](https://github.com/syv-ai/HyperQwen).
-- [llama.cpp and ggml](https://github.com/ggml-org/llama.cpp) (MIT): the CPU and CUDA kernels it shares, the prompt
-  path's matrix products, the image encoder's tensor library and the arithmetic it follows (llama.cpp's multimodal
-  library), the GGUF tools. The build downloads it at a pinned commit.
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) and [ggml](https://github.com/ggml-org/ggml) (MIT): the CPU and
+  CUDA kernels it shares, the prompt path's matrix products, the image encoder's tensor library and the arithmetic it
+  follows (llama.cpp's multimodal library), the GGUF tools. The build downloads ggml at a pinned commit.
 - The models: [Qwen](https://huggingface.co/Qwen)'s, under their licenses, in the quantizations of
   [ISTA-DASLab](https://huggingface.co/ISTA-DASLab) and [unsloth](https://huggingface.co/unsloth).
 - The draft layer, [eddoursul/Lamina-Qwen3.8-Flash-Next-MTP](https://huggingface.co/eddoursul/Lamina-Qwen3.8-Flash-Next-MTP):

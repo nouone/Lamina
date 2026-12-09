@@ -1,7 +1,7 @@
-// include/lamina/kernels/dp4a.hpp - the byte-wise dot product and the spin pause the kernels share.
+// include/lamina/kernels/dp4a.hpp - the byte-wise dot product the kernels share.
 //
 // `LAMINA_DP4A` is `__dp4a` (the i-quant kernels are transcribed from llama.cpp's vecdotq.cuh, whose operands are
-// the same sites: signed bytes accumulated in int32).  `lamina_spin_pause` paces single-thread doorbell waits.
+// the same sites: signed bytes accumulated in int32).
 #pragma once
 
 #include <cstdint>
@@ -15,7 +15,3 @@
 __device__ __forceinline__ int lamina_q6_quants(const int lo, const int hi) {
     return (int) (((unsigned) lo + (unsigned) hi + 0x60606060u) ^ 0x80808080u);
 }
-
-/// Yield the thread while a doorbell flag is being polled.  The length of the pause is a backoff hint, not a
-/// contract.
-__device__ __forceinline__ void lamina_spin_pause() { __nanosleep(100); }

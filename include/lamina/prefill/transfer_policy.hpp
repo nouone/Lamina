@@ -31,18 +31,17 @@ struct TransferPolicy {
     }
 };
 
-/// A run with full sub-chunks calibrates the dense window: 2,048 tokens, or the card's whole chunk where its chunk is
-/// smaller (`full`; a chunk halved to fit a small card would else keep the bootstrap, an RTX 3090's figure, for good).
-/// Selection is frozen until the next buffer binding.
+/// A run with full sub-chunks calibrates the dense window: `full` tokens, a sub-chunk's, or the card's whole chunk
+/// where its chunk is smaller (a chunk halved to fit a small card would else keep the bootstrap, an RTX 3090's figure,
+/// for good). Selection is frozen until the next buffer binding.
 class TransferWindow {
 public:
     // Bootstrap only: replaced by GPU timestamps, including the server's ordinary warm-up.
     static constexpr double kBootstrapUs = 6.0;
-    static constexpr int64_t kFull = 2048;   // a sub-chunk's tokens
     double us_per_token = kBootstrapUs;
     bool calibrated = false;
-    void observe(double ms, int64_t tokens, int64_t full = kFull) {
-        if (calibrated || tokens < std::max<int64_t>(1, std::min(full, kFull)) || !std::isfinite(ms) || ms <= 0) return;
+    void observe(double ms, int64_t tokens, int64_t full) {
+        if (calibrated || tokens < std::max<int64_t>(1, full) || !std::isfinite(ms) || ms <= 0) return;
         const double us = ms * (1000.0 / (double) tokens);
         if (std::isfinite(us) && us > 0) samples_.push_back(us);
     }

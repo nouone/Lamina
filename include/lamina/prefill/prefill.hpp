@@ -1,16 +1,18 @@
 // include/lamina/prefill/prefill.hpp - batched prompt processing.
 //
-// The prompt's positions [pos0, pos0 + n) are processed in chunks through all 48 layers, leaving the session state
-// (GDN recurrence and conv state, QSA KV pools and indexer, PLE history) where the token path would have left it; the
-// decode loop then continues with the next token.  Per layer: the projections are tensor-core GEMMs (quantized
+// The prompt's positions [pos0, pos0 + n) are processed in chunks through the model's layers, leaving the session
+// state (GDN recurrence and conv state, QSA KV pools and indexer, PLE history) where the token path would have left it;
+// the decode loop then continues with the next token.  Per layer: the projections are tensor-core GEMMs (quantized
 // weights dequantized to FP16 on the fly, BF16 weights as they are) and the recurrences walk the tokens inside one
 // kernel, in sub-chunks of up to 2048 tokens whose buffers are reused; the routed experts then run over the whole
 // chunk (lamina/prefill/experts.hpp), so an expert the cache does not hold is streamed once per chunk.  Long chunks
-// cost little VRAM besides the residual stream (~55 KB a token).
+// cost little VRAM besides the rows a token keeps for the whole chunk: the residual's hc streams of n_embd floats and
+// a few more rows of n_embd (prefill.cpp's `layout`).
 //
 // Requires the native weights (`--native`): every quantized projection must carry its GGUF blocks.
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
 #include "lamina/core/layer.hpp"
@@ -81,12 +83,12 @@ struct SplitOut {
     /// pulls() is written at `landed[k]` in `src`, this stage's rows ([T, hc * n_embd] floats on its GPU `src_dev`),
     /// for the stage after to copy.  `tokens`: the chunk's and the one after it (the draft layer's), alive until the
     /// second stage is done; `run_end`: the chunk ends the run() call (the prompt cache may checkpoint after it).
-    virtual bool out_end(const int64_t* tokens, int64_t T, int64_t pos0, const cudaEvent_t* landed, int64_t piece,
+    virtual bool out_end(const int64_t* tokens, int64_t T, int64_t pos0, const core::Event* landed, int64_t piece,
                          bool run_end, const float* src, int src_dev, std::string& err) = 0;
     /// With pulls(), before this stage writes its rows again: waits on the host until the stage after has queued its
     /// copies of the last chunk's, then `taken` the events at which piece k of them has been read (null: no chunk
     /// went out).  false with `err` where that stage failed.
-    virtual bool out_taken(const cudaEvent_t*& taken, std::string& err) = 0;
+    virtual bool out_taken(const core::Event*& taken, std::string& err) = 0;
 };
 
 class Prefill {
@@ -165,7 +167,7 @@ public:
     void set_pacing(int sections);
     float* residual() const;
     /// A later stage, before each run() of one chunk: piece k of its residual is in `residual()` at ev[k].
-    void set_in_events(const cudaEvent_t* ev, int64_t n);
+    void set_in_events(const core::Event* ev, int64_t n);
     /// A later stage that hands its residual on, before each run() of one chunk: whether that chunk ends the first
     /// stage's run() call, which the stage after it is told in turn (SplitOut::out_end's run_end).
     void set_run_end(bool run_end);
@@ -173,7 +175,7 @@ public:
     /// `gone` the events at which piece k of them had gone out (null before its first chunk) - with a stage after it
     /// that copies them itself (SplitOut::pulls), its copies, once it has queued them (waited for on the host).
     /// false with `err` where that stage failed.
-    bool out_gone(const cudaEvent_t*& gone, std::string& err);
+    bool out_gone(const core::Event*& gone, std::string& err);
     /// The draft layer's weights and cells in place of `draft->prompt_kv()` (the second stage's copies), or null.
     const core::MtpPromptKv* draft_kv = nullptr;
     /// Called after each chunk's last layer (with every layer here) with its final residual rows on the device

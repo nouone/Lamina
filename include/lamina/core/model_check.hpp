@@ -19,6 +19,7 @@ class GgufModel;
 
 namespace lamina::core {
 struct ModelGeometry;
+class PackImage;
 
 /// The engine's options that change which files it takes
 struct FileCheckOptions {
@@ -38,8 +39,10 @@ FileCheckOptions file_check_options(const std::vector<std::string>& args);
 /// the one asked, and an architecture none of them runs is said so.
 std::string model_file_problem(const std::string& path, const FileCheckOptions& o = {});
 
-/// Each path's own part (its load calls it first): Qwen3.8-Flash-Next's from its shards (the PLE table's file too)
-std::string flash_file_problem(const std::vector<std::string>& shards, const FileCheckOptions& o);
+/// Each path's own part (its load calls it first): Qwen3.8-Flash-Next's from its shards (the PLE table's file too),
+/// the pack it builds for the check in *pack where the file passes (the load's)
+std::string flash_file_problem(const std::vector<std::string>& shards, const FileCheckOptions& o,
+                               PackImage* pack = nullptr);
 /// Qwen3.6-35B-A3B's and Qwen3.8-27B's (qwen35moe, qwen35); where it takes the file, its geometry, the experts a
 /// token and the layout's tensors in *g, *top_k and *checked (each optional)
 std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g = nullptr, int64_t* top_k = nullptr,

@@ -98,7 +98,7 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
         return v == nullptr || std::atoi(v) != 0;
     }();
     for (const int d : tier_devs) {
-        lamina::core::DeviceScope ds(d, main_dev);
+        lamina::core::OnDevice ds(d);
         Gpu t;
         t.dev = d;
         CK(cudaGetDeviceProperties(&pr, d));
@@ -129,7 +129,7 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
         gpus.push_back(std::move(t));
     }
     for (Gpu& gp : gpus) {   // the slots' copies: a stream and an issuing thread a GPU
-        lamina::core::DeviceScope ds(gp.dev, main_dev, gp.dev != main_dev);
+        lamina::core::OnDevice ds(gp.dev, gp.dev != main_dev);
         gp.cst = stream_new();
         size_t blob = 0;
         for (const Layer& l : m->layers)
@@ -154,7 +154,7 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
         const bool ok = K::native_expert_supported(l.fmt.gu_type, l.fmt.d_type, g.n_latent, g.n_ff_exp);
         l.held.assign(gpus.size(), SlotSet{});
         for (size_t gi = 0; gi < gpus.size(); ++gi) {
-            lamina::core::DeviceScope ds(gpus[gi].dev, main_dev, gi > 0);
+            lamina::core::OnDevice ds(gpus[gi].dev, gi > 0);
             SlotSet& s = l.held[gi];
             s.slot_of.assign((size_t) g.n_expert, -1);
             s.slot_of_d = dalloc<int32_t>((size_t) g.n_expert);
@@ -186,7 +186,7 @@ void Engine::place_slots(double main_gib, const std::vector<int>& tier_devs) {
         for (const Layer& l : m->layers)
             if (!l.dense) blob += l.fmt.bytes;
         for (Gpu& gp : gpus) {
-            lamina::core::DeviceScope ds(gp.dev, main_dev, gp.dev != main_dev);
+            lamina::core::OnDevice ds(gp.dev, gp.dev != main_dev);
             CK(cudaStreamSynchronize(gp.st));
             const double sec = ms_since(fill0) / 1000.0;
             if (gp.S > 0 && sec > 0.05) gp.h2d_gbps = std::max(1.0, (double) gp.S * (double) blob / sec / 1e9);
@@ -302,11 +302,7 @@ void Engine::place_arena(bool dry) {
         for (const auto& [a, b] : plan) {   // (within a layer)
             Layer& l = m->layers[(size_t) owner[a].first];
             const int32_t ea = owner[a].second, eb = owner[b].second;
-            uint8_t* pa = l.blob[(size_t) ea];
-            uint8_t* pb = l.blob[(size_t) eb];
-            std::memcpy(tmp.data(), pa, l.fmt.bytes);
-            std::memcpy(pa, pb, l.fmt.bytes);
-            std::memcpy(pb, tmp.data(), l.fmt.bytes);
+            lamina::core::swap_blobs(l.blob[(size_t) ea], l.blob[(size_t) eb], l.fmt.bytes, tmp.data());
             std::swap(l.blob[(size_t) ea], l.blob[(size_t) eb]);
             std::swap(owner[a].second, owner[b].second);
             ++swaps;
@@ -329,7 +325,7 @@ void Engine::put_slot(Layer& l, int gi, int k, int32_t e) {
     }
     if (s.slot_expert[(size_t) k] >= 0) s.slot_of[(size_t) s.slot_expert[(size_t) k]] = -1;
     {
-        lamina::core::DeviceScope ds(gpus[(size_t) gi].dev, main_dev, gi > 0);
+        lamina::core::OnDevice ds(gpus[(size_t) gi].dev, gi > 0);
         CK(cudaMemcpyAsync(s.slots + (size_t) k * l.stride, l.blob[(size_t) e], l.fmt.bytes, cudaMemcpyHostToDevice,
                            gpus[(size_t) gi].st));
     }
@@ -493,7 +489,7 @@ void Engine::issue(int li, int gi, int k, int32_t e) {
     s.slot_expert[(size_t) k] = kPending;
     l.moving[(size_t) e] = 1;
     if (gp.free_ev.empty()) {
-        lamina::core::DeviceScope ds(gp.dev, main_dev, gi > 0);
+        lamina::core::OnDevice ds(gp.dev, gi > 0);
         cudaEvent_t made = nullptr;
         made = event_new();
         gp.free_ev.push_back(made);
@@ -525,7 +521,7 @@ int Engine::settle(bool wait) {
                 while (!mv.issued.load(std::memory_order_acquire)) std::this_thread::yield();
             }
             if (mv.ok.load()) {
-                lamina::core::DeviceScope ds(gp.dev, main_dev, gi > 0);
+                lamina::core::OnDevice ds(gp.dev, gi > 0);
                 if (wait) {
                     CK(cudaEventSynchronize(mv.ev));
                 } else {
@@ -567,7 +563,7 @@ int Engine::settle(bool wait) {
 std::string Engine::vram_free() {
     std::string out;
     for (const Gpu& gp : gpus) {
-        lamina::core::DeviceScope ds(gp.dev, main_dev, gp.dev != main_dev);
+        lamina::core::OnDevice ds(gp.dev, gp.dev != main_dev);
         size_t fr = 0, tot = 0;
         if (lamina::core::device_mem_info(&fr, &tot) != cudaSuccess) continue;
         char b[48];
@@ -597,19 +593,15 @@ void Engine::tier_enqueue(Gpu& gp, int gi, Layer& l, int T, cudaEvent_t done) {
 
 void Engine::tier_launch(int gi, Layer& l, int T) {
     Gpu& gp = gpus[(size_t) gi];
-    lamina::core::DeviceScope ds(gp.dev, main_dev);
+    lamina::core::OnDevice ds(gp.dev);
     if (!use_graphs) {
         tier_enqueue(gp, gi, l, T);
         return;
     }
     const int key = l.il * 16 + T;
     auto it = gp.graphs.find(key);
-    if (it == gp.graphs.end()) {
-        CK(cudaStreamBeginCapture(gp.st, cudaStreamCaptureModeThreadLocal));
-        tier_enqueue(gp, gi, l, T);
-        cudaGraphExec_t ex = graph_end(gp.st);
-        it = gp.graphs.emplace(key, ex).first;
-    }
+    if (it == gp.graphs.end())
+        it = gp.graphs.emplace(key, graph_capture(gp.st, [&] { tier_enqueue(gp, gi, l, T); })).first;
     CK(cudaGraphLaunch(it->second, gp.st));
 }
 

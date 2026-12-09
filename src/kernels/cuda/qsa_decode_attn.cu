@@ -1070,8 +1070,7 @@ void qsa_prefill_attn(const float* q, const QsaAttnPools& pools, const int32_t* 
     const Kv kv = kv_of(pools);
     const int sh = group_shape(s);
     if (s.head_dim != HD || sh < 0 || cap <= 0 || !ids || !steps || !pools.page_table || !kv_complete(pools, kv)) {
-        std::fprintf(stderr, "qsa_prefill_attn: unsupported geometry or missing buffers\n");
-        std::exit(1);
+        refuse("qsa_prefill_attn: unsupported geometry or missing buffers");
     }
     const float scale = 1.0f / sqrtf((float) HD);
     cudaStream_t st = (cudaStream_t) stream;
@@ -1087,8 +1086,7 @@ void qsa_prefill_attn(const float* q, const QsaAttnPools& pools, const int32_t* 
     });
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_prefill_attn: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("qsa_prefill_attn: %s", cudaGetErrorString(e));
     }
 }
 
@@ -1100,8 +1098,7 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     const int sh = group_shape(s);
     if (s.head_dim != HD || sh < 0 || cap <= 0 || !scratch || !ids || !steps || !pools.page_table || n_q > kMaxGridYZ ||
         !kv_complete(pools, kv)) {
-        std::fprintf(stderr, "qsa_decode_attn: unsupported geometry or missing buffers\n");
-        std::exit(1);
+        refuse("qsa_decode_attn: unsupported geometry or missing buffers");
     }
     const int splits = decode_splits(cap, n_q, s.n_head_kv);
     const Partials part = partials(scratch, splits, s.n_head, (long long) qsa_decode_attn_scratch_floats(cap, s));
@@ -1116,8 +1113,7 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     else attn_merge_kernel<false><<<mgrid, THREADS, 0, st>>>(part, steps, gate, attn);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa_decode_attn: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("qsa_decode_attn: %s", cudaGetErrorString(e));
     }
 }
 

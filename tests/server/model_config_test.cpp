@@ -280,6 +280,18 @@ int main() {
     CHECK(on({"--main-gpu", "5"}, pc, &why).empty() &&
           why == "--main-gpu 5: no GPU 5 (nvidia-smi lists 3) or GPU named so");
     CHECK((on({"--main-gpu", "1"}, {}) == std::vector<int>{1}));   // nvidia-smi lists nothing: the number as given
+    // a number past int's range: no card, said as of any other (it threw std::out_of_range from stoi)
+    auto overlong = [&](const std::vector<lamina::GpuInfo>& gpus) {
+        try {
+            return on({"--main-gpu", "99999999999"}, gpus, &why);
+        } catch (const std::exception& e) {
+            why = std::string("threw: ") + e.what();
+            return std::vector<int>{-2};
+        }
+    };
+    CHECK(overlong(pc).empty() &&
+          why == "--main-gpu 99999999999: no GPU 99999999999 (nvidia-smi lists 3) or GPU named so");
+    CHECK(overlong({}).empty() && why == "--main-gpu 99999999999: nvidia-smi lists no GPU");
     CHECK((lamina::engine_gpus(json{{"gpu", "0,2"}, {"args", {"--main-gpu", "GPU-dead"}}}, pc) ==
            std::vector<int>{0, 2}));
 

@@ -17,6 +17,13 @@ namespace lamina::kernels {
 
 /// ggml type ids handled here.
 bool iq_supported(int ggml_type) noexcept;
+/// Values a row of the embedding kernel's (iq_embed_rows) is a multiple of: whole 256-value super-blocks.
+inline constexpr int64_t kIqEmbedRowValues = 256;
+/// Whether iq_embed_rows reads a table of `ggml_type` with rows of `n_embd` values (what a path's file check holds
+/// its embedding to).
+inline bool iq_embed_supported(int ggml_type, int64_t n_embd) noexcept {
+    return iq_supported(ggml_type) && n_embd % kIqEmbedRowValues == 0;
+}
 /// Bytes of one row of `n` values of `ggml_type` (n a multiple of the type's block).
 size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
 
@@ -35,7 +42,7 @@ void iq_mmvq_il(int ggml_type, const void* w, const void* x_q8_1, const void* x_
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream);
 void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void* stream);
 /// Rows `tokens[0..n_tok)` (device ids) of a GGUF embedding table of `n_rows` rows (`row_bytes` each; the table may
-/// be mapped host memory) dequantized to fp32, `n_embd` per row (a multiple of 256); an id outside the table (-1:
+/// be mapped host memory) dequantized to fp32, `n_embd` per row (iq_embed_supported); an id outside the table (-1:
 /// a pick of no finite logit) gives a row of zeros.
 void iq_embed_rows(int ggml_type, const void* table, size_t row_bytes, int64_t n_rows, const int32_t* tokens,
                    int64_t n_tok, int64_t n_embd, float* out, void* stream);
@@ -108,8 +115,6 @@ size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff, bool rotat
 void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, const float* signs, void* stream);
 /// The same in place on FP16 rows: FP32 arithmetic, rounded once on the store.
 void hadamard_rows_f16(uint16_t* x, int64_t rows, int64_t width, const float* signs, void* stream);
-/// The current device's copy of a host sign vector (made once; kept for the process).
-const float* hadamard_device_signs(const float* host, int width);
 
 /// Grouped experts in the native format: group g's blob at device address grp_ptr[g]; its entries
 /// [grp_start[g], grp_start[g+1]) read token ent_tok[e]'s activation in `L.gu_act` format and write row ent_dst[e]

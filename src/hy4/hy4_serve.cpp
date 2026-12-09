@@ -4,6 +4,7 @@
 #include "hy4_engine.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/core/prompt_cache.hpp"
 
 using lamina::program::serve_print;
 
@@ -20,10 +21,7 @@ namespace lamina::hy4 {
 /// tier with its sparse layers' cells and pooled keys.
 struct Cache final : lamina::core::SequenceCache {
     Engine& E;
-    Cache(Engine& e, const lamina::core::CacheOptions& o)
-        : SequenceCache(o.chain, e.ckpt_bytes(), (uint64_t) std::max<int64_t>(0, o.park_mib) << 20,
-                        (size_t) std::max<int64_t>(0, o.park_slots), o.min_tokens),
-          E(e) {}
+    Cache(Engine& e, const lamina::core::CacheOptions& o) : SequenceCache(o, e.ckpt_bytes()), E(e) {}
 
 protected:
     bool state_save(int64_t pos, void* host, bool filled) override {
@@ -47,6 +45,10 @@ protected:
         return E.cells_range(lo, hi, held, host, to_host);
     }
     uint64_t kv_range_bytes(int64_t lo, int64_t held) const override { return E.cells_bytes(lo, held); }
+    void kv_settle() override {   // (the device's sync, the warm-up paused: it would wait for the warm-up's rest)
+        const Engine::WarmPause wp(E);
+        SequenceCache::kv_settle();
+    }
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const override {
         E.cells_pack(lo, hi, copy, held, out);
     }
@@ -74,28 +76,18 @@ struct Serve {
             E.ensure(cells);
             return cells <= E.ctx;
         };
-        uint64_t ram_now = 0;
-        const bool ram_known = cache->reserve_ram(copt.ram_reserve_mib, &ram_now);
-        std::fprintf(stderr,
-                     "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation, one at each "
-                     "%lld cells of a read, %lld MiB for the conversations requests replace (%.1f KiB a token)%s%s\n",
-                     copt.chain, (double) cache->ckpt_bytes() / kMiB, (long long) copt.every, (long long) copt.park_mib,
-                     (double) E.cells_bytes(0, E.m->g.idx_pool) / E.m->g.idx_pool / 1024.0,
-                     copt.park_slots > 0 ? (", at most " + std::to_string(copt.park_slots) + " of them").c_str() : "",
-                     ram_known ? (", above a RAM reserve of " + std::to_string(copt.ram_reserve_mib) + " MiB (" +
-                                  std::to_string(ram_now >> 20) + " MiB available now)")
-                                     .c_str()
-                               : "");
-        cache->open_disk(copt.spill_dir, copt.spill_mib);   // the disk tier below the park
+        char per_token[64];
+        std::snprintf(per_token, sizeof per_token, " (%.1f KiB a token)",
+                      (double) E.cells_bytes(0, E.m->g.idx_pool) / E.m->g.idx_pool / 1024.0);
+        cache->open(copt, ", one at each " + std::to_string(copt.every) + " cells of a read", per_token);
     }
     int drafts = 0;                     // the drafts a window (E.drafts_on)
     std::vector<int32_t> prev_prompt;   // the request before's prompt: where the next one leaves it
     lamina::core::CacheOptions copt;
     std::unique_ptr<Cache> cache;   // null: off
-    bool poisoned = false;          // non-finite logits: whatever the cache holds may be bad
     /// The CACHE line (the server's conversation cache card): at READY, then after each request before its DONE.
     void print_cache() {
-        if (cache) serve_print("%s\n", cache->cache_line(1).c_str());
+        if (cache) serve_print("%s\n", cache->cache_line().c_str());
     }
 
     // The server's image encoder, which runs in this process, holds no VRAM of its own between pictures where the
@@ -105,7 +97,10 @@ struct Serve {
     std::unique_ptr<lamina::core::VmmRange> enc_vm;
     void enc_back() {
         if (!enc_vm) return;
-        CK(cudaDeviceSynchronize());   // the encoder's last kernels
+        {
+            const Engine::WarmPause wp(E);
+            CK(cudaDeviceSynchronize());   // the encoder's last kernels
+        }
         E.spare.unmap_from(*enc_vm, 0, enc_vm->chunks());
         enc_vm.reset();
         E.slots_back();
@@ -161,6 +156,7 @@ struct Serve {
         bool geni = false;
         lamina::program::GenRequest rq;   // max_new, the sampler's keys, img_keys, GENI's file, the ids
         ImgReq ir;
+        const float* bias = nullptr;   // its logit_bias row (Engine::logit_bias)
         size_t reuse = 0;
         std::vector<float> lg;
         int64_t fresh = 0;   // the prompt's tokens past `reuse`
@@ -204,6 +200,7 @@ struct Serve {
         r.geni = proto::has_fields(line, proto::kGenI);
         std::string bad = lamina::program::parse_gen(line.c_str() + (r.geni ? 5 : 4), r.geni, r.rq);
         if (bad.empty()) bad = lamina::program::gen_fits(r.rq, g.n_vocab, E.ctx - kMaxT);
+        if (bad.empty()) (void) E.logit_bias.set(r.rq.smp.bias, g.n_vocab, r.bias, bad);
         if (!bad.empty()) {
             serve_print("ERR %s\n", bad.c_str());
             return false;
@@ -224,7 +221,7 @@ struct Serve {
             }
         }
         E.mrope_set(r.geni ? &r.ir : nullptr);
-        in->stop.store(false);
+        in->start_request();
         return true;
     }
 
@@ -237,10 +234,6 @@ struct Serve {
         // tier), the engine's state set there; without it the held sequence where the prompt extends it
         const std::vector<int32_t> was = E.seq;   // (the suffix drafter's history follows the tokens kept)
         if (cache) {
-            if (poisoned) {
-                cache->clear();
-                poisoned = false;
-            }
             std::vector<lamina::core::ImgKey> keys;   // each picture's first cell, its key and its cells
             for (const auto& pc : r.ir.pictures) keys.push_back({pc.cell, lamina::core::picture_key(pc.key, pc.n)});
             const int64_t held = cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), keys, 0, 0, nullptr,
@@ -366,7 +359,7 @@ struct Serve {
             if (cache) cache->shed();
             print_cache();
             lamina::program::print_done(
-                {0, ids.size(), r.prompt_ms, 0.0, proto::kFinishCancel, 0, 0, r.reuse, 0, 0, (long long) done});
+                {0, ids.size(), r.prompt_ms, 0.0, proto::kFinishCancel, 0, 0, r.reuse, 0, 0, (long long) done, 0});
             if (cache) cache->spare();
             return false;
         }
@@ -395,7 +388,8 @@ struct Serve {
                                                                                              // the prompt's
                                                                                              // routing, beside
                                                                                              // the answer
-        const lamina::kernels::SamplerParams sp = lamina::program::sampler_params(smp);
+        lamina::kernels::SamplerParams sp = lamina::program::sampler_params(smp);
+        sp.logit_bias = r.bias;
         std::vector<int32_t> hist;   // the penalties' history: the prompt's text (as llama.cpp's sampler, no picture)
         for (const int32_t t : ids)
             if (t >= 0) hist.push_back(t);
@@ -404,6 +398,9 @@ struct Serve {
         E.dump_route(3, 0, 0, nullptr);
         const auto d0 = Clock::now();
         std::vector<int32_t> rows;   // drafted: the tokens the MTP block has not caught up with
+        // score=: the ids' log-probabilities from the logits the read left (or the checkpoint brought back)
+        if (!r.rq.score.empty())
+            lamina::program::print_logprobs(r.rq.score, r.lg.empty() ? nullptr : r.lg.data(), (int64_t) r.lg.size());
         // the next token: the prompt's last row's pick (the read's logits row, or row 0 for a snapshot's), then each
         // window's next
         int32_t nx = E.pick_next(sp, r.fresh > 0 ? r.last : 0, hist);
@@ -449,8 +446,7 @@ struct Serve {
         if (std::strcmp(r.finish, proto::kFinishNonfinite) == 0) {   // the state holds the non-finite rows: not
                                                                      // continued
             E.state_reset();
-            poisoned = cache != nullptr;   // (nor is anything the cache holds: forgotten at the next request)
-            if (cache) cache->set(0, static_cast<const int32_t*>(nullptr), 0);
+            if (cache) cache->poison(0);   // (nor is anything else the cache holds: forgotten at the next request)
             std::fprintf(stderr,
                          "lamina serve: non-finite logits: the request ends, and the next one reads its prompt from "
                          "the start\n");
@@ -475,7 +471,7 @@ struct Serve {
         }
         print_cache();
         lamina::program::print_done({r.produced, ids.size(), r.prompt_ms, r.decode_ms, r.finish, r.kept, r.offered,
-                                     r.reuse, hits, lookups, (long long) r.fresh});
+                                     r.reuse, hits, lookups, (long long) r.fresh, 0});
         E.settle(false);
         const long long landed = (long long) (E.moves_landed - r.landed0);
         E.relax();
@@ -504,7 +500,7 @@ struct Serve {
         in = &input;
         for (;;) {
             std::string line;
-            if (!in->next(line)) return 0;
+            if (!in->next(line, [this] { return cache && cache->write_ahead(); })) return 0;
             if (line.empty()) continue;
             if (proto::has_fields(line, proto::kGen) || proto::has_fields(line, proto::kGenI)) {
                 request(line);

@@ -2,14 +2,15 @@
 #include "model_config.hpp"
 
 #include "family.hpp"
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/core/cache_options.hpp"
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/peer_link.hpp"
-#include "lamina/core/prompt_cache.hpp"
 #include "lamina/embedded.hpp"
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
@@ -44,10 +45,6 @@ std::string fixed(double v, int digits = 1) {
 std::string gib(double bytes) { return fixed(bytes / kGiB) + " GiB"; }
 std::string gb(double bytes) { return fixed(bytes / 1e9) + " GB"; }
 
-std::string meta_str(const GgufFile& g, const std::string& key) {
-    const MetaValue* v = g.get(key);
-    return v != nullptr && v->type == MetaType::STRING ? v->s : "";
-}
 int64_t meta_int(const GgufFile& g, const std::string& key) {
     const MetaValue* v = g.get(key);
     return v != nullptr && v->is_int() ? (int64_t) v->u : 0;
@@ -88,7 +85,7 @@ GgufRole gguf_role(const std::string& path) {
     GgufRole r;
     try {
         const GgufFile g(path);
-        const std::string arch = meta_str(g, "general.architecture"), type = meta_str(g, "general.type");
+        const std::string arch = meta_string(g, "general.architecture"), type = meta_string(g, "general.type");
         const MetaValue* no = g.get("split.no");
         const MetaValue* count = g.get("split.count");
         if (arch == "clip") {
@@ -102,7 +99,7 @@ GgufRole gguf_role(const std::string& path) {
             if (d.read) r.use = "beside its model (--drafter)";
             else r.problem = "a drafter of another engine";
         } else if (type == "adapter") {
-            const std::string at = meta_str(g, "adapter.type");
+            const std::string at = meta_string(g, "adapter.type");
             r.kind = at == "lora" ? "LoRA" : "adapter";
             const MetaValue* alpha = g.get("adapter.lora.alpha");
             r.what = (at == "lora" ? "a LoRA adapter of " : "an adapter (" + at + ") of ") + arch +
@@ -110,12 +107,12 @@ GgufRole gguf_role(const std::string& path) {
             r.problem = at == "lora" ? core::lora_file_problem(g) : "an adapter of a type Lamina does not read";
             if (r.problem.empty()) r.use = "--lora, on Qwen3.6-35B-A3B and Qwen3.8-27B";
         } else if (arch == "controlvector") {
-            const std::string hint = meta_str(g, "controlvector.model_hint");
+            const std::string hint = meta_string(g, "controlvector.model_hint");
             r.kind = "control vector";
             r.what = "a control vector for " + (hint.empty() ? std::string("a model it does not name") : hint) + ", " +
                      std::to_string(g.tensors().size()) + " layers";
-            r.problem = core::control_vector_problem(g, core::ModelGeometry{}.n_embd);   // (Qwen3.8-Flash-Next's)
-            if (r.problem.empty()) r.use = "--control-vector, on Qwen3.8-Flash-Next";
+            if (const int shape = core::control_vector_shape(g, r.problem); shape >= 0)
+                r.use = std::string("--control-vector, on ") + core::kShapeTitles[shape];
         } else if (g.tensors().size() == 1 && g.tensors().front().name == "per_layer_token_embd.weight") {
             // an Engram (per-layer embedding) table alone, a model's own shard or a table to swap in
             const TensorInfo& t = g.tensors().front();
@@ -174,9 +171,9 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
         if (s == m.path) {
             if (const MetaValue* n = f.get("split.count"); n != nullptr && n->is_int() && n->u > 1)
                 m.split_count = n->u;
-            m.arch = meta_str(f, "general.architecture");
-            m.name = meta_str(f, "general.name");
-            m.quantized_by = meta_str(f, "general.quantized_by");
+            m.arch = meta_string(f, "general.architecture");
+            m.name = meta_string(f, "general.name");
+            m.quantized_by = meta_string(f, "general.quantized_by");
             m.n_embd = meta_int(f, m.arch + ".embedding_length");
             m.mtp_layers = meta_int(f, m.arch + ".nextn_predict_layers");
             m.context = meta_int(f, m.arch + ".context_length");
@@ -187,8 +184,8 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
         m.bytes += f.file_size();
         for (const TensorInfo& t : f.tensors()) {
             if (expert_tensor(t.name)) m.expert_bytes += tensor_payload_bytes(t);
-            if (t.name.rfind("blk.", 0) == 0) {
-                const size_t l = (size_t) std::strtoull(t.name.c_str() + 4, nullptr, 10);
+            if (const int64_t found = block_layer(t.name); found >= 0) {
+                const size_t l = (size_t) found;
                 if (l < 4096) {
                     if (m.layer_bytes.size() <= l) m.layer_bytes.resize(l + 1);
                     m.layer_bytes[l] += tensor_payload_bytes(t);
@@ -202,9 +199,8 @@ ModelFacts read_model(const std::string& path, bool table_apart) {
         if (const ModelFamily fam = model_family_from_arch(m.arch);
             s == m.path && (fam == ModelFamily::Qwen35 || fam == ModelFamily::Qwen35Moe)) {
             core::ModelGeometry g;
-            int64_t top_k = 0;
             std::string why;
-            if (core::geometry_from_gguf(f, g, top_k, why) && g.qsa_interval > 0) {
+            if (core::geometry_from_gguf(f, g, why) && g.qsa_interval > 0) {
                 int64_t attn = g.n_mtp_layers > 0 ? 1 : 0;
                 for (int64_t l = 0; l < g.n_layers; ++l) attn += core::is_qsa_layer(g, l) ? 1 : 0;
                 m.cell_bytes_fp16 = (uint64_t) (attn * g.n_head_kv * g.head_dim * 2 * 2);
@@ -266,7 +262,7 @@ std::string projector_check(const std::string& path, int64_t* width) {
     try {
         const GgufFile g(path);
         const MetaValue* enc = g.get("clip.has_vision_encoder");
-        if (meta_str(g, "general.architecture") != "clip" || enc == nullptr || enc->u == 0)
+        if (meta_string(g, "general.architecture") != "clip" || enc == nullptr || enc->u == 0)
             return "not an image projector (a GGUF of the architecture clip with a vision encoder)";
         if (width != nullptr) *width = meta_int(g, "clip.vision.projection_dim");
         if (const std::string type = projector_type(path); !projector_type_read(type))

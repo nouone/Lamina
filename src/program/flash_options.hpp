@@ -3,9 +3,9 @@
 #pragma once
 
 #include "lamina/artifact/chat_tokens.hpp"
+#include "lamina/core/cache_options.hpp"
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/expert_source.hpp"
-#include "lamina/core/prompt_cache.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/prefill/transfer_policy.hpp"
 #include "lamina/program/gpu_cards.hpp"
@@ -196,8 +196,8 @@ struct Options {
     /// the probe measured it - 0.55 at 20 GB/s or more (IQ3_S on an RTX 5070 Ti alone at x16: a round 30.3 ms
     /// against 31.8 at 0 and 32.6 at 0.8), else 0 (over an RTX 3090's x4 the CPU computes them sooner)
     double pcie_frac = -1.0;
-    std::string pcie_mode;   ///< "" (not given: kernel; direct on a GPU that shares the system's memory) | auto (dma) |
-                             ///< dma | kernel | direct
+    std::string pcie_mode;   ///< "" (not given: kernel; direct on a GPU that shares the system's memory) | dma |
+                             ///< kernel | direct
     /// Every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into
     /// the VRAM tier in place of the least-routed resident ones (decayed counts).  0 = static residency.
     int adapt_every = 1;
@@ -288,6 +288,9 @@ struct Resolved {
     bool uma = false;               // the main GPU shares the system's memory (core::gpu_shares_memory)
     std::vector<int64_t> eos_ids;   // the tokens an answer ends with: --eos-ids, else the model file's
     lamina::ChatTokens chat;        // the model's chat tokens (the prompt plan's turns, the pictures' pads)
+    /// Whether the model file's own MTP block drafts, where it has one (Qwen4-35B-A3B's): no drafter named, not
+    /// --no-mtp.  The start's file check asks it, as the drafter's load does.
+    bool file_mtp(const Options& o) const { return mtp.empty() && !o.no_mtp; }
 };
 
 /// The tiers by their GPU: the first tier is the second GPU.

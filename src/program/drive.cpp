@@ -132,8 +132,7 @@ void drive_window(Drive* t, int T, bool prompt) {
     if (t->tier1 == nullptr) return;
     t->tier1->apply_pending(false);
     if (t->burst) {   // all of them, at once
-        t->tier1->stage(UINT64_MAX);
-        if (!t->tier1->pump_bytes(UINT64_MAX, t->tier_err)) {
+        if (!t->tier1->pump_all(t->tier_err)) {
             t->d.failed = true;
             t->d.fail = t->tier_err.c_str();
         }
@@ -203,7 +202,7 @@ void drive_tail(void* user) {
 void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_tok, int64_t k,
                       float* out, int64_t layer) {
     Drive* t = (Drive*) user;
-    t->d.layers = layer;
+    t->d.layer = layer;
     const Clock::time_point a = Clock::now();
     const size_t at = (size_t) (t->win_t * t->n_layers + std::min(layer, t->n_layers - 1));
     if (t->rows_at != Clock::time_point{}) {   // the last CPU rows to this ring

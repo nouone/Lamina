@@ -11,8 +11,6 @@
 // exponent bits and 10 mantissa bits; bf16 has 8 and 7.  A conversion routine written for one and reused for
 // the other is wrong in a way that produces plausible numbers - bf16's 2^-9 relative precision looks like a
 // small fp16 error and is not small at all next to fp16's 2^-11.
-//
-// `gr.cu` carried a private copy of `f32_to_bf16_bits` until this header existed.  It now includes this.
 #pragma once
 
 #include <cstdint>

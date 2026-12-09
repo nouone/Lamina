@@ -1,33 +1,12 @@
-// src/kernels/cuda/ple.cu - the PLE block's GPU half.
-//
-// See include/lamina/kernels/ple.hpp for the structure and for the `normalized`-is-the-conv-input finding.
-//
-// The legacy arithmetic below follows the CPU ggml graph, as captured from it:
-//
-//   * `rms_norm` accumulates `(double)(x*x)` with the PRODUCT rounded in f32 first - that is literally what
-//     `ggml_compute_forward_rms_norm_f32` does (`sum += (ggml_float)(x[i00]*x[i00])` with `ggml_float` =
-//     double), and it is not the same as accumulating in f32 or as widening before the multiply.
-//   * `silu` is `x / (1 + expf(-x))` in f32, which is `ggml_silu_f32`.
-//   * the gate's `sqrt` and `sigmoid` are f32.
-//
-// The opt-in native BF16 path replaces only ple_value with the pinned CUDA single-token BF16/F32 MMVF.
-// A separate opt-in native postops path follows the pinned CUDA arithmetic after both projections.
+// src/kernels/cuda/ple.cu - the PLE block's conv history advance (include/lamina/kernels/ple.hpp: the structure, and
+// the history of `normalized` rows that is the conv's input).
 #include "lamina/core/geometry.hpp"
-#include "lamina/kernels/bf16_bits.hpp"
-#include "lamina/kernels/bf16_gemv.hpp"
-#include "lamina/kernels/f16_bits.hpp"
-#include "lamina/kernels/native_mmvq.hpp"
-#include "lamina/kernels/native_ple_postops.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/ngram.hpp"
 #include "lamina/kernels/ple.hpp"
-#include "lamina/kernels/quantize_act.hpp"
-#include "lamina/kernels/s2_gemv_q8.hpp"
 
 #include <cuda_runtime.h>
 
-#include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -55,8 +34,7 @@ __global__ void history_advance_kernel(float* __restrict__ history, const float*
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "ple_block: %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("ple_block: %s: %s", what, cudaGetErrorString(e));
     }
 }
 

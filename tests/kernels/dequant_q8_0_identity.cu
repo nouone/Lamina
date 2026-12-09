@@ -1,7 +1,7 @@
 // tests/kernels/dequant_q8_0_identity.cu - the coalesced Q8_0 dequant (upstream #1720) against the per-block kernel it
 // replaces: an output 16-byte aligned takes the new kernel, one shifted by an element takes the old one, and the
-// two must be the same bytes in BF16, FP16 and FP32.  Prints each path's time.  Exit 0 when all three match.
-#include "lamina/kernels/dequant_bf16.hpp"
+// two must be the same FP16 bytes.  Prints each path's time.  Exit 0 when they match.
+#include "lamina/kernels/dequant_f16.hpp"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdio>
@@ -26,45 +26,32 @@ int main() {
         return 2;
     }
     cudaMemcpy(db, h.data(), h.size(), cudaMemcpyHostToDevice);
-    const size_t n = (size_t) (rows * cols);
-    auto run = [&](int kind, uint8_t* out) {
-        if (kind == 0) lamina::kernels::dequant_bf16(8, db, 0, rows, cols, (uint16_t*) out, nullptr);
-        if (kind == 1) lamina::kernels::dequant_f16(8, db, 0, rows, cols, (uint16_t*) out, nullptr);
-        if (kind == 2) lamina::kernels::dequant_f32(8, db, 0, rows, cols, (float*) out, nullptr);
-    };
-    int bad = 0;
-    for (int kind = 0; kind < 3; ++kind) {
-        const size_t es = kind == 2 ? 4 : 2;
-        uint8_t* o = nullptr;
-        cudaMalloc(&o, (n + 16) * es);
-        std::vector<uint8_t> a(n * es), b(n * es);
-        float ms[2] = {0, 0};
-        cudaEvent_t e0, e1;
-        cudaEventCreate(&e0);
-        cudaEventCreate(&e1);
-        for (int pass = 0; pass < 2; ++pass) {   // pass 1: misaligned, the old kernel
-            uint8_t* out = o + (pass ? es : 0);
-            cudaMemset(o, 0, (n + 16) * es);
-            run(kind, out);
-            cudaDeviceSynchronize();
-            cudaMemcpy(pass ? b.data() : a.data(), out, n * es, cudaMemcpyDeviceToHost);
-            cudaEventRecord(e0);
-            for (int it = 0; it < 50; ++it) run(kind, out);
-            cudaEventRecord(e1);
-            cudaEventSynchronize(e1);
-            cudaEventElapsedTime(&ms[pass], e0, e1);
-        }
-        const bool same = std::memcmp(a.data(), b.data(), n * es) == 0;
-        bad += same ? 0 : 1;
-        std::printf("%s: %s | coalesced %.3f ms, per block %.3f ms (x%.1f)\n",
-                    kind == 0   ? "BF16"
-                    : kind == 1 ? "FP16"
-                                : "FP32",
-                    same ? "identical" : "DIFFERENT", ms[0] / 50, ms[1] / 50, ms[1] / ms[0]);
-        cudaEventDestroy(e0);
-        cudaEventDestroy(e1);
-        cudaFree(o);
+    const size_t n = (size_t) (rows * cols), es = 2;
+    uint8_t* o = nullptr;
+    cudaMalloc(&o, (n + 16) * es);
+    std::vector<uint8_t> a(n * es), b(n * es);
+    float ms[2] = {0, 0};
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    for (int pass = 0; pass < 2; ++pass) {   // pass 1: misaligned, the old kernel
+        uint16_t* out = (uint16_t*) (o + (pass ? es : 0));
+        cudaMemset(o, 0, (n + 16) * es);
+        lamina::kernels::dequant_f16(8, db, 0, rows, cols, out, nullptr);
+        cudaDeviceSynchronize();
+        cudaMemcpy(pass ? b.data() : a.data(), out, n * es, cudaMemcpyDeviceToHost);
+        cudaEventRecord(e0);
+        for (int it = 0; it < 50; ++it) lamina::kernels::dequant_f16(8, db, 0, rows, cols, out, nullptr);
+        cudaEventRecord(e1);
+        cudaEventSynchronize(e1);
+        cudaEventElapsedTime(&ms[pass], e0, e1);
     }
+    const bool same = std::memcmp(a.data(), b.data(), n * es) == 0;
+    std::printf("FP16: %s | coalesced %.3f ms, per block %.3f ms (x%.1f)\n", same ? "identical" : "DIFFERENT",
+                ms[0] / 50, ms[1] / 50, ms[1] / ms[0]);
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaFree(o);
     cudaFree(db);
-    return bad;
+    return same ? 0 : 1;
 }

@@ -3,9 +3,10 @@
 // code -
 //   1. the start: INFO, CACHE and READY read (the context; no batch slots);
 //   2. a request: the GEN line the server writes from a request's sampling, read by the engine's parse_gen (max_new,
-//      every sampler key, the path's own keys, the ids); RESUME and PP into the progress; the tokens to the callback;
-//      TIERS and LP notes, and DONE as the engine's print_done writes it, into the request's figures; a shorter DONE
-//      of ten fields;
+//      every sampler key, logit_bias's -100 a ban, the path's own keys, the ids; a client's own logit_bias key that
+//      is not ids and numbers left off the line); RESUME and PP into the progress;
+//      the tokens to the callback; TIERS and LP notes, and DONE as the engine's print_done writes it, into the
+//      request's figures; a shorter DONE of ten fields;
 //   3. GENI: the pictures' file after the keys;
 //   4. ERR: the engine's refusal as an EngineError with its words;
 //   5. a callback that ends the request: STOP, the request read to its DONE, the next one answered;
@@ -38,6 +39,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <string>
@@ -230,6 +232,7 @@ int main() {
                            {"penalty_last_n", 32},
                            {"seed", 42},
                            {"score", {5, 7}},
+                           {"lamina_logit_bias", {{"4", 1.5}, {"12", -100.0}}},
                            {"lamina_lora", {0.5, 1.0}},
                            {"lamina_checkpoint", false}};
     P::GenRequest got;
@@ -240,7 +243,7 @@ int main() {
         bad = P::parse_gen(line.c_str() + 4, false, got, [&](const std::string& k, const char* v) { own[k] = v; });
         P::serve_io().write("RESUME 1\nPP 3 3 1.5 2000\nLP 5:-0.5 7:-1.25\nT 10\nT 11\n");
         P::serve_io().write("TIERS main_swaps=2 bad=x\n");
-        P::print_done({2, 3, 1.5, 4.0, "length", 1, 2, 1, 7, 9, 2});
+        P::print_done({2, 3, 1.5, 4.0, "length", 1, 2, 1, 7, 9, 2, 1});
     });
     lamina::Cancel cancel;
     std::vector<int32_t> tokens;
@@ -254,7 +257,13 @@ int main() {
     CHECK(near(got.smp.temperature, 0.7f) && near(got.smp.top_p, 0.9f) && got.smp.top_k == 20);
     CHECK(near(got.smp.min_p, 0.05f) && near(got.smp.repeat, 1.1f) && near(got.smp.freq, 0.2f));
     CHECK(near(got.smp.present, 0.3f) && got.smp.last_n == 32 && got.smp.seed == 42);
-    CHECK(own == (std::map<std::string, std::string>{{"score", "5:7"}, {"lora", "0.5,1.0"}, {"ckpt", "0"}}));
+    CHECK(got.score == std::vector<int32_t>({5, 7}));
+    CHECK(!got.smp.bias_bad &&
+          got.smp.bias == (std::vector<P::TokenBias>{{4, 1.5f}, {12, -std::numeric_limits<float>::infinity()}}));
+    // a client's own lamina_logit_bias: an entry not an id and a number keeps the bias key off the line
+    for (const json& forged : {json{{"4 temperature=9", 1}}, json{{"4\nQUIT", 1}}, json{{"-4", 1}}, json{{"4", "1"}}})
+        CHECK(lamina::LaminaEngine::sampling_keys({{"lamina_logit_bias", forged}}).empty());
+    CHECK(own == (std::map<std::string, std::string>{{"lora", "0.5,1.0"}, {"ckpt", "0"}}));
     CHECK(tokens == std::vector<int32_t>({10, 11}));
     lamina::DoneFigures fig = eng.last_figures();
     CHECK(fig.generated == 2 && fig.prompt_tokens == 3);
@@ -262,7 +271,7 @@ int main() {
     CHECK(fig.finish == "length");
     CHECK(fig.drafts_accepted == 1 && fig.drafts_offered == 2 && fig.reused == 1);
     CHECK(fig.hits == 7 && fig.lookups == 9 && fig.prompt_read == 2);
-    CHECK(fig.ram_blobs == 0 && fig.file_blobs == 0 && fig.offloaded == 0);
+    CHECK(fig.ram_blobs == 0 && fig.file_blobs == 0 && fig.offloaded == 1);
     CHECK(fig.expert_tiers == json({{"main_swaps", 2}}));   // (the malformed left)
     CHECK(fig.scores.is_object() && near(fig.scores.value("5", 0.0), -0.5) && near(fig.scores.value("7", 0.0), -1.25));
     CHECK(eng.done_count() == 1);
@@ -338,9 +347,9 @@ int main() {
     //    its prompt read in part
     const lamina::DoneFigures a =
         figures_of("TIERS main_swaps=2 second_hits=5\nT 10\nT 11\n"
-                   "DONE 2 8 12.5 40.25 length 1 3 4 7 9 1 2 3.5 4 6 chunk=512 experts_streamed=3\n");
+                   "DONE 2 8 12.5 40.25 length 1 3 4 7 9 1 2 3.5 4 2 chunk=512 experts_streamed=3\n");
     const lamina::DoneFigures b =
-        figures_of("T 12\nDONE 1 8 0.5 10.0 stop 2 2 0 3 4 0 1 1.25 0 2 experts_streamed=1\n");
+        figures_of("T 12\nDONE 1 8 0.5 10.0 stop 2 2 0 3 4 0 1 1.25 0 1 experts_streamed=1\n");
     const lamina::DoneFigures c = figures_of("T 13\nDONE 1 4 2.0 3.0 stop 0 0 0 5 6\n");
     const lamina::DoneFigures d = figures_of("DONE 0 8 30.0 0.0 cancel 0 0 2 0 0 0 0 0.0 3 0\n");
     lamina::Totals totals;
@@ -369,7 +378,7 @@ int main() {
     const char* const want_records[] = {
         R"({"cache_n":4,"prompt_n":4,"prompt_ms":13.0,"prompt_per_token_ms":3.25,"prompt_per_second":307.7,"predicted_n":3,"predicted_ms":50.2,"predicted_per_token_ms":16.75,"predicted_per_second":59.7,"draft_n":5,"draft_n_accepted":3}
 8
-{"id":"abc","time":100.0,"duration_s":2.2,"finish":"stop","prompt_tokens":8,"reused":4,"output_tokens":3,"first_engine_token_s":0.125,"prompt_total":8,"prompt_read":4,"reasoning_recoveries":1,"reasoning_repeat_coverage":0.5,"engine_generated":3,"prompt_ms":13.0,"decode_ms":50.25,"decode_tok_s":59.7,"hit_rate":0.769,"pcie_share":0.381,"ram_blobs":1,"file_blobs":3,"file_mb":4.75,"drafts_offered":5,"drafts_accepted":3}
+{"id":"abc","time":100.0,"duration_s":2.2,"finish":"stop","prompt_tokens":8,"reused":4,"output_tokens":3,"first_engine_token_s":0.125,"prompt_total":8,"prompt_read":4,"reasoning_recoveries":1,"reasoning_repeat_coverage":0.5,"engine_generated":3,"prompt_ms":13.0,"decode_ms":50.25,"decode_tok_s":59.7,"hit_rate":0.769,"pcie_share":0.231,"ram_blobs":1,"file_blobs":3,"file_mb":4.75,"drafts_offered":5,"drafts_accepted":3}
 {"since":100.0,"requests":1,"prompt_tokens":8,"reused":4,"output_tokens":3,"prompt_ms":13.0,"decode_ms":50.25,"drafts_offered":5,"drafts_accepted":3})",
         R"({"cache_n":0,"prompt_n":8,"prompt_ms":2.0,"prompt_per_token_ms":0.25,"prompt_per_second":4000.0,"predicted_n":3,"predicted_ms":3.0,"predicted_per_token_ms":3.0,"predicted_per_second":333.3,"draft_n":0,"draft_n_accepted":0}
 8

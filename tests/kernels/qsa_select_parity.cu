@@ -191,7 +191,7 @@ struct Data {
     explicit Data(int64_t cells) : max_cells(cells), max_blocks(cells / 4 + 2) {}
     QsaShapes s = qsa_real_shapes();
     int64_t max_cells, max_blocks;
-    int64_t cap = qsa_selection_width(kTopkMaxCells, qsa_real_shapes());
+    int64_t cap = qsa_max_selection_width(qsa_real_shapes());
     float *pooled = nullptr, *dead = nullptr, *q = nullptr, *sc_ref = nullptr, *sc_new = nullptr;
     int32_t *steps = nullptr, *ids_ref = nullptr, *ids_new = nullptr;
     int64_t max_q = 256;

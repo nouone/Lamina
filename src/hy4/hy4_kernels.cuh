@@ -629,15 +629,15 @@ __global__ void k_wait_flag(const volatile uint32_t* flag, unsigned long long li
     __threadfence_system();
 }
 
-/// A card kept running for `ns` (one block of one warp, spinning on the global timer): its driver sees it busy and
-/// brings its clocks up
-__global__ void k_keep(unsigned long long ns) {
+/// A card kept running for `ns` (one block of one warp, spinning on the global timer), or until *stop (mapped host
+/// memory) is set: its driver sees it busy and brings its clocks up
+__global__ void k_keep(unsigned long long ns, const volatile int* stop) {
     unsigned long long t0, t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
     do {
         __nanosleep(200);
         asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    } while (t - t0 < ns);
+    } while (t - t0 < ns && *stop == 0);
 }
 
 /// A slot table's entries written by a kernel, the values in its parameters: no copy engine, which the slots' copies

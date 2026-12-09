@@ -38,6 +38,17 @@ inline float bf16_to_fp32(uint16_t h) { return lamina::kernels::f32_from_bf16(h)
 
 inline uint16_t read_u16(const uint8_t* p) { return (uint16_t) (p[0] | (p[1] << 8)); }
 
+/// `n` F32, F16 or BF16 values at `src` as floats into `out` (exactly); false for another type
+inline bool widen_floats(uint32_t type, const uint8_t* src, size_t n, float* out) {
+    if (type == GgmlType::F32) std::memcpy(out, src, n * sizeof(float));
+    else if (type == GgmlType::F16)
+        for (size_t i = 0; i < n; ++i) out[i] = fp16_to_fp32(read_u16(src + 2 * i));
+    else if (type == GgmlType::BF16)
+        for (size_t i = 0; i < n; ++i) out[i] = bf16_to_fp32(read_u16(src + 2 * i));
+    else return false;
+    return true;
+}
+
 // ---- Q2_0: 64 elements from an 18-byte block. Mirrors dequantize_row_q2_0 (ggml master 3cf03257).
 inline void dequantize_q2_0(const uint8_t* block, float* out) {
     const float d = fp16_to_fp32(read_u16(block));

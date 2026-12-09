@@ -1,11 +1,14 @@
 // include/lamina/core/verify.hpp - the speculative VERIFY window.
 //
-// T tokens at consecutive positions p0 .. p0+T-1 - the last accepted token and T-1 drafts - go through all 48
-// layers in ONE captured graph, and the head's argmax is produced for every one of them.  Token t's argmax is
-// what plain greedy decode would produce after token t, BIT FOR BIT: every kernel here is either the single-token
-// kernel applied per token, or a multi-token kernel whose per-token arithmetic is the single-token kernel's
-// (multi-column MMVQ in exact mode, the T-token GDN kernels, the per-token hit activation, the multi-token CPU
-// expert rows).  So a draft is accepted exactly when greedy decode would have produced it.
+// T tokens at consecutive positions p0 .. p0+T-1 - the last accepted token and T-1 drafts - go through all the
+// layers in ONE captured graph, and the head's argmax is produced for every one of them; a draft is accepted when
+// the row before it picks it.  A row is what plain decode computes after its token, to the bit where the kernels are
+// the single-token ones applied per token or multi-token ones whose per-token arithmetic is theirs (the dp4a MMVQ's
+// columns, the T-token GDN kernels, the per-token hit activation), and to float rounding where a window's size
+// changes the arithmetic: the projections the int8 tensor cores take in larger windows (native_mma.hpp), the
+// attention's split of a query's cells (fewer blocks the more queries), and where an expert runs (the CPU pool's
+// kernels for an expert two tokens share, the GPU tiers' share).  So greedy text with drafts may part from the text
+// without them at a near tie.
 //
 // What the window costs is the dense weights read ONCE for T tokens and the union of the T tokens' missed
 // experts on the CPU (measured on decode traces: 1.75x one token's misses for T=2, 2.4x for 3, 3.05x for 4).
@@ -36,11 +39,13 @@
 #include "lamina/core/split_head.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/sampler.hpp"
+#include "lamina/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -49,8 +54,8 @@ namespace lamina::core {
 class NativeHead;
 
 /// The CPU pool for a window: x_f (n_tok, n_embd), ids and their router weights (n_tok, k) -> out (n_tok * k,
-/// n_embd): the CPU's rows, the main GPU's zeroed unless `GpuPlanSink::host_rows_only`; a second GPU writes its own
-/// (`set_gpu2`).
+/// n_embd): the CPU's rows, the main GPU's left unwritten (its gather-combine reads them from VRAM); the GPU tiers
+/// write their own (`set_tiers`).
 using PoolMultiFn = void (*)(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_tok,
                              int64_t k, float* out, int64_t layer);
 /// False, with the reason, when work the window waits for failed (the second GPU's).
@@ -81,29 +86,31 @@ public:
     Verifier& operator=(const Verifier&) = delete;
 
     /// `max_t` <= kVerifyMaxT.  `embed`: the token embedding (kept while this is used).  `head`: the model's native
-    /// head, which every window's graph ends with (without it no window is captured).
+    /// head, loaded, which every window's graph ends with.
     bool init(const WeightTable& wt, const NativeEmbed& embed, const ModelGeometry& g, SessionState& ss,
               const VerifyHits& hits, const NativeHead* head, int max_t, std::string& err);
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows follow `ss.ple_prev` and the tokens: read while layer 0 runs (the graph waits for them before
-    /// layer 1), unless `ple_ahead` already started them.  Captures the T-token graph on first use.  A window that
-    /// fails once launched is released (its graph's waits pass until it ends), and the sequence state is lost: from
-    /// then on `run` and `commit` refuse.
+    /// layer 1), unless `ple_ahead` already started them.  The graphs are `capture_all`'s.  A window that fails once
+    /// launched is released (its graph's waits pass until it ends), and the sequence state is lost: from then on
+    /// `run` and `commit` refuse.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
     /// Starts reading the PLE rows of the next window's token t (0, 1, ... in order, after `commit`): `run` takes
     /// them if its token t, and the ones before it, are these.  For the drafts, while the draft layer runs.
     void ple_ahead(int t, int32_t token);
 
-    /// The sampling the head applies (temperature / top_p / top_k / min_p / seed), per request; greedy by default.
-    /// It runs after the captured graph (a captured sampler would bake its parameters in), so it can change between
-    /// requests freely: row t of a window at pos0 draws Philox(seed, pos0 + t), tied to the position it samples, not
-    /// to how the text was cut into windows.  A rejected row's draw is discarded.
+    /// The sampling the head applies (temperature / top_p / top_k / min_p / seed, a logit_bias row on this GPU), per
+    /// request; greedy by default.  It runs after the captured graph (a captured sampler would bake its parameters in),
+    /// so it can change between requests freely: row t of a window at pos0 draws Philox(seed, pos0 + t), tied to the
+    /// position it samples, not to how the text was cut into windows.  A rejected row's draw is discarded.
     void set_sampling(const lamina::kernels::SamplerParams& sp) { sampling_ = sp; }
-    /// The penalty histories for `penalty_last_n`: one row per window row, T rows of `history_len` int32 slots
-    /// (`lamina::kernels::penalty_rows`), device memory staged before every window; null: no penalties.
-    void set_history(const int32_t* history, int history_len) {
-        hist_d_ = history;
+    /// The penalty histories for `penalty_last_n` (0: none): one row per window row, T rows of `history_len` ids
+    /// (`lamina::kernels::penalty_rows`), which the caller writes into `rows` (mapped memory, its device view) before
+    /// every window; a window that samples copies them on its stream into `device` (as many ids) first.
+    void set_history(const int32_t* rows, int32_t* device, int history_len) {
+        hist_rows_ = history_len > 0 ? rows : nullptr;
+        hist_d_ = history_len > 0 ? device : nullptr;
         hist_len_ = history_len;
     }
     /// Off: `run` skips the head sampling and `out` is the greedy pick (windows whose picks are discarded: a prompt
@@ -125,22 +132,25 @@ public:
     const int32_t* residency() const { return io_.res.h; }
 
     const float* final_R_all() const { return R_; }
-    /// With `set_host_rows(true)` (before the first `run`), the same rows in host memory once `run` returns: the
-    /// graph writes them there itself, so reading them waits for no copy engine.
-    void set_host_rows(bool on) { host_rows_ = on; }
+    /// With `set_host_rows(true)` (before capture_all), the same rows in host memory once `run` returns: the graph
+    /// writes them there itself, so reading them waits for no copy engine.
+    void set_host_rows(bool on) {
+        before_capture("set_host_rows");
+        host_rows_ = on;
+    }
     const float* final_R_host() const { return io_.rows.h; }
-    /// The head's logits of the last window's first `T` tokens, T * n_vocab floats, copied to host memory `out`.
+    /// The head's logits of the last window's first `T` tokens, T * n_vocab floats, copied to host memory `out` (the
+    /// head's logits before any sampling or penalty; a split head's need `set_logits_wanted`).
     bool copy_logits(int T, float* out, std::string& err) const;
-    /// Log-probabilities (a log-softmax over the whole vocabulary) of `n` candidate token ids after the last window's
-    /// first token: a choice among a few options read off one forward pass, without generating.  The head's logits
-    /// before any sampling or penalty; a split head needs `set_logits_wanted`, as copy_logits.
-    bool candidate_logprobs(const int32_t* cand, int n, float* out, std::string& err) const;
     /// The head's rows [split, n_vocab) on another GPU (`head` then holds rows [0, split)): the window hands the head's
     /// input over, and `run` keeps each token's larger pick.  Set before `init`.
     void set_split_head(SplitHead* sh) { shead_ = sh; }
     /// The split head's GPU reads the head's input from this GPU's rows (head_mixed(): SplitHead::set_source): the
     /// window copies none to mapped memory.  After init, before the windows' graphs are made.
-    void set_head_peer(bool on) { head_peer_ = on; }
+    void set_head_peer(bool on) {
+        before_capture("set_head_peer");
+        head_peer_ = on;
+    }
     const float* head_mixed() const { return head_mixed_; }
     /// Whole logits rows after every window from the next one on (copy_logits, --window-logits, score=): with a split
     /// head the second GPU's part then copies its rows back.
@@ -150,30 +160,37 @@ public:
     /// (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
     /// Split the window into two token groups and pipeline the CPU experts of one with the GPU work
-    /// of the other (off by default: --spec-split).  Set before the first `run`.
-    void set_split(bool on) { split_ = on; }
-    /// How the PCIe share of the misses reaches the GPU: 0 = DMA into staging (the copy engine works
-    /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
-    /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
-    /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
-    void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
+    /// of the other (off by default: --spec-split).  Set before capture_all.
+    void set_split(bool on) {
+        before_capture("set_split");
+        split_ = on;
+    }
+    /// How the PCIe share of the misses reaches the GPU: DMA into staging (the copy engine works beside the CPU;
+    /// best when the CPU is compute-bound, the i-quants), Direct (the grouped kernel reads the mapped arena), Kernel
+    /// (a copy kernel stages it inside the graph: no API calls on the pool's thread; best when the CPU is RAM-bound,
+    /// Q2_0).  Set before `init`, which carves the staging blobs for DMA and Kernel alone.
+    void set_pcie_mode(PcieMode mode) { sink_.pcie_mode = mode; }
     /// Whether the pool may give the GPU a PCIe share of the misses (`--pcie-frac` > 0); without one the window
-    /// has no PCIe stage.  Set before the first `run`.
+    /// has no PCIe stage and no staging blobs.  Set before `init`.
     void set_pcie_share(bool on) {
         pcie_share_ = on;
         sink_.pcie = on;
     }
     /// Diagnostics: GPU timestamps between the stages of every layer (`--window-profile`; each costs a kernel
-    /// launch, ~2 us).  Set before the first `run`; `print_profile` writes the per-stage table to stdout.
-    void set_profile(bool on) { profile_ = on; }
+    /// launch, ~2 us).  Set before capture_all; `print_profile` writes the per-stage table to stdout.
+    void set_profile(bool on) {
+        before_capture("set_profile");
+        profile_ = on;
+    }
     void print_profile() const;
     /// Each layer's router also runs on an estimate of its FFN input from the previous layer's state, on a side branch
     /// of the graph: the layer's FFN read of that state, its gates their running average over the windows, and the
     /// router's logits corrected by a running average of their error.  Once the CPU's rows of a layer are in, `fn`
     /// gets the next layer's prediction (the RAM is idle until the next ring), waited for when it comes later
     /// (`predict_late`).  Without `learn` the averages stay at their start (gates of one half, no correction), so the
-    /// prediction depends on the window alone.  Windows of one token group.  Set before the first `run`.
+    /// prediction depends on the window alone.  Windows of one token group.  Set before capture_all.
     void set_predict(PredictFn fn, void* user, bool learn) {
+        before_capture("set_predict");
         predict_ = fn;
         predict_user_ = user;
         learn_ = learn;
@@ -198,12 +215,16 @@ public:
     cudaEvent_t window_done() const { return done_; }
     /// The pool gives `n` GPU tiers (at most kMaxGpuTiers) a share of each layer (`GpuPlanSink::tier_flag`): each
     /// writes its rows into the pool's rows and raises its flag for the token group, and a branch of the window per
-    /// tier, forked at the ring, takes them into VRAM while the CPU works.  Set before the first `run`.
-    void set_tiers(int n) { n_tiers_ = n; }
+    /// tier, forked at the ring, takes them into VRAM while the CPU works.  Set before capture_all.
+    void set_tiers(int n) {
+        before_capture("set_tiers");
+        n_tiers_ = n;
+    }
     /// GPU tier `t` stores its rows into the main GPU's rows of the window over its peer access (its context reaches
     /// the main GPU's memory: core::PeerLinks): the window takes none of its rows from host memory.  Before the
     /// windows' graphs are made.
     void set_tier_peer(int t, bool rows) {
+        before_capture("set_tier_peer");
         if (t >= 0 && t < kMaxGpuTiers) tier_peer_[t] = rows;
     }
     /// `fn` is asked every ~2 ms while the host waits for a ring: on failure the window's waits are released and `run`
@@ -213,20 +234,61 @@ public:
         watch_user_ = user;
     }
 
-    /// Every window size's graph and the commit's, captured and uploaded now, not at their first window: the
-    /// instantiates and the kernels they load take VRAM, which a start then counts.  After the hooks above are set.
+    /// Every window size's graph and the commit's, captured and uploaded: after the hooks above are set, before the
+    /// first `run` (the instantiates and the kernels they load take VRAM, which a start then counts).  The graphs bake
+    /// in what set_host_rows, set_head_peer, set_split, set_profile, set_predict, set_tiers and set_tier_peer set:
+    /// those refuse once they are captured (std::logic_error).
     bool capture_all(std::string& err);
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0, ms_predict = 0;
-    int64_t windows = 0, predict_late = 0;
+    int64_t predict_late = 0;
     /// Per GPU tier: the layers whose rows came after the CPU's, and the host time from the CPU's rows to theirs.
     int64_t late2[kMaxGpuTiers] = {};
     double ms_late2[kMaxGpuTiers] = {};
 
 private:
+    /// A setter whose value the graphs bake in refuses once one is captured: its host side would no longer match
+    void before_capture(const char* setter) const {
+        if (exec_[1] != nullptr) throw std::logic_error(std::string("verify: ") + setter + " after capture_all");
+    }
     bool capture(int T, std::string& err);
     bool capture_commit(std::string& err);
     class WindowRecorder;   // one window size's graph, as captured (verify.cpp)
+    class WindowRun;        // one window's host side, launched and served (verify.cpp)
+    /// The window's widths, from the geometry and the largest window: what init sizes the buffers by and the
+    /// recordings index them by
+    struct WindowDims {
+        WindowDims() = default;
+        WindowDims(const ModelGeometry& g, int max_t);
+        int64_t N = 0, HC = 0, K = 0, NE = 0;              // n_embd, hc, a token's experts, the experts
+        int64_t C = 0, ZV = 0, HV = 0, HK = 0;             // GDN: conv channels, value width, value and key heads
+        int64_t NH = 0, HD = 0, NKV = 0, IQ = 0, ID = 0;   // QSA: heads, head width, K/V heads, the indexer's heads
+                                                           // and key width
+        int64_t MT = 0;                                    // the largest window (max_t)
+        int64_t HS = 0;                                    // a token's PLE history snapshot, floats
+        lamina::kernels::QsaShapes s;
+        int64_t TS = 0;   // a QSA layer's indexer tail snapshot, floats
+        int SH = -1;      // the compiled shape the kernels are instantiated for (core::kCompiledShapes)
+    };
+    // init's steps
+    bool check(std::string& err) const;
+    bool bind_layers(std::string& err);
+    bool bind_head(std::string& err);
+    bool map_staging(std::string& err);
+    bool make_streams(std::string& err);
+    bool make_arena(std::string& err);
+    void carve(Bump& b);
+    bool upload_tables(std::string& err);
+    /// A window's token groups: one, or two in a split window (set_split), [0, (T + 1) / 2) and the rest, each with
+    /// its share of the staging blobs
+    struct TokenGroups {
+        int n = 1;
+        int begin[2] = {}, end[2] = {};
+        int64_t staging_blobs() const { return n == 2 ? kStagingBlobs / 2 : kStagingBlobs; }
+    };
+    TokenGroups token_groups(int T) const;
+    /// Whether layer `l` of a window of `n_groups` token groups predicts the next layer's experts (set_predict)
+    bool predicts(int64_t l, int n_groups) const;
 
     lamina::kernels::SamplerParams sampling_ = [] {
         lamina::kernels::SamplerParams s;
@@ -234,23 +296,27 @@ private:
         s.temperature = 0.0f;
         return s;
     }();
-    const int32_t* hist_d_ = nullptr;
+    const int32_t* hist_rows_ = nullptr;
+    int32_t* hist_d_ = nullptr;
     int hist_len_ = 0;
     bool head_sampling_ = true;
 
     const WeightTable* wt_ = nullptr;
+    std::vector<FlashLayer> layers_;   // each layer's tensors, bound at init
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
     VerifyHits hits_;
     const NativeEmbed* embed_ = nullptr;
     const NativeHead* head_ = nullptr;
+    HcWeights head_hc_;   // the head's final mixer (output_hc_*)
     int max_t_ = 0;
+    WindowDims d_;
     int last_t_ = 0;
     int64_t last_pos0_ = 0;
-    int32_t last_tokens_[8] = {};
+    int32_t last_tokens_[lamina::kernels::kVerifyMaxT] = {};
     int64_t n_vocab_ = 0;
     Stream cs_;
-    GraphExec exec_[9];
+    GraphExec exec_[lamina::kernels::kVerifyMaxT + 1];   // a graph per window size
     GraphExec commit_exec_;
     bool commit_pending_ = false;
     bool released_ = false;   // a window was given up (run's release): run and commit refuse from then on
@@ -304,8 +370,8 @@ private:
     float* head_full_ = nullptr;         // T whole logits rows (a split head, when wanted)
     uint32_t hand_n_ = 0, done_n_ = 0;   // the split head's counts so far
     bool host_rows_ = false;
-    int32_t ahead_tok_[8] = {};   // the tokens ple_ahead read for
-    Stream copy_;                 // the copy engine's stream (DMA of missed experts)
+    int32_t ahead_tok_[lamina::kernels::kVerifyMaxT] = {};   // the tokens ple_ahead read for
+    Stream copy_;                                            // the copy engine's stream (DMA of missed experts)
     struct FlagSet {
         uint32_t* flag;
         uint32_t value;
@@ -313,26 +379,27 @@ private:
     FlagSet flag_sets_[2 * 64 * 2] = {};   // host-function arguments, one per (layer, group)
     static void fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t bytes);
     static void raise_flag(uint32_t* flag, uint32_t value);
-    int64_t plan_i32_ = 0, plan_ptr_off_ = 0, plan_stride_ = 0;   // a plan block's int32 words, its ptr field, the
-                                                                  // device blocks' stride (see `init`)
+    int64_t plan_i32_ = 0, plan_stride_ = 0;   // a plan block's int32 words (PlanLayout), the device blocks' stride
     int64_t res_words_ = 0;
     GpuPlanSink sink_;
     uint32_t cur_layer_ = 0;
     int cur_group_ = 0;   // cur_layer_'s token group (io_.flagB's index)
     static void publish_plan(void* ctx);
     void set_plan_slot(int grp);
-    bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
-    bool pcie_share_ = true;
-    int groups_[9] = {};
+    bool split_ = false;        // opt-in (--spec-split): exact but slower, see the overlap study
+    bool pcie_share_ = false;   // (set_pcie_share; off as the sink's, as --pcie-frac 0)
+    /// The PCIe share lands in the staging blobs (DMA, Kernel); Direct reads the mapped arena
+    bool stages_pcie() const { return pcie_share_ && sink_.pcie_mode != PcieMode::Direct; }
     // the layers the pool takes the router's Q8_K rows (io_.xk), and its q8_1 rows (io_.xq1: pool_takes_q8_1)
-    std::vector<uint8_t> xk_layer_, x1_layer_;            // x1_layer_: the pool takes the q8_1 rows (pool_takes_q8_1)
-    float* xr_ = nullptr;                                 // Hadamard-folded layers: the FFN input rotated (T rows)
-    const float *had_sx_ = nullptr, *had_sh_ = nullptr;   // their sign vectors on this GPU, n_embd and n_ff floats
+    std::vector<uint8_t> xk_layer_, x1_layer_;      // x1_layer_: the pool takes the q8_1 rows (pool_takes_q8_1)
+    float* xr_ = nullptr;                           // Hadamard-folded layers: the FFN input rotated (T rows)
+    float *had_sx_ = nullptr, *had_sh_ = nullptr;   // their sign vectors, n_embd and n_ff floats (null: identity)
     int64_t xk_stride_ = 0;
-    int n_tiers_ = 0;                     // the GPU tiers (set_tiers)
-    bool tier_peer_[kMaxGpuTiers] = {};   // (set_tier_peer)
-    bool head_peer_ = false;              // (set_head_peer)
-    uint32_t* tier_flag(int grp, int t) const { return io_.flag2.h + (size_t) (grp * kMaxGpuTiers + t) * 16; }
+    int n_tiers_ = 0;                       // the GPU tiers (set_tiers)
+    bool tier_peer_[kMaxGpuTiers] = {};     // (set_tier_peer)
+    bool head_peer_ = false;                // (set_head_peer)
+    static constexpr int kFlagWords = 16;   // a flag's own 64-byte line, in words
+    uint32_t* tier_flag(int grp, int t) const { return io_.flag2.h + (size_t) (grp * kMaxGpuTiers + t) * kFlagWords; }
     int32_t* list2_ = nullptr;
     int64_t list2_stride_ = 0;
     WatchFn watch_ = nullptr;
@@ -385,7 +452,7 @@ private:
     float* tail_snap_ = nullptr;   // per QSA layer
     int32_t* sel_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *hit_out_ = nullptr;
-    int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr;
+    int32_t* ids_ = nullptr;
     unsigned* ring_count_ = nullptr;   // verify_router's block counters: the layer's, the prediction's
     float* plogits_ = nullptr;         // the predictions' logits, by layer parity
     float* pw_ = nullptr;              // the next layer's router (prediction)
@@ -397,12 +464,12 @@ private:
     int32_t* dplan_ = nullptr;                 // the main GPU's hit plans, decided on the device
     int32_t* res_ = nullptr;                   // the residency snapshot, copied as a window starts
     unsigned long long* slot_ptr_ = nullptr;   // each VRAM slot's address
-    uint8_t* staging_ = nullptr;               // VRAM slots for the PCIe share of the misses
+    uint8_t* staging_ = nullptr;               // VRAM slots for the PCIe share of the misses (stages_pcie)
     static constexpr int64_t kStagingBlobs = 16;
     uint8_t* nat_xq_ = nullptr;   // q8_1 activations for a native pack's grouped experts
     DeviceBuffer xk_dev_;         // --expert-math exact: the window's Q8_K rows for the hits (their own allocation)
     void* hit_scratch_ = nullptr;
-    float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
+    float *head_mixed_ = nullptr, *head_logits_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;

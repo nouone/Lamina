@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <exception>
 #include <functional>
 #include <string>
 #include <thread>
@@ -25,10 +26,8 @@ struct Drive {
     double cpu_ms = 0;
     int64_t calls = 0;
     int64_t records = 0;   // --dump-routing's
-    /// THE ROUTING TRACE (--dump-routing).  `drive_pool` is called once per layer from the main loop - the workers live
-    /// inside `expert_pool_dispatch` - so a single FILE* here needs no locking.  `d.layers` is the CURRENT layer on
-    /// entry (the adapter increments it as it walks the blob), which is why the layer index comes from there rather
-    /// than from a counter of our own.
+    /// THE ROUTING TRACE (--dump-routing).  `drive_pool_multi` is called once a layer and token group from the window's
+    /// ring - the workers live inside `expert_pool_dispatch_multi` - so a single FILE* here needs no locking.
     std::FILE* routing = nullptr;
     /// The first GPU's adaptive tier: its copies cross that GPU's link, and while they ran they slowed the window's
     /// own transfers there (the router's rows and doorbell to the host, the CPU's rows to the combine) by 20-60 us a
@@ -89,13 +88,25 @@ struct Drive {
     bool power_log_tried = false;
     Clock::time_point power_last{};   // the round it last logged
     /// The adaptive tiers' update (ranking, the second tier's first copies) on a thread of its own, started at the
-    /// window's tail and joined before the next window.
-    std::function<bool()> adapt;
+    /// window's tail and joined before the next window; `adapt_err` its failure.  Its exception is a failed update:
+    /// past the thread's function it would end the process, lamina's server with it.
+    std::function<bool(std::string& err)> adapt;
     std::thread adapt_thr;
     bool adapt_ok = true;
+    std::string adapt_err;
     void start_adapt() {
         adapt_ok = true;
-        adapt_thr = std::thread([this] { adapt_ok = adapt(); });
+        adapt_thr = std::thread([this] {
+            try {
+                adapt_ok = adapt(adapt_err);
+            } catch (const std::exception& e) {
+                adapt_err = std::string("the adaptive tiers' update: ") + e.what();
+                adapt_ok = false;
+            } catch (...) {   // (a Fatal: said where it was thrown)
+                adapt_err = "the adaptive tiers' update failed";
+                adapt_ok = false;
+            }
+        });
     }
     bool join_adapt() {
         if (adapt_thr.joinable()) adapt_thr.join();

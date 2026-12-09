@@ -1,14 +1,17 @@
 // src/prefill/split.cpp - see include/lamina/prefill/split.hpp.
 #include "lamina/prefill/split.hpp"
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
-#include "lamina/core/cuda_host.hpp"
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/layout.hpp"
+#include "lamina/core/native_dense.hpp"
 #include "lamina/core/native_head.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/prefill/experts.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -19,17 +22,15 @@
 #include <exception>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 
 namespace lamina::prefill {
 namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr int64_t SUB = 2048;   // the prompt path's sub-chunk (prefill.cpp): the residual goes across in these
+constexpr int64_t SUB = ExpertRunner::kInputPieceTokens;   // a sub-chunk: the residual goes across in these
 uint64_t up(uint64_t n) { return (n + 255) & ~255ull; }
-/// NativeDense's zeroed tail after each native matrix: the prompt path's MMQ reads past the last row of one whose rows
-/// are not whole 256-value steps (the shared expert's down projection, 640)
-constexpr uint64_t kNativeTail = 4096;
 
 /// A copy of `bytes` from `src` to `dst`, each a device pointer on its own GPU.
 struct Run {
@@ -76,8 +77,8 @@ struct Job {
     const int64_t* tokens = nullptr;
     int64_t T = 0, p0 = 0;
     bool run_end = false;
-    std::vector<cudaEvent_t> landed;
-    const float* src = nullptr;   // the stage pulls: the stage before's rows, on its GPU src_dev
+    std::vector<cudaEvent_t> landed;   // the stage before's (out_end)
+    const float* src = nullptr;        // the stage pulls: the stage before's rows, on its GPU src_dev
     int src_dev = -1;
     std::vector<std::pair<int64_t, void*>> marks;   // set_marks' in (p0, p0 + T]
 };
@@ -108,7 +109,8 @@ struct PromptSplit::Impl {
 /// prompt path, or the stage before on its own thread) hands it each chunk's residual through SplitOut.
 struct PromptSplit::Impl::St final : public SplitOut {
     Impl* im = nullptr;
-    bool last = false;   // the model's last layers: the draft layer's prompt K/V are its work
+    St* before = nullptr;   // the stage that hands it its chunks (null: the main GPU's prompt path)
+    bool last = false;      // the model's last layers: the draft layer's prompt K/V are its work
     int dev = -1;
     int64_t at = 0, end = 0;                       // its layers
     int64_t run_p0 = 0, run_T = 0;                 // the chunk its prompt path runs (PromptSplit::on_progress)
@@ -117,7 +119,8 @@ struct PromptSplit::Impl::St final : public SplitOut {
     // the dense weights of its layers and, the last stage, the draft layer's prompt-K/V weights: the main GPU's rows,
     // the copies' layout, and this GPU's table of its copies
     std::vector<Tensor> tensors;
-    uint64_t dkv_off[10] = {}, dkv_bytes[10] = {};   // MtpPromptKv's weights, in its field order
+    uint64_t dkv_off[core::kMtpPromptKvWeights] = {},
+             dkv_bytes[core::kMtpPromptKvWeights] = {};   // MtpPromptKv's weights, in each_weight's order
     uint64_t wbytes = 0;
     struct WSrc {
         const void* dev;
@@ -135,21 +138,21 @@ struct PromptSplit::Impl::St final : public SplitOut {
     core::MtpPromptKv dkv2;
     uint8_t *w_base = nullptr, *draft_base = nullptr;
     // its stage stream and copy stream; the main GPU's stream for the copies to and from its session
-    cudaStream_t s2 = nullptr, cp2 = nullptr, back = nullptr;
-    std::vector<cudaEvent_t> ev_in;   // its GPU: a piece of the residual is in the stage's buffers
-    cudaEvent_t ev_free = nullptr;    // its GPU: the pinned residual has been read
+    core::Stream s2, cp2, back;
+    std::vector<core::Event> ev_in;   // its GPU: a piece of the residual is in the stage's buffers
+    core::Event ev_free;              // its GPU: the pinned residual has been read
     // it takes its residual from the stage before's rows by peer copies (that stage's GPU and its own have peer
     // access), no pinned buffer between them: the stage before writes its next chunk's rows once they are copied
     bool pull = false;
-    cudaEvent_t ev_a = nullptr;   // its GPU's last use of the staging buffer
-    cudaEvent_t ev_m = nullptr;   // the main GPU's last use of the staging buffer
-    float* host_R = nullptr;      // pinned, portable: [max_chunk, hc * n_embd] (none with `pull`)
-    uint8_t* stage = nullptr;     // pinned, portable (none with `peer`)
+    core::Event ev_a;         // its GPU's last use of the staging buffer
+    core::Event ev_m;         // the main GPU's last use of the staging buffer
+    core::HostAlloc host_R;   // pinned, portable: [max_chunk, hc * n_embd] floats (none with `pull`)
+    core::HostAlloc stage;    // pinned, portable (none with `peer`)
     uint64_t stage_bytes = 0;
     bool peer = false;   // its GPU and the main one have peer access (core::PeerLinks): stage_copy's copies are direct
     // (with `peer`) its GPU's stream for the copies it makes, beside cp2: a copy to the main GPU runs at that one's
     // link's rate, and the residual's pieces on cp2 would wait behind it
-    cudaStream_t cpx = nullptr;
+    core::Stream cpx;
     // its thread and its queue
     std::thread th;
     std::mutex mu;
@@ -160,11 +163,14 @@ struct PromptSplit::Impl::St final : public SplitOut {
     int64_t pushed = 0, taken = 0;   // chunks handed on, and those whose residual the stage has read
     int64_t ran_pos = -1;            // ran(): the main thread's checkpoint decisions up to there are made
     std::vector<std::pair<int64_t, void*>> ckpts;
+    // the marks of the chunk its prompt path runs, which the stage after it takes with that chunk (out_end, on this
+    // stage's thread): by then the main thread may have set the next run's
+    std::vector<std::pair<int64_t, void*>> chunk_marks;
 
     const core::QsaState& main_qsa(size_t i) const { return im->ss->qsa_states[qsa_main[i]]; }
 
-    /// After its thread has ended: its prompt path and its streams with its GPU current, the main GPU's copy stream
-    /// with that one; the main GPU is current afterwards.
+    /// After its thread has ended: its streams' work done and its prompt path ended with its GPU current, the main
+    /// GPU's copy stream's work done, before its owners give back what they read; the current device stays.
     ~St() override {
         if (th.joinable()) {
             {
@@ -175,37 +181,27 @@ struct PromptSplit::Impl::St final : public SplitOut {
             th.join();
         }
         if (dev < 0) return;
-        cudaSetDevice(dev);
-        for (cudaStream_t x : {s2, cp2, cpx})
-            if (x) cudaStreamSynchronize(x);
-        own_p.reset();
-        for (cudaStream_t x : {s2, cp2, cpx})
-            if (x) cudaStreamDestroy(x);
-        for (cudaEvent_t e : ev_in)
-            if (e) cudaEventDestroy(e);
-        for (cudaEvent_t e : {ev_free, ev_a})
-            if (e) cudaEventDestroy(e);
-        cudaSetDevice(im->main);
-        if (back) {
-            cudaStreamSynchronize(back);
-            cudaStreamDestroy(back);
+        {
+            const core::OnDevice scope(dev);
+            for (cudaStream_t x : {s2.get(), cp2.get(), cpx.get()})
+                if (x != nullptr) cudaStreamSynchronize(x);
+            own_p.reset();
         }
-        if (ev_m) cudaEventDestroy(ev_m);
-        if (host_R) cudaFreeHost(host_R);
-        if (stage) cudaFreeHost(stage);
+        if (back != nullptr) cudaStreamSynchronize(back);
     }
 
     /// `runs` through the staging buffer, a buffer's worth at a time: from the main GPU's memory to this stage's
     /// (`in`) or back.  Each side's copies go out once the buffer is theirs, waited for on the host: a copy queued
     /// behind a wait holds up every copy queued after it on its GPU's copy engine (another stage's too).  The last
-    /// batch's copies to the reading side are left running (`last_read`).  The caller may have either device current.
+    /// batch's copies to the reading side are left running (`last_read`).  The caller may have either device current,
+    /// and has it again on every return (the stage's thread sets its device once).
     cudaEvent_t last_read = nullptr;
     bool stage_copy(const std::vector<Run>& runs, bool in, std::string& e) {
-        int cur = 0;
-        cudaGetDevice(&cur);
+        const core::OnDevice keep(-1);
         if (peer) {
             // one copy each, on the stream of the card that makes it (its context has the other's memory: a copy on
-            // the other card's stream the driver would stage through host memory), behind the writer's work so far;
+            // the other card's stream the driver would stage through host memory), behind the writer's work so far
+            // and the reader's (its own writes to the runs' destinations: `begin` zeroes a stage's copies on cp2);
             // the reader's stream after them, and the writer's next writes to the runs' sources after their reads
             const int wdev = in ? im->main : dev, rdev = in ? dev : im->main;
             cudaStream_t ws = in ? back : cp2, rs = in ? cp2 : back;
@@ -216,8 +212,11 @@ struct PromptSplit::Impl::St final : public SplitOut {
             cudaStream_t ms = here ? cpx : (in ? ws : rs);
             cudaSetDevice(wdev);
             cudaEventRecord(wev, ws);   // the writer's work so far
+            cudaSetDevice(rdev);
+            cudaEventRecord(rev, rs);   // the reader's
             cudaSetDevice(maker);
             if (ms != ws) cudaStreamWaitEvent(ms, wev, 0);
+            if (ms != rs) cudaStreamWaitEvent(ms, rev, 0);
             for (const Run& r : runs)
                 if (r.bytes > 0) cudaMemcpyPeerAsync(r.dst, rdev, r.src, wdev, (size_t) r.bytes, ms);
             // the maker's side's event after the copies, on their stream (its other streams go on: the residual's
@@ -235,7 +234,6 @@ struct PromptSplit::Impl::St final : public SplitOut {
                 cudaEventRecord(rev, rs);
             }
             last_read = rev;
-            cudaSetDevice(cur);
             const cudaError_t x = cudaGetLastError();
             if (x != cudaSuccess) {
                 e = std::string("prompt split: peer copies: ") + cudaGetErrorString(x);
@@ -258,7 +256,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
             cudaSetDevice(wdev);
             uint64_t o = 0;
             for (const Run& r : batch) {
-                cudaMemcpyAsync(stage + o, r.src, (size_t) r.bytes, cudaMemcpyDeviceToHost, ws);
+                cudaMemcpyAsync(stage.as<uint8_t>() + o, r.src, (size_t) r.bytes, cudaMemcpyDeviceToHost, ws);
                 o += up(r.bytes);
             }
             cudaEventRecord(wev, ws);
@@ -269,7 +267,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
             cudaSetDevice(rdev);
             o = 0;
             for (const Run& r : batch) {
-                cudaMemcpyAsync(r.dst, stage + o, (size_t) r.bytes, cudaMemcpyHostToDevice, rs);
+                cudaMemcpyAsync(r.dst, stage.as<uint8_t>() + o, (size_t) r.bytes, cudaMemcpyHostToDevice, rs);
                 o += up(r.bytes);
             }
             cudaEventRecord(rev, rs);
@@ -293,9 +291,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
                 r.dst += n;
                 r.bytes -= n;
             }
-        const bool ok = flush();
-        cudaSetDevice(cur);
-        return ok;
+        return flush();
     }
 
     /// The runs of cells [c0, c1) of every QSA layer here (and the pooled keys of their blocks), from this stage's
@@ -335,7 +331,6 @@ struct PromptSplit::Impl::St final : public SplitOut {
         for (size_t i = 0; i < qsa2.size(); ++i) {
             add(qsa2[i].idx_tail, main_qsa(i).idx_tail, (uint64_t) (s.idx_block - 1) * row);
             add(qsa2[i].idx_dead, main_qsa(i).idx_dead, row);
-            add(qsa2[i].idx_block_pos, main_qsa(i).idx_block_pos, 4);
         }
     }
 
@@ -367,11 +362,13 @@ struct PromptSplit::Impl::St final : public SplitOut {
         qsa_runs(0, im->pos0, false, runs);
         if (!stage_copy(runs, true, e)) return false;
         cudaStreamWaitEvent(s2, ev_a, 0);   // the stage's work after its state and weights
-        cudaEvent_t w_done = nullptr;
-        cudaEventCreateWithFlags(&w_done, cudaEventDisableTiming);
+        core::Event w_done;
+        if (!w_done.create(cudaEventDisableTiming)) {
+            e = "prompt split: copy in: an event";
+            return false;
+        }
         cudaEventRecord(w_done, cp2);
         cudaStreamWaitEvent(s2, w_done, 0);
-        cudaEventDestroy(w_done);
         if (cudaStreamSynchronize(cp2) != cudaSuccess) {
             e = std::string("prompt split: copy in: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -391,7 +388,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
         // before's rows, copied from there - (a copy queued behind a wait would hold up another stage's copies on
         // this GPU's engine) and, a stage that hands its own on, once the last chunk's rows in its place have gone out
         float* R = p.residual();
-        const cudaEvent_t* gone = nullptr;
+        const core::Event* gone = nullptr;
         if (!p.out_gone(gone, e)) return false;
         for (int64_t k = 0; k < n; ++k) {
             const int64_t P = std::min(SUB, j.T - k * SUB);
@@ -403,8 +400,8 @@ struct PromptSplit::Impl::St final : public SplitOut {
             if (j.src != nullptr)
                 cudaMemcpyPeerAsync(R + k * SUB * D, dev, j.src + k * SUB * D, j.src_dev, (size_t) (P * D * 4), cp2);
             else
-                cudaMemcpyAsync(R + k * SUB * D, host_R + k * SUB * D, (size_t) (P * D * 4), cudaMemcpyHostToDevice,
-                                cp2);
+                cudaMemcpyAsync(R + k * SUB * D, host_R.as<float>() + k * SUB * D, (size_t) (P * D * 4),
+                                cudaMemcpyHostToDevice, cp2);
             cudaEventRecord(ev_in[(size_t) k], cp2);
         }
         cudaEventRecord(ev_free, cp2);
@@ -432,6 +429,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
         std::vector<std::pair<int64_t, void*>> inside, at_end;
         for (const auto& k : j.marks) (k.first < j.p0 + j.T ? inside : at_end).push_back(k);
         p.set_marks(inside);   // (set_marks reserved its buffers)
+        chunk_marks = j.marks;
         if (!p.run(j.tokens, j.T, j.p0, e)) {
             p.checkpoint_wait();
             return false;
@@ -535,10 +533,10 @@ struct PromptSplit::Impl::St final : public SplitOut {
             return nullptr;
         }
         if (this == im->st.front().get()) im->self->ms_first_waited += core::ms_since(t0);
-        return host_R;
+        return host_R.as<float>();
     }
 
-    bool out_end(const int64_t* tokens, int64_t T, int64_t pos0, const cudaEvent_t* landed, int64_t piece, bool run_end,
+    bool out_end(const int64_t* tokens, int64_t T, int64_t pos0, const core::Event* landed, int64_t piece, bool run_end,
                  const float* src, int src_dev, std::string& e) override {
         if (piece != SUB || T > im->max_chunk || (src != nullptr) != pull) {
             e = "prompt split: a chunk out of range";
@@ -553,7 +551,9 @@ struct PromptSplit::Impl::St final : public SplitOut {
         j.landed.assign(landed, landed + (T + SUB - 1) / SUB);
         j.src = src;
         j.src_dev = src_dev;
-        for (const auto& k : im->marks)
+        // the chunk's marks: the main thread hands on the main GPU's chunks while their run's are set, a stage before
+        // its own chunk (chunk_marks)
+        for (const auto& k : before != nullptr ? before->chunk_marks : im->marks)
             if (k.first > pos0 && k.first <= pos0 + T) j.marks.push_back(k);
         {
             std::lock_guard<std::mutex> lk(mu);
@@ -568,7 +568,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
         return true;
     }
 
-    bool out_taken(const cudaEvent_t*& read, std::string& e) override {
+    bool out_taken(const core::Event*& read, std::string& e) override {
         read = nullptr;
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk, [&] { return failed || taken >= pushed; });
@@ -586,8 +586,7 @@ PromptSplit::PromptSplit() : impl_(new Impl) { impl_->self = this; }
 PromptSplit::~PromptSplit() {
     Impl& m = *impl_;
     if (m.st.empty()) return;
-    int cur = 0;
-    cudaGetDevice(&cur);
+    const core::OnDevice keep(-1);
     // in the layers' order: a stage's thread ends before the stage it hands chunks to, whose pointer its prompt path
     // holds until then
     for (auto& sp : m.st) {
@@ -600,23 +599,25 @@ PromptSplit::~PromptSplit() {
         if (t.th.joinable()) t.th.join();
     }
     m.st.clear();
-    cudaSetDevice(cur);
+}
+
+std::string PromptSplit::stages_problem(const std::vector<Stage>& stages, const core::ModelGeometry& g) {
+    if (stages.empty() || stages.size() > 2) return "--prompt-split: one or two stages after the main GPU's";
+    const int64_t lo = g.ple_layer + 1;   // (the main GPU's prompt path runs the PLE block)
+    for (size_t i = 0; i < stages.size(); ++i)
+        if (stages[i].first < lo || stages[i].first >= g.n_layers || (i > 0 && stages[i].first <= stages[i - 1].first))
+            return "--prompt-split: each stage's first layer must be " + std::to_string(lo) + ".." +
+                   std::to_string(g.n_layers - 1) + " (past the PLE block's layer " + std::to_string(g.ple_layer) +
+                   "), above the stage before it";
+    return "";
 }
 
 bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::ModelGeometry& g,
                        core::SessionState& ss, core::MtpDrafter* mtp, const std::vector<Stage>& stages, int main_device,
                        core::ExpertSource* src, int64_t max_chunk, std::string& err) {
     Impl& m = *impl_;
-    if (stages.empty() || stages.size() > 2) {
-        err = "--prompt-split: one or two stages after the main GPU's";
-        return false;
-    }
-    for (size_t i = 0; i < stages.size(); ++i)
-        if (stages[i].first < 2 || stages[i].first >= g.n_layers || (i > 0 && stages[i].first <= stages[i - 1].first)) {
-            err = "--prompt-split: each stage's first layer must be 2.." + std::to_string(g.n_layers - 1) +
-                  ", above the stage before it";
-            return false;
-        }
+    err = stages_problem(stages, g);
+    if (!err.empty()) return false;
     // the last stage gathers the draft layer's token rows on its own GPU: from VRAM it could not
     if (mtp != nullptr && !first.embed().mapped()) {
         err = "--prompt-split: the draft layer's prompt K/V need the token embedding in mapped host memory";
@@ -629,12 +630,13 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
     m.mtp = mtp;
     m.main = main_device;
     m.max_chunk = max_chunk;
-    m.shapes = core::qsa_shapes(g);
+    m.shapes = lamina::kernels::qsa_shapes(g);
     const int64_t D = g.hc * g.n_embd;
     for (size_t i = 0; i < stages.size(); ++i) {
         m.st.push_back(std::make_unique<Impl::St>());
         Impl::St& t = *m.st.back();
         t.im = &m;
+        t.before = i > 0 ? m.st[i - 1].get() : nullptr;
         t.last = i + 1 == stages.size();
         t.dev = stages[i].device;
         t.at = stages[i].first;
@@ -645,22 +647,14 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
         const bool drafts = t.last && mtp != nullptr;
         // ---- the tensors of its layers, and (the last stage) the draft layer's prompt-K/V weights
         for (const auto& [name, ref] : wt.all()) {
-            if (name.rfind("blk.", 0) != 0) continue;
-            const int64_t l = std::atoll(name.c_str() + 4);
-            if (l < t.at || l >= t.end) continue;
+            const int64_t l = lamina::block_layer(name);
+            if (l < 0 || l < t.at || l >= t.end) continue;
             Tensor x;
             x.name = name;
             x.ref = ref;
             x.bytes[0] = ref.data != nullptr ? ref.bytes : 0;
-            if (ref.native_data != nullptr) {
-                int be = 0, bb = 0;
-                if (!lamina::block_geometry((uint32_t) ref.native_type, be, bb) || be <= 0 ||
-                    (ref.ne0 * ref.ne1) % be != 0) {
-                    err = "--prompt-split: " + name + " has a native type without a block geometry";
-                    return false;
-                }
-                x.bytes[1] = (uint64_t) (ref.ne0 * ref.ne1 / be) * (uint64_t) bb + kNativeTail;   // its tail copied too
-            }
+            if (ref.native_data != nullptr)   // NativeDense's allocation, its zeroed tail too
+                x.bytes[1] = core::native_dense_bytes((uint32_t) ref.native_type, ref.ne0, ref.ne1) + kWeightPad;
             if (ref.hc_codes != nullptr) x.bytes[2] = (uint64_t) (ref.ne0 * ref.ne1);
             if (ref.hc_scales != nullptr) x.bytes[3] = (uint64_t) (ref.ne0 * ref.ne1 / 32) * 2;
             for (int k = 0; k < 4; ++k) {
@@ -669,14 +663,13 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
             }
             t.tensors.push_back(std::move(x));
         }
-        const void* dkv_src[10] = {};
+        const void* dkv_src[core::kMtpPromptKvWeights] = {};
         if (drafts) {
             const core::MtpPromptKv k = mtp->prompt_kv();
-            const void* f[10] = {k.norm_emb, k.norm_hidden, k.fc_emb, k.fc_hidden, k.hc_norm,
-                                 k.hc_down,  k.hc_up,       k.k_proj, k.v_proj,    k.k_norm};
-            for (int q = 0; q < 10; ++q) {
-                dkv_src[q] = f[q];
-                t.dkv_bytes[q] = f[q] != nullptr ? mtp->tensor_bytes(f[q]) : 0;
+            int n = 0;
+            core::MtpPromptKv::each_weight(k, [&](const void* w) { dkv_src[n++] = w; });
+            for (int q = 0; q < core::kMtpPromptKvWeights; ++q) {
+                t.dkv_bytes[q] = dkv_src[q] != nullptr ? mtp->tensor_bytes(dkv_src[q]) : 0;
                 if (t.dkv_bytes[q] == 0) {
                     err = "--prompt-split: a draft layer weight has no size";
                     return false;
@@ -691,7 +684,8 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
             for (int k = 0; k < 4; ++k)
                 if (x.bytes[k] > 0) t.wsrc.push_back({d[k], x.off[k], x.bytes[k]});
         }
-        for (int q = 0; q < 10 && drafts; ++q) t.wsrc.push_back({dkv_src[q], t.dkv_off[q], t.dkv_bytes[q]});
+        for (int q = 0; q < core::kMtpPromptKvWeights && drafts; ++q)
+            t.wsrc.push_back({dkv_src[q], t.dkv_off[q], t.dkv_bytes[q]});
         // ---- the layers' state indices
         for (int64_t l = 0, qi = 0, gi = 0; l < g.n_layers; ++l) {
             if (core::is_qsa_layer(g, l)) {
@@ -709,16 +703,21 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
                   " hold no attention layer: a stage needs one";
             return false;
         }
-        // ---- its GPU's side
-        cudaSetDevice(t.dev);
+        // ---- the main GPU's copy stream for its copies, then its GPU's side
+        if (!t.back.create(cudaStreamNonBlocking) || !t.ev_m.create(cudaEventDisableTiming)) {
+            err = "--prompt-split: the main GPU's copy stream";
+            return false;
+        }
+        const core::OnDevice scope(t.dev);
+        if (!scope.ok) {
+            err = "--prompt-split: " + core::device_refused(t.dev);
+            return false;
+        }
         int least = 0, greatest = 0;
         cudaDeviceGetStreamPriorityRange(&least, &greatest);
-        t.ev_in.assign((size_t) ((max_chunk + SUB - 1) / SUB), nullptr);
-        bool ok = cudaStreamCreateWithPriority(&t.s2, cudaStreamNonBlocking, least) == cudaSuccess &&
-                  cudaStreamCreateWithFlags(&t.cp2, cudaStreamNonBlocking) == cudaSuccess &&
-                  cudaEventCreateWithFlags(&t.ev_free, cudaEventDisableTiming) == cudaSuccess &&
-                  cudaEventCreateWithFlags(&t.ev_a, cudaEventDisableTiming) == cudaSuccess;
-        for (cudaEvent_t& e : t.ev_in) ok = ok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
+        bool ok = t.s2.create(cudaStreamNonBlocking, least) && t.cp2.create(cudaStreamNonBlocking) &&
+                  t.ev_free.create(cudaEventDisableTiming) && t.ev_a.create(cudaEventDisableTiming) &&
+                  core::create_events(t.ev_in, (size_t) ((max_chunk + SUB - 1) / SUB), cudaEventDisableTiming);
         // a chunk's cells of every K/V state here and the pooled keys of their blocks, through one staging buffer
         {
             uint64_t per_cell =
@@ -735,7 +734,7 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
             return v == nullptr || std::atoi(v) != 0;
         }();
         t.peer = split_peer && core::PeerLinks::get().maker(main_device, t.dev) >= 0;
-        if (t.peer) ok = ok && cudaStreamCreateWithFlags(&t.cpx, cudaStreamNonBlocking) == cudaSuccess;
+        if (t.peer) ok = ok && t.cpx.create(cudaStreamNonBlocking);
         // its residual from the stage before's rows by peer copies where that stage's GPU and this one have peer
         // access, and no pinned buffer (LAMINA_P2P_RESIDUAL=0, an A/B: through it, as without peer access)
         static const bool residual_peer = [] {
@@ -744,13 +743,9 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
         }();
         const int from = i == 0 ? main_device : stages[i - 1].device;
         t.pull = residual_peer && core::PeerLinks::get().maker(from, t.dev) >= 0;
-        ok = ok &&
-             (t.pull || cudaHostAlloc((void**) &t.host_R, (size_t) max_chunk * (size_t) D * 4, cudaHostAllocPortable) ==
-                            cudaSuccess) &&
-             (t.peer || cudaHostAlloc((void**) &t.stage, (size_t) t.stage_bytes, cudaHostAllocPortable) == cudaSuccess);
+        ok = ok && (t.pull || t.host_R.alloc((size_t) max_chunk * (size_t) D * 4, cudaHostAllocPortable)) &&
+             (t.peer || t.stage.alloc((size_t) t.stage_bytes, cudaHostAllocPortable));
         if (!ok) {
-            (void) cudaGetLastError();
-            cudaSetDevice(main_device);
             err = "--prompt-split: a stage's streams, events or pinned buffers";
             return false;
         }
@@ -779,14 +774,7 @@ bool PromptSplit::init(Prefill& first, const core::WeightTable& wt, const core::
         if (!m.order.empty()) t.p.set_order(m.order);
         if (!t.p.init(t.wt2, first.embed(), g, t.ss2, src, stages[i].cache, stages[i].res, max_chunk, t.s2,
                       stages[i].offload, err)) {
-            cudaSetDevice(main_device);
             err = "--prompt-split: " + err;
-            return false;
-        }
-        cudaSetDevice(main_device);
-        if (cudaStreamCreateWithFlags(&t.back, cudaStreamNonBlocking) != cudaSuccess ||
-            cudaEventCreateWithFlags(&t.ev_m, cudaEventDisableTiming) != cudaSuccess) {
-            err = "--prompt-split: the main GPU's copy stream";
             return false;
         }
     }
@@ -804,7 +792,6 @@ void PromptSplit::set_order(const std::vector<int32_t>& order) {
     impl_->order = order;
     for (auto& t : impl_->st) t->p.set_order(order);
 }
-bool PromptSplit::active() const { return impl_->on; }
 const PrefillStats& PromptSplit::stats(int stage) const { return impl_->st[(size_t) stage]->p.stats(); }
 void PromptSplit::set_profile(bool on) {
     for (auto& t : impl_->st) t->p.profile = on;
@@ -825,67 +812,56 @@ bool PromptSplit::begin(const std::vector<Region>& regions, int64_t chunk, int64
         err = "prompt split: a region for each stage";
         return false;
     }
-    int cur = 0;
-    cudaGetDevice(&cur);
     if (m.mtp != nullptr) m.first_cell = m.mtp->prompt_kv().first_cell;
-    for (size_t i = 0; i < m.st.size(); ++i) {
-        Impl::St& t = *m.st[i];
-        // the copies after the stage's buffers, whose copies ahead take what is left: bytes_for sized that for the
-        // residency before the loan, which made more of its experts stream
-        const uint64_t fixed = t.bytes_for(chunk, cells) - up(t.p.bytes_for(chunk));
-        if (regions[i].base == nullptr || regions[i].bytes < fixed + (64ull << 20)) {
-            cudaSetDevice(cur);
-            err = "prompt split: a stage's region is too small";
-            return false;
-        }
-        cudaSetDevice(t.dev);
-        uint8_t* p = (uint8_t*) regions[i].base;
-        const uint64_t pb = (regions[i].bytes - fixed) & ~255ull;
-        if (!t.p.bind(p, pb, chunk, err)) {
-            cudaSetDevice(cur);
-            return false;
-        }
-        p += pb;
-        t.w_base = p;
-        p += up(t.wbytes);
-        // the weights' rows on its GPU
-        for (const Tensor& x : t.tensors) {
-            core::WeightRef r = x.ref;
-            r.data = x.bytes[0] ? t.w_base + x.off[0] : nullptr;
-            r.native_data = x.bytes[1] ? t.w_base + x.off[1] : nullptr;
-            r.hc_codes = x.bytes[2] ? (const int8_t*) (t.w_base + x.off[2]) : nullptr;
-            r.hc_scales = x.bytes[3] ? (const uint16_t*) (t.w_base + x.off[3]) : nullptr;
-            r.native_q8_1 = nullptr;
-            t.wt2.put(x.name, r);
-        }
-        if (t.last && m.mtp != nullptr) {
-            const uint8_t* w = t.w_base;
-            t.dkv2.norm_emb = (const float*) (w + t.dkv_off[0]);
-            t.dkv2.norm_hidden = (const float*) (w + t.dkv_off[1]);
-            t.dkv2.fc_emb = w + t.dkv_off[2];
-            t.dkv2.fc_hidden = w + t.dkv_off[3];
-            t.dkv2.hc_norm = (const float*) (w + t.dkv_off[4]);
-            t.dkv2.hc_down = (const uint16_t*) (w + t.dkv_off[5]);
-            t.dkv2.hc_up = (const uint16_t*) (w + t.dkv_off[6]);
-            t.dkv2.k_proj = w + t.dkv_off[7];
-            t.dkv2.v_proj = w + t.dkv_off[8];
-            t.dkv2.k_norm = (const float*) (w + t.dkv_off[9]);
-        }
-        // its session state's copies, zeroed (the prefix's cells and the state at pos0 come in on its thread)
-        for (core::QsaState& q : t.qsa2) {
-            const uint64_t n = core::qsa_state_prompt_init(*m.geo, cells, 0, true, core::qsa_kv_format(), p, q, t.cp2);
-            if (n == 0) {
-                cudaSetDevice(cur);
-                err = "prompt split: the K/V copies";
+    {
+        const core::OnDevice keep(-1);   // (each stage's buffers bound with its GPU current)
+        for (size_t i = 0; i < m.st.size(); ++i) {
+            Impl::St& t = *m.st[i];
+            // the copies after the stage's buffers, whose copies ahead take what is left: bytes_for sized that for the
+            // residency before the loan, which made more of its experts stream
+            const uint64_t fixed = t.bytes_for(chunk, cells) - up(t.p.bytes_for(chunk));
+            if (regions[i].base == nullptr || regions[i].bytes < fixed + (64ull << 20)) {
+                err = "prompt split: a stage's region is too small";
                 return false;
             }
-            p += up(n);
+            cudaSetDevice(t.dev);
+            uint8_t* p = (uint8_t*) regions[i].base;
+            const uint64_t pb = (regions[i].bytes - fixed) & ~255ull;
+            if (!t.p.bind(p, pb, chunk, err)) {
+                return false;
+            }
+            p += pb;
+            t.w_base = p;
+            p += up(t.wbytes);
+            // the weights' rows on its GPU
+            for (const Tensor& x : t.tensors) {
+                core::WeightRef r = x.ref;
+                r.data = x.bytes[0] ? t.w_base + x.off[0] : nullptr;
+                r.native_data = x.bytes[1] ? t.w_base + x.off[1] : nullptr;
+                r.hc_codes = x.bytes[2] ? (const int8_t*) (t.w_base + x.off[2]) : nullptr;
+                r.hc_scales = x.bytes[3] ? (const uint16_t*) (t.w_base + x.off[3]) : nullptr;
+                t.wt2.put(x.name, r);
+            }
+            if (t.last && m.mtp != nullptr) {
+                int n = 0;
+                core::MtpPromptKv::each_weight(
+                    t.dkv2, [&](auto& w) { w = (std::remove_reference_t<decltype(w)>) (t.w_base + t.dkv_off[n++]); });
+            }
+            // its session state's copies, zeroed (the prefix's cells and the state at pos0 come in on its thread)
+            for (core::QsaState& q : t.qsa2) {
+                const uint64_t n =
+                    core::qsa_state_prompt_init(*m.geo, cells, 0, true, core::qsa_kv_format(), p, q, t.cp2);
+                if (n == 0) {
+                    err = "prompt split: the K/V copies";
+                    return false;
+                }
+                p += up(n);
+            }
+            t.ss2.gdn_state = (float*) p;
+            p += up((uint64_t) t.gdn_count * core::gdn_state_floats(*m.geo) * 4);
+            t.draft_base = p;
         }
-        t.ss2.gdn_state = (float*) p;
-        p += up((uint64_t) t.gdn_count * core::gdn_state_floats(*m.geo) * 4);
-        t.draft_base = p;
     }
-    cudaSetDevice(cur);
     m.pos0 = pos0;
     m.ckpts_on = checkpoints;
     m.marks.clear();
@@ -911,14 +887,12 @@ bool PromptSplit::set_marks(std::vector<std::pair<int64_t, void*>> marks) {
     Impl& m = *impl_;
     m.marks.clear();
     if (marks.empty()) return true;
-    int cur = 0;
-    cudaGetDevice(&cur);
+    const core::OnDevice keep(-1);
     bool ok = true;
     for (auto& sp : m.st) {   // (each stage's buffers on its GPU, before it runs a chunk with them)
         cudaSetDevice(sp->dev);
         ok = ok && sp->p.reserve_marks();
     }
-    cudaSetDevice(cur);
     if (ok) m.marks = std::move(marks);
     return ok;
 }
@@ -966,8 +940,7 @@ bool PromptSplit::finish(std::string& err) {
     }
     m.on = false;
     m.p1->set_layers(0, -1, nullptr);
-    int cur = 0;
-    cudaGetDevice(&cur);
+    const core::OnDevice keep(-1);
     for (auto& sp : m.st) {
         Impl::St& t = *sp;
         // the GDN states and the indexers' fixed-size state go back (the cells went after each chunk)
@@ -989,7 +962,6 @@ bool PromptSplit::finish(std::string& err) {
         m.p1->add_routed(t.p.routed());
         t.p.clear_routed();
     }
-    cudaSetDevice(cur);
     ms_finish += core::ms_since(t0);
     return ok;
 }

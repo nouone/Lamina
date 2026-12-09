@@ -4,6 +4,7 @@
 // and describes each card to that choice: what the driver reports, the blocks an SM holds of each instance (the
 // occupancy calculator's), and a probe of the multiply-adds a clock an SM issues, counted in the SM's own clocks.
 #include "lamina/kernels/gemm.hpp"
+#include "lamina/kernels/launch.hpp"
 
 #include "gemm_plan.hpp"
 #include "gemm_tc.cuh"
@@ -26,10 +27,7 @@ namespace {
 using namespace gemmk;
 namespace gp = gemm_plan;
 
-[[noreturn]] void die(const char* what, cudaError_t e) {
-    std::fprintf(stderr, "gemm: %s: %s\n", what, cudaGetErrorString(e));
-    std::exit(1);
-}
+[[noreturn]] void die(const char* what, cudaError_t e) { cuda_failed("gemm: %s: %s", what, cudaGetErrorString(e)); }
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) die(what, e);
@@ -245,7 +243,8 @@ gp::Device describe(int dev) {
     d.mem_khz = attr(cudaDevAttrMemoryClockRate);
     d.bus_bits = attr(cudaDevAttrGlobalMemoryBusWidth);
     cudaDeviceProp p{};
-    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) std::snprintf(d.name, sizeof d.name, "%s", p.name);
+    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess)
+        std::snprintf(d.name, sizeof d.name, "%.*s", (int) sizeof d.name - 1, p.name);
     else (void) cudaGetLastError();
     probe_rates(d.mma, d.ffma);
     for (int i = 0; i < gp::kTcCount; ++i) d.tc_blocks[i] = kTcRun[i].blocks();
@@ -277,8 +276,7 @@ const gp::Card& card() {
     int dev = 0;
     if (const cudaError_t e = cudaGetDevice(&dev); e != cudaSuccess) die("cudaGetDevice", e);
     if (dev < 0 || dev >= kMaxDevices) {
-        std::fprintf(stderr, "gemm: device %d (at most %d)\n", dev, kMaxDevices);
-        std::exit(1);
+        refuse("gemm: device %d (at most %d)", dev, kMaxDevices);
     }
     if (!have[dev].load(std::memory_order_acquire)) {
         const std::lock_guard<std::mutex> lock(making);
@@ -314,9 +312,7 @@ gp::Plan plan(const gp::Card& c, const F (&list)[n], int64_t T, int64_t N, int64
             return cache[i].p;
     const gp::Plan best = gp::choose(c, list, T, N, K, scratch_bytes, other);
     if (best.cfg < 0 && !(other < 1e300)) {   // (every card of compute capability 8.0 and newer runs them all)
-        std::fprintf(stderr, "gemm: no instance runs on this card (%lld x %lld x %lld)\n", (long long) T, (long long) N,
-                     (long long) K);
-        std::exit(1);
+        refuse("gemm: no instance runs on this card (%lld x %lld x %lld)", (long long) T, (long long) N, (long long) K);
     }
     cache[next] = {T, N, K, scratch_bytes, dev, best};
     next = (next + 1) % kSlots;
@@ -348,7 +344,6 @@ void launch_tc(const gp::TcForm& f, const TcLaunch& r, int splits, bool t_inner,
     a.K = (int) p.K;
     a.nI = t_inner ? nT : nN;
     a.nO = t_inner ? nN : nT;
-    a.ci = 0;
     int64_t kz = 0;
     splits = whole_slabs(p.K, splits, f.BK, kz);
     a.kz = (int) kz;
@@ -396,7 +391,6 @@ void launch_sg(const gp::SgForm& f, const SgLaunch& r, int splits, bool t_inner,
     a.K = (int) p.K;
     a.nI = t_inner ? nT : nN;
     a.nO = t_inner ? nN : nT;
-    a.ci = 0;
     int64_t kz = 0;
     splits = whole_slabs(p.K, splits, kSgK, kz);
     a.kz = (int) kz;
@@ -434,9 +428,8 @@ int plain_splits(const gp::Card& c, int64_t T, int64_t N, int64_t K, const GemmS
 }
 
 [[noreturn]] void bad_form(const char* what, int form, int splits, int64_t T, int64_t N, int64_t K) {
-    std::fprintf(stderr, "%s: instance %d, %d splits of %lld x %lld x %lld\n", what, form, splits, (long long) T,
-                 (long long) N, (long long) K);
-    std::exit(1);
+    refuse("%s: instance %d, %d splits of %lld x %lld x %lld", what, form, splits, (long long) T, (long long) N,
+           (long long) K);
 }
 
 /// the row kernel's time where it may run (a few outputs a row), else never cheaper
@@ -527,8 +520,7 @@ size_t gemm_scratch_bytes(int64_t T, int64_t N) { return std::min<size_t>(32 * p
 void gemm16(const Gemm16& p, const GemmScratch& scratch, void* stream) {
     if (p.T <= 0 || p.N <= 0) return;
     if (p.K <= 0 || p.T > INT32_MAX || p.N > INT32_MAX || p.K > INT32_MAX) {
-        std::fprintf(stderr, "gemm16: %lld x %lld x %lld\n", (long long) p.T, (long long) p.N, (long long) p.K);
-        std::exit(1);
+        refuse("gemm16: %lld x %lld x %lld", (long long) p.T, (long long) p.N, (long long) p.K);
     }
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t ldx = p.ldx > 0 ? p.ldx : p.K, ldy = p.ldy > 0 ? p.ldy : p.N;
@@ -597,24 +589,23 @@ void gemm16_form(int form, int splits, bool x_inner, const Gemm16& p, const Gemm
 }
 
 void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* const* y, const int* rows, int n,
-                    int64_t N, int64_t K, bool bf16, void* stream) {
+                    int64_t N, int64_t K, void* stream) {
     if (n <= 0 || N <= 0) return;
     if (K <= 0 || K % 8 != 0 || N > INT32_MAX || K > INT32_MAX) {
-        std::fprintf(stderr, "gemm16_grouped: %lld x %lld (K a multiple of 8)\n", (long long) N, (long long) K);
-        std::exit(1);
+        refuse("gemm16_grouped: %lld x %lld (K a multiple of 8)", (long long) N, (long long) K);
     }
     // 64 x 128 tiles, eight warps: an expert's rows are few, and a batch's tiles fill the card without splitting K
     constexpr int MT = 2, NT = 2, WM = 2, WN = 4, BK = 32, ST = 3, BM = 16 * MT * WM, BN = 16 * NT * WN;
     constexpr int smem = tc_smem_bytes<MT, NT, WM, WN, BK, ST>();
-    static SmemOnce once[2];
+    static SmemOnce once;
     const cudaStream_t st = (cudaStream_t) stream;
     const int nN = (int) ((N + BN - 1) / BN);
     if (logging()) {
         int64_t total = 0;
         for (int i = 0; i < n; ++i) total += std::max(rows[i], 0);
         if (total > 0)
-            log_call(bf16 ? "bf16" : "f16", false, false, total, N, K, "grouped",
-                     name_of(gp::TcForm{MT, NT, WM, WN, BK, ST, {}, {}}), 1, false, GemmScratch{}, st);
+            log_call("f16", false, false, total, N, K, "grouped", name_of(gp::TcForm{MT, NT, WM, WN, BK, ST, {}, {}}),
+                     1, false, GemmScratch{}, st);
     }
     for (int i0 = 0; i0 < n; i0 += kTcGroupMax) {
         TcGroupArgs a{};
@@ -632,13 +623,8 @@ void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* c
         }
         a.first[a.n] = blocks;
         if (blocks == 0) continue;
-        if (bf16) {
-            once[1](tc_group_kernel<true, MT, NT, WM, WN, BK, ST>, smem);
-            tc_group_kernel<true, MT, NT, WM, WN, BK, ST><<<(unsigned) blocks, 32 * WM * WN, smem, st>>>(a);
-        } else {
-            once[0](tc_group_kernel<false, MT, NT, WM, WN, BK, ST>, smem);
-            tc_group_kernel<false, MT, NT, WM, WN, BK, ST><<<(unsigned) blocks, 32 * WM * WN, smem, st>>>(a);
-        }
+        once(tc_group_kernel<MT, NT, WM, WN, BK, ST>, smem);
+        tc_group_kernel<MT, NT, WM, WN, BK, ST><<<(unsigned) blocks, 32 * WM * WN, smem, st>>>(a);
     }
     check("gemm16_grouped");
 }
@@ -646,8 +632,7 @@ void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* c
 void gemm32(const Gemm32& p, const GemmScratch& scratch, void* stream) {
     if (p.T <= 0 || p.N <= 0) return;
     if (p.K <= 0 || p.T > INT32_MAX || p.N > INT32_MAX || p.K > INT32_MAX) {
-        std::fprintf(stderr, "gemm32: %lld x %lld x %lld\n", (long long) p.T, (long long) p.N, (long long) p.K);
-        std::exit(1);
+        refuse("gemm32: %lld x %lld x %lld", (long long) p.T, (long long) p.N, (long long) p.K);
     }
     const cudaStream_t st = (cudaStream_t) stream;
     const int64_t ldx = p.ldx > 0 ? p.ldx : p.K, ldy = p.ldy > 0 ? p.ldy : p.N;

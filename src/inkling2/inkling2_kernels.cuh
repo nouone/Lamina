@@ -41,6 +41,7 @@ using lamina::kernels::mma16816;
 using lamina::kernels::q8_1_ds;
 using lamina::kernels::q8_1_finite;
 using lamina::kernels::q8_1_quant;
+using lamina::kernels::q8_1_warp_ds;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
@@ -55,10 +56,12 @@ template <class P> __device__ __forceinline__ P at3(P const (&v)[3], int c) {
 
 /// A warp's 32 values (lane i: value i) as a q8_1 block, as native_quantize_q8_1 rounds them
 __device__ __forceinline__ void q8_1_store(BlockQ8_1* b, float x, int lane) {
-    const float amax = warp_max(fabsf(x)), s = warp_sum(x);
+    const float amax = warp_max(fabsf(x));
     const float d = q8_1_finite(amax / 127.0f);
-    b->qs[lane] = q8_1_quant(x, d, amax);
-    if (lane == 0) b->ds = q8_1_ds(d, s);
+    const int8_t q = q8_1_quant(x, d, amax);
+    const half2 ds = q8_1_warp_ds(d, q);
+    b->qs[lane] = q;
+    if (lane == 0) b->ds = ds;
 }
 using lamina::kernels::warp_argmax;   // the largest of a warp's (value, index) pairs, the lower index of equals
 
@@ -319,26 +322,28 @@ __device__ __forceinline__ void norm_do(const NormIn& a, int t, int c, float4 x)
         st4(yc + (size_t) t * a.N, i4, y);
     }
     if (qc == nullptr) return;
+    // over the block's eight threads, every lane of the warp before those past N leave: the absolute maximum, then
+    // the codes' sum
     float amax = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
-    float sum = (y.x + y.y) + (y.z + y.w);
 #pragma unroll
-    for (int o = 4; o > 0; o >>= 1) {   // the block's eight threads
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    }
-    if (!on) return;
+    for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     const float d = q8_1_finite(amax / 127.0f);
+    const int8_t c0 = q8_1_quant(y.x, d, amax), c1 = q8_1_quant(y.y, d, amax), c2 = q8_1_quant(y.z, d, amax),
+                 c3 = q8_1_quant(y.w, d, amax);
+    int sum_q = (c0 + c1) + (c2 + c3);
+#pragma unroll
+    for (int o = 4; o > 0; o >>= 1) sum_q += __shfl_xor_sync(0xffffffffu, sum_q, o);
+    if (!on) return;
     BlockQ8_1* q = qc + (size_t) t * (a.N / 32) + i4 / 8;
     if (a.il) {   // (a thread's four values stand two bytes apart there)
         const int l = (i4 & 7) * 4;
-        q->qs[lamina::kernels::q8_1_il16(l)] = q8_1_quant(y.x, d, amax);
-        q->qs[lamina::kernels::q8_1_il16(l + 1)] = q8_1_quant(y.y, d, amax);
-        q->qs[lamina::kernels::q8_1_il16(l + 2)] = q8_1_quant(y.z, d, amax);
-        q->qs[lamina::kernels::q8_1_il16(l + 3)] = q8_1_quant(y.w, d, amax);
+        q->qs[lamina::kernels::q8_1_il16(l)] = c0;
+        q->qs[lamina::kernels::q8_1_il16(l + 1)] = c1;
+        q->qs[lamina::kernels::q8_1_il16(l + 2)] = c2;
+        q->qs[lamina::kernels::q8_1_il16(l + 3)] = c3;
     } else {
-        const uint32_t codes =
-            (uint32_t) (uint8_t) q8_1_quant(y.x, d, amax) | (uint32_t) (uint8_t) q8_1_quant(y.y, d, amax) << 8 |
-            (uint32_t) (uint8_t) q8_1_quant(y.z, d, amax) << 16 | (uint32_t) (uint8_t) q8_1_quant(y.w, d, amax) << 24;
+        const uint32_t codes = (uint32_t) (uint8_t) c0 | (uint32_t) (uint8_t) c1 << 8 | (uint32_t) (uint8_t) c2 << 16 |
+                               (uint32_t) (uint8_t) c3 << 24;
         *reinterpret_cast<uint32_t*>(q->qs + (i4 & 7) * 4) = codes;
         if (int* const bm = at3(a.bm, c)) {
             const int b = i4 / 8, p = i4 & 7;
@@ -347,7 +352,7 @@ __device__ __forceinline__ void norm_do(const NormIn& a, int t, int c, float4 x)
         }
     }
     if ((i4 & 7) == 0) {
-        const half2 ds = q8_1_ds(d, sum);
+        const half2 ds = q8_1_ds(d, sum_q);
         q->ds = ds;
         if (float* const dl = at3(a.dl, c)) dl[(size_t) (i4 / 8) * a.cp + t] = __low2float(ds);
     }

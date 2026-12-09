@@ -140,8 +140,9 @@ const std::vector<OptionHelp>& engine_options() {
          "maximum drafts per step: 0-7 for built-in MTP and Inkling 2, or 0-5 for Hy4-flash with DFly2. Default 0 "
          "except Inkling 2 (7)"},
         {"--draft-vocab", "N", S,
-         "Qwen3.6 and Qwen3.8-27B: the draft head scores the first N token ids only (default: all): quicker drafts "
-         "that miss the other tokens"},
+         "Qwen3.6 and Qwen3.8-27B: the draft head scores the first N token ids and the special tokens (default: "
+         "all), every token again while the text's last 32 hold one outside those: quicker drafts in English, code "
+         "and tool calls"},
         {"--dspark-reach", "N", S,
          "Inkling 2: the context cells the drafter's layer without a window keeps, 4.5 KiB each (default 131,072; "
          "32,768 with experts in RAM; no more than a set --max-context)"},
@@ -295,8 +296,8 @@ const std::vector<OptionHelp>& engine_options() {
         {"--min-p", "F", 0, "Flash-Next and Inkling 2: min_p (default 0)"},
         {"--seed", "N", 0, "Flash-Next and Inkling 2: the sampler's seed (default 0; Flash-Next: from the clock)"},
         {"--spec-follow", "PATH", 0,
-         "Flash-Next: emit this continuation (token ids) and keep the drafts that match it, so that settings and "
-         "builds compare on one text"},
+         "Flash-Next, Qwen3.6 and Qwen3.8-27B: emit this continuation (token ids) and keep the drafts that match "
+         "it, so that settings and builds compare on one text"},
         {"--force", "IDS", 0,
          "Qwen3.6, Qwen3.8-27B, Hy4-flash and Inkling 2: run along these tokens instead of the model's picks"},
         {"--emb", "FILE", 0,

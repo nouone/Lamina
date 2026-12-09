@@ -46,32 +46,6 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
 
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, void* stream);
 
-void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
-
-// Convenience composition: caller owns scratch sized by native_q8_1_bytes.
-void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1, float* y, int n_in, int n_out, int ncols,
-                     void* stream);
-
-void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
-                        void* stream);
-
-void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_q4_0_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_q5_0_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
-
-void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
-                        void* stream);
-
 // Storage/dispatch helpers take stable GGML type IDs, avoiding a ggml runtime
 // dependency in the engine: Q4_0=2, Q5_0=6, Q8_0=8, Q3_K=11, Q4_K=12, Q5_K=13,
 // Q6_K=14, IQ4_NL=20, IQ4_XS=23, Q2_0=42. Unsupported IDs throw in the byte-count
@@ -120,6 +94,18 @@ struct Q81IlView {
     float* d;
 };
 Q81IlView native_q8_1_il_view(void* x_il, int n_in, int ncols);
+// Where a kernel writes its output rows as q8_1 beside their floats (q8_1_il.cuh's writers): column c's block b at
+// q + c nb blocks (native_quantize_q8_1's image, nb = n_in / 32), and with 2+ columns and an x_il the interleaved copy
+// (native_quantize_q8_1_il's, cp = native_q8_1_il_cp(ncols)); q null: no image.
+struct Q81Out {
+    void* q = nullptr;
+    Q81IlView il{};
+    int cp = 0, nb = 0;
+};
+static_assert(sizeof(Q81Out) == 4 * sizeof(void*) + 2 * sizeof(int),
+              "Q81Out: no padding (a kernel argument a captured graph keeps)");
+// The image of ncols columns of n_in values at x_q8_1 (null: none), with x_il (null, or ncols 1: none) its copy
+Q81Out native_q8_1_out(void* x_q8_1, void* x_il, int n_in, int ncols);
 // native_mmvq for 1 column (x_il unused) or 2..8 quantized by native_quantize_q8_1_il: with `tensor_cores`, the
 // tensor-core kernels where their table takes the format, rows and columns (native_mma.hpp: native_mmvq's output to
 // float rounding); else, bitwise native_mmvq's output, kernels in which a warp takes 1, 2 or 4 rows, reading 2+ columns

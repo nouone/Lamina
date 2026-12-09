@@ -7,10 +7,13 @@
 #include "q36_kernels.cuh"
 #include "q36_lora.cuh"
 
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/q8_halves.cuh"
+#include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "lamina/prefill/kernels.hpp"
 
 // ------------------------------------------------------------------------------------------------ the kernels
 // (an anonymous namespace: q36_engine_kernels.cuh's kernels keep their names; what they read declared there)
@@ -36,8 +39,13 @@ void Engine::make_attention() {
     for (int r = 1; r <= kVerify; ++r)   // the decode attention's shared memory: past 48 KB from 3 rows
         CK(cudaFuncSetAttribute(kAttnDec[m->kv_q8][r - 1], cudaFuncAttributeMaxDynamicSharedMemorySize,
                                 (int) attn_dec_smem((int) (g.n_head / g.n_head_kv), r)));
-    CK(cudaFuncSetAttribute(kFaPrompt[m->kv_q8][g.n_head / g.n_head_kv - 1],
-                            cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(q36a::FaSmem)));
+    const FaPrompt fa = kFaPrompt[m->kv_q8][g.n_head / g.n_head_kv - 1];
+    CK(cudaFuncSetAttribute(fa, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) q36a::smem_bytes(m->kv_q8)));
+    // the prompt attention's blocks at once: its registers and shared memory against the card's SMs
+    int per_sm = 0, sms = 0;
+    CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, fa, q36a::kThreads, q36a::smem_bytes(m->kv_q8)));
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    fa_slots = per_sm * sms;
     att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, kGemmT));   // the decode branch's rows
     pacc = dzero<float>((size_t) att_rows * n_chunk * g.head_dim);
     pm = dzero<float>((size_t) att_rows * n_chunk);
@@ -346,10 +354,10 @@ void Engine::mixer_gdn(const Layer& L, size_t li, int T, bool verify) {
     } else {
         // one token, a window or a chunk: the same kernels (every token in one launch each), so a decode step
         // and a verify window compute bitwise the same rows and the MTP's greedy text is the plain greedy text.
-        // (Lamina's fused single-token kernels are not used here: fused_gdn_conv_l2's 4-tap sum contracts into
-        // FMAs differently from k_conv_seq's, a 1-ulp difference in h that the Q8_1 activation rounding can
-        // turn into a flipped near-tie later; with them the KL is the same, 1.05x / 0.81x the floor, but MTP
-        // would not be exact.) a prompt chunk: tiles of kConvTile tokens
+        // (Flash-Next's one-token conv is not used here: gdn_conv_l2_multi's 4-tap sum contracts into FMAs
+        // differently from k_conv_seq's, a 1-ulp difference in h that the Q8_1 activation rounding can turn
+        // into a flipped near-tie later; with it the KL is the same, 1.05x / 0.81x the floor, but MTP would
+        // not be exact.) a prompt chunk: tiles of kConvTile tokens
         // side by side (tile mode); else one block per head walks the tokens
         const int tiles = (fast_k && T > kGemmT && !verify) ? (T + kConvTile - 1) / kConvTile : 1;
         // the checkpoints inside the chunk: the state after its first `sr` rows goes into the image
@@ -365,11 +373,15 @@ void Engine::mixer_gdn(const Layer& L, size_t li, int T, bool verify) {
         const size_t ZV = (size_t) HV * g.ssm_state_size;   // a row of z / gdn_y
         if (sr) k_conv_hist<<<C / 128, 128, 0, st>>>(conv[li], qkv_b, image, C, sr);
         k_conv_seq<<<dim3(C / 128, tiles), 128, 0, st>>>(conv[li], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
-        // a prompt chunk: the column-split delta rule, then the norm; a short one, decode, verify windows and
-        // commits: the decode kernel (one launch: a window's rows are a decode step's rows)
+        // a prompt chunk: the delta rule chunkwise on the tensor cores where a compiled shape has this GDN (the prompt
+        // path's recurrence, FP16 products into FP32 sums and state), else column-split; then the norm; a short one,
+        // decode, verify windows and commits: the decode kernel (one launch: a window's rows are a decode step's rows)
         const bool cols = T > kGemmT && !verify;
         auto scan = [&](int a, int b) {   // rows [a, b)
-            if (cols)
+            if (cols && gdn_sh >= 0)
+                lamina::prefill::gdn_scan(S[li], hc_b + (size_t) a * C, al_b + (size_t) a * HV, be_b + (size_t) a * HV,
+                                          gdn_y + (size_t) a * ZV, b - a, st, gdn_sh);
+            else if (cols)
                 k_gdn_seq_cols<<<dim3(HV, kGdnColGroups), dim3(128 / kGdnColGroups, 16), 0, st>>>(
                     S[li], hc_b + (size_t) a * C, C, al_b + (size_t) a * HV, be_b + (size_t) a * HV,
                     gdn_y + (size_t) a * ZV, HK, HV, b - a);
@@ -427,10 +439,21 @@ void Engine::mixer_attention(const Layer& L, size_t li, int T, int64_t p0, const
         qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kc[li], rows_mode ? nullptr : vc[li], H, HKV, HD,
         m->n_rot, dpos, ctx, m->rope_base, m->eps, d_delta, mtab_now, rs, m->kv_q8);
     if (T > kGemmT) {
-        // a prompt chunk: flash attention on the tensor cores (q36_attn.cuh), the output gated
-        const int G = H / HKV, tt = q36a::kRows / G;
-        kFaPrompt[m->kv_q8][G - 1]<<<dim3((T + tt - 1) / tt, HKV), 256, sizeof(q36a::FaSmem), st>>>(
-            q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD));
+        // a prompt chunk: flash attention on the tensor cores (q36_attn.cuh), the output gated; at depth each block's
+        // cells in the parts that fill the card's waves best, joined after
+        const int G = H / HKV, tt = q36a::kRows / G, bx = (T + tt - 1) / tt;
+        const size_t rows = (size_t) T * H;
+        const int np = q36a::parts_for(bx * HKV, fa_slots, q36a::parts_room(fa_scratch_n, rows), (int) p0, T);
+        q36a::Parts parts;
+        if (np > 1) {   // part 0 in att itself
+            parts.o0 = att;
+            parts.o = fa_scratch;
+            parts.m = parts.o + (size_t) (np - 1) * rows * HD;
+            parts.l = parts.m + (size_t) np * rows;
+        }
+        kFaPrompt[m->kv_q8][G - 1]<<<dim3(bx, HKV, np), q36a::kThreads, q36a::smem_bytes(m->kv_q8), st>>>(
+            q, kc[li], vc[li], gate, att, T, H, ctx, (int) p0, 1.0f / sqrtf((float) HD), parts);
+        if (np > 1) q36a::k_fa_merge<<<T * H, HD, 0, st>>>(parts, np, T * H, gate, att);
     } else {
         // flash-decoding over 256-cell chunks (k_attn_dec); the chunk grid covers every cell a row can see
         // (graph mode: the whole context, past-the-end chunks return at once)
@@ -616,23 +639,60 @@ void Engine::head_rows(const float* hn, int n, float* lg, int32_t* pk) {
     k_argmax<<<dim3(1, n), kThreads, 0, st>>>(lg, kArgBlocks, pk, amv, ami, true);
 }
 
+bool Engine::in_drafts(int32_t t) const {
+    return draft_n <= 0 || draft_n >= m->g.n_vocab || t < draft_n ||
+           std::binary_search(m->special_ids.begin(), m->special_ids.end(), t);
+}
+
+void Engine::note_text(const std::vector<int32_t>& text) {
+    since_out = kWideSpan;
+    for (size_t i = text.size() > (size_t) kWideSpan ? text.size() - kWideSpan : 0; i < text.size(); ++i)
+        note_token(text[i]);
+}
+
+void Engine::draft_tail() {
+    const Mat& hd = m->head;
+    std::vector<int32_t> extra;
+    for (const int32_t t : m->special_ids)
+        if (t >= draft_n && t < hd.n_out) extra.push_back(t);
+    int elems = 0, bytes = 0;
+    if (draft_n <= 0 || draft_n >= hd.n_out || extra.empty() ||
+        !lamina::block_geometry((uint32_t) hd.type, elems, bytes) || hd.n_in % elems != 0)
+        return;
+    const int64_t row = (int64_t) (hd.n_in / elems) * bytes;
+    on();
+    dtail_ids = lamina::core::dalloc<int32_t>(extra.size());
+    CK(cudaMemcpy(dtail_ids, extra.data(), extra.size() * 4, cudaMemcpyHostToDevice));
+    uint8_t* rows = lamina::core::dalloc<uint8_t>((size_t) extra.size() * (size_t) row);
+    lamina::kernels::gather_rows(hd.d, row, dtail_ids, (int64_t) extra.size(), rows, st);
+    CK(cudaStreamSynchronize(st));
+    dtail = hd;
+    dtail.d = rows;
+    dtail.n_out = (int) extra.size();
+    dtail.lora = nullptr;
+}
+
 void Engine::head_draft(const float* hn) {
     const auto& g = m->g;
     const int N = (int) g.n_embd;
     const Mat& hd = m->head;
-    if (draft_n <= 0 || draft_n >= g.n_vocab) {
+    if (draft_wide || draft_n <= 0 || draft_n >= g.n_vocab) {
         head_rows(hn, 1, logits_m, pick_m);
         if (draft_min_p > 0.f) k_pmax<<<1, 1024, 0, st>>>(logits_m, (int) g.n_vocab, p_draft);
         return;
-    }   // (B's first draft_n rows)
+    }
     quant(hn, N, 1, q8);
     Mat sub = hd;   // the head's first draft_n rows: the matrix is row-major, so they are its first bytes
     sub.n_out = draft_n;
     mmq(sub, q8, logits_m, 1);
     lora_site(hn, nullptr, N, N, 1, {{hd.lora, logits_m, draft_n, draft_n}});   // (B's first draft_n rows)
-    k_argmax<<<dim3(kArgBlocks, 1), kThreads, 0, st>>>(logits_m, draft_n, pick_m, amv, ami, false);
+    // the special tokens' rows after them (no adapter pairs), a pick there to its token's id
+    const int n = draft_n + (dtail.d != nullptr ? dtail.n_out : 0);
+    if (dtail.d != nullptr) mmq(dtail, q8, logits_m + draft_n, 1);
+    k_argmax<<<dim3(kArgBlocks, 1), kThreads, 0, st>>>(logits_m, n, pick_m, amv, ami, false);
     k_argmax<<<dim3(1, 1), kThreads, 0, st>>>(logits_m, kArgBlocks, pick_m, amv, ami, true);
-    if (draft_min_p > 0.f) k_pmax<<<1, 1024, 0, st>>>(logits_m, draft_n, p_draft);
+    if (dtail.d != nullptr) k_pick_tail<<<1, 1, 0, st>>>(pick_m, draft_n, dtail_ids);
+    if (draft_min_p > 0.f) k_pmax<<<1, 1024, 0, st>>>(logits_m, n, p_draft);
 }
 
 void Engine::forward_mtp(int T, int64_t p0, const float* seeds, bool draft, bool graph_mode) {
@@ -664,7 +724,6 @@ void Engine::commit_own(int n_keep) {
 }
 
 void Engine::moe_hybrid_cpu(size_t li, int T) {
-#if defined(LAMINA_Q36_CPU_POOL)
     namespace C = lamina::kernels::cpu;
     const auto& g = m->g;
     const int N = (int) g.n_embd, Kp = (int) m->top_k;
@@ -692,22 +751,18 @@ void Engine::moe_hybrid_cpu(size_t li, int T) {
     hy_cpu += n_miss;
     hy_gpu += n_ent - n_miss;
     if (n_miss == 0) return;
-    pool->run_split_multi_native(H.fmt, miss.jobs.data(), (int) miss.jobs.size());
+    pool->run_native(H.fmt, miss.jobs.data(), (int) miss.jobs.size());
     hy_cpu_ms += ms_since(t0);
     // (the CPU's rows and the flags read through the mapping: only the rows the CPU computed cross the bus)
     K::merge_cpu_rows<<<n_ent, kThreads, 0, st>>>(eparts, cpu_out_d, h_miss_d, N);
-#else
-    (void) li;
-    (void) T;
-#endif
 }
 
 int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk,
-                               const std::function<Chunk(int64_t)>* plan) {
+                               const std::function<Chunk(int64_t, int)>* plan) {
     const int N = (int) m->g.n_embd;
-    auto chunk_at = [&](int64_t i) {   // the chunk that starts at token i
-        const int most = (int) std::min<int64_t>(tmax, n - i);
-        Chunk c = plan != nullptr ? (*plan)(i) : Chunk{};
+    auto chunk_at = [&](int64_t i, int cap) {   // the chunk that starts at token i, of cap rows at most
+        const int most = (int) std::min<int64_t>(cap, n - i);
+        Chunk c = plan != nullptr ? (*plan)(i, most) : Chunk{};
         if (c.T <= 0 || c.T > most) c = Chunk{most};
         if (snap == nullptr || c.host == nullptr || c.snap <= 0 || c.snap >= c.T) {
             c.snap = 0;
@@ -741,15 +796,17 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         return 1;
     }
     static const bool serial = std::getenv("LAMINA_Q36_SERIAL_CHUNKS") != nullptr;   // A/B: the stages in turn
-    const Chunk first = chunk_at(0);
-    if (split && first.T < n && !img_active && !serial) {
+    const bool overlap = split && !img_active && !serial;
+    auto cap_of = [&](int j) { return overlap && j < (int) ramp.size() ? ramp[(size_t) j] : tmax; };   // chunk j's
+    const Chunk first = chunk_at(0, cap_of(0));
+    if (overlap && first.T < n) {
         // several chunks over a layer split, no picture: the stages overlap (pass_chunk); a chunk goes in once the
         // callback of the one before is done, so a cancel leaves every stage at the same chunk
         pictures_off();
         sync_all();
         int64_t i = 0;
-        for (int slot = 0; i < n; slot ^= 1) {
-            const Chunk ck = i == 0 ? first : chunk_at(i);
+        for (int slot = 0, j = 0; i < n; slot ^= 1, ++j) {
+            const Chunk ck = j == 0 ? first : chunk_at(i, cap_of(j));
             const int T = ck.T;
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             for_each([&](Engine& e) { k_set_i32<<<1, 1, 0, e.st>>>(e.pos0, (int32_t) pos()); });
@@ -766,6 +823,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
                 k_set_i32<<<1, 1, 0, L.st>>>(L.pos0_m, (int32_t) pos());
                 L.forward_mtp(T, pos(), L.mtp_seed(), false, false);
             }
+            if (timing) CK(cudaEventRecord(L.ev_te, L.st));
             CK(cudaMemcpyAsync(L.hlast, L.hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice,
                                L.st));
             on();
@@ -779,7 +837,7 @@ int64_t Engine::process_tokens(const int32_t* toks, int64_t n, const std::functi
         return i;
     }
     for (int64_t i = 0; i < n;) {
-        const Chunk ck = i == 0 ? first : chunk_at(i);
+        const Chunk ck = i == 0 ? first : chunk_at(i, tmax);
         const int T = ck.T;
         sync_all();
         CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));

@@ -253,7 +253,7 @@ __global__ void __launch_bounds__(kTB) head_vocab_kernel(VocabIn a) {
 /// drafter's (fitted to 15,940 drafts of the model's DSpark block drafter in Q8_0 at temperatures 0.6-1.2, top_k 64,
 /// four prompts), a set for the first draft, the second, and the others.
 __device__ __forceinline__ float draft_chance(int j, float q, float u, float T) {
-    constexpr lamina::core::DraftPassStep k[3] = {
+    constexpr lamina::core::DraftPassStep k[lamina::core::kDraftPassSteps] = {
         {-0.1261f, 0.6805f, -1.2603f, 2.8356f, 0.5522f, 0.1070f, 0.3819f, -0.3074f},
         {-0.2878f, 0.5908f, -2.2398f, 3.7768f, 0.9437f, -0.1491f, 0.4883f, -0.5104f},
         {-0.4506f, 0.5293f, -1.3143f, 3.6593f, -0.6258f, 1.7322f, 0.5370f, -0.5615f}};

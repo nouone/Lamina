@@ -3,47 +3,60 @@
 //
 // Header-only and GPU-free: the engine, the tools and the unit tests (tests/core/model_family_test.cpp) share it.
 //
-//   * geometry_from_gguf: fills core::ModelGeometry from "<arch>.*" keys.  For qwen4exp the keys a file does not
-//     carry keep Flash-Next's values (the struct defaults, which every published qwen4exp file matches); for
-//     qwen35moe and qwen35 (a dense FFN: no experts) every key is required (check_architecture_qwen35) but
-//     nextn_predict_layers: absent, the file holds no MTP block (in any family an MTP block inside the file, after
-//     the trunk, is counted in n_mtp_layers).
-//   * compiled_geometry_mismatch: the first field where a geometry differs from the shapes this engine's kernels
-//     are built for (the expert count is a run-time size and not compared; top-k is pinned by the qwen4exp guard
-//     before it, geometry_unsupported).
+//   * geometry_from_gguf: fills core::ModelGeometry from "<arch>.*" keys: a qwen4exp file's through read_geometry
+//     (the Flash-Next path's reader); for qwen35moe and qwen35 (a dense FFN: no experts) every key is required
+//     (check_architecture_qwen35) but nextn_predict_layers: absent, the file holds no MTP block (in any family an MTP
+//     block inside the file, after the trunk, is counted in n_mtp_layers).
 //   * layer_tensors / global_tensors: the layout tables.  Names are GGUF names (blk.N.<suffix>), shapes are in
 //     GGUF order (dim 0 contiguous), as tools/gguf_reader.py prints them.
 //   * check_gguf_layout: every table entry present with its shape, inside its file, of a type with a known block
 //     size; and, for a family whose table is complete (qwen35moe, qwen35), no blk.* tensor the table does not name.
-//     An MTP block's tensors are wanted where the path reads them (qwen35moe, qwen35): Flash-Next's path reads no
-//     block in the file, its draft layer being a file of its own.
+//     An MTP block's tensors are wanted where the table holds its rows (qwen35moe, qwen35): a qwen4exp block (its
+//     hyper-connection head) is the drafter's load's to check (core/mtp.cpp's load_nextn, flash_mtp_problem).
+//     Flash-Next's file check (model_check.cpp) holds its files to the qwen4exp rows.
 #pragma once
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/artifact/model_family.hpp"
 #include "lamina/core/geometry.hpp"
 
 #include <cstdint>
-#include <cstdio>
 #include <set>
 #include <string>
 #include <vector>
 
 namespace lamina::core {
 
-/// Fills `g` (and `top_k`, the experts per token) from the metadata shard `meta`.  False with `err` when the
-/// architecture guard refuses the file or a key has an impossible value.
-inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, int64_t& top_k, std::string& err) {
+/// The most a geometry key may say (no model comes near): the products of three keys the geometry and its layout
+/// tables form stay within int64.
+inline constexpr int64_t kGeometryKeyMax = int64_t(1) << 24;
+
+/// Fills `g` from the metadata shard `meta`.  False with `err` when the architecture guard refuses the file or a key
+/// has an impossible value.
+inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, std::string& err) {
     err = lamina::check_architecture(meta);
     if (!err.empty()) return false;
     const lamina::ModelFamily family = lamina::model_family(meta);
+    if (family == lamina::ModelFamily::Qwen4Exp) {   // (the guard read it so already)
+        err = lamina::read_geometry(meta, g);
+        return err.empty();
+    }
     const std::string p = lamina::architecture(meta) + ".";
     g = ModelGeometry{};
     g.family = family;
-    // a key the file carries replaces the default; `required` keys were checked present by the guard
+    auto bad = [&](const char* what) {
+        err = meta.path() + ": " + what;
+        return false;
+    };
+    // a key the file carries replaces the default; `required` keys were checked present by the guard; one past
+    // kGeometryKeyMax (a negative one too) is refused before any product is formed of it
+    std::string past;
     auto num = [&](const char* key, int64_t& dst) {
-        if (const lamina::MetaValue* v = meta.get(p + key))
-            if (v->is_int()) dst = (int64_t) v->u;
+        if (const lamina::MetaValue* v = meta.get(p + key); v != nullptr && v->is_int()) {
+            if (v->u <= (uint64_t) kGeometryKeyMax) dst = (int64_t) v->u;
+            else if (past.empty()) past = p + key;
+        }
     };
     int64_t block_count = g.n_layers, key_length = g.head_dim, value_length = -1;
     num("block_count", block_count);
@@ -53,9 +66,7 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
     num("attention.key_length", key_length);
     num("attention.value_length", value_length);
     num("expert_count", g.n_expert);
-    top_k = 10;
-    num("expert_used_count", top_k);
-    g.n_expert_used = top_k;
+    num("expert_used_count", g.n_expert_used);
     num("expert_feed_forward_length", g.n_ff);
     num("expert_shared_feed_forward_length", g.n_ff_shexp);
     num("ssm.conv_kernel", g.ssm_d_conv);
@@ -69,34 +80,21 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
     if (dense) {   // a dense FFN of feed_forward_length in every layer, no experts
         g.n_expert = 0;
         g.n_ff_shexp = 0;
-        top_k = 0;
         g.n_expert_used = 0;
         num("feed_forward_length", g.n_ff);
     }
     num("nextn_predict_layers", g.n_mtp_layers);   // an MTP block inside the file, after the trunk
-    if (family == lamina::ModelFamily::Qwen35Moe || dense) {
-        g.hc = g.hc_lr = 0;                  // a plain pre-norm residual
-        g.idx_q_heads = g.idx_key_dim = 0;   // dense attention, no sparse indexer
-    } else {
-        num("hyper_connection.count", g.hc);
-        num("hyper_connection.low_rank", g.hc_lr);
-        num("attention.indexer.head_count", g.idx_q_heads);
-        num("attention.indexer.key_length", g.idx_key_dim);
-    }
+    g.hc = g.hc_lr = 0;                            // a plain pre-norm residual
+    g.idx_q_heads = g.idx_key_dim = 0;             // dense attention, no sparse indexer
+    if (!past.empty()) return bad((past + " is out of range").c_str());
     g.n_layers = block_count - g.n_mtp_layers;
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
     if (const lamina::MetaValue* v = meta.get("tokenizer.ggml.tokens"))
         if (v->type == lamina::MetaType::ARRAY && v->count > 0) g.n_vocab = (int64_t) v->count;
 
-    char buf[256];
-    auto bad = [&](const char* what) {
-        std::snprintf(buf, sizeof buf, "%s: %s", meta.path().c_str(), what);
-        err = buf;
-        return false;
-    };
     if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 ||
-        (!dense && (g.n_expert <= 0 || top_k <= 0 || top_k > g.n_expert)) || g.n_ff <= 0 || g.ssm_state_size <= 0 ||
-        g.ssm_k_heads <= 0 || g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
+        (!dense && (g.n_expert <= 0 || g.n_expert_used <= 0 || g.n_expert_used > g.n_expert)) || g.n_ff <= 0 ||
+        g.ssm_state_size <= 0 || g.ssm_k_heads <= 0 || g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
         return bad("a geometry key is zero or out of range");
     if (value_length >= 0 && value_length != key_length) return bad("attention.key_length != attention.value_length");
     if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads)
@@ -105,52 +103,6 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, i
     if (g.n_head % g.n_head_kv) return bad("attention.head_count is not a multiple of attention.head_count_kv");
     if (g.n_layers % g.qsa_interval) return bad("the layer count is not a multiple of full_attention_interval");
     return true;
-}
-
-/// The first geometry field that differs from the shapes this engine's kernels are built for (kCompiledShapes: the
-/// one of the model's width, else Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>";
-/// empty when none.  The layer count and n_expert are run-time sizes (the Coder ships 256 experts) and n_vocab the
-/// embedding's business; top-k is not compared here because the qwen4exp guard pins it to the shape's
-/// (geometry_unsupported, which geometry_from_gguf runs first).
-inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
-    const int width_shape = shape_of_width(g.n_embd);
-    const ModelGeometry& c = kCompiledShapes[width_shape >= 0 ? width_shape : kShapeFlashNext];
-    if (g.family != c.family)
-        return std::string("the model is ") + lamina::model_family_title(g.family) +
-               ", this engine's kernels are built "
-               "for " +
-               lamina::model_family_title(c.family);
-    struct F {
-        const char* what;
-        int64_t got, want;
-    };
-    const F fields[] = {
-        {"embedding_length", g.n_embd, c.n_embd},
-        {"full_attention_interval", g.qsa_interval, c.qsa_interval},
-        {"ssm.state_size", g.ssm_state_size, c.ssm_state_size},
-        {"ssm.group_count", g.ssm_k_heads, c.ssm_k_heads},
-        {"ssm.time_step_rank", g.ssm_v_heads, c.ssm_v_heads},
-        {"ssm.conv_kernel", g.ssm_d_conv, c.ssm_d_conv},
-        {"the GDN conv channels", g.ssm_conv_channels, c.ssm_conv_channels},
-        {"ssm.inner_size", g.ssm_value_dim, c.ssm_value_dim},
-        {"attention.head_count", g.n_head, c.n_head},
-        {"attention.head_count_kv", g.n_head_kv, c.n_head_kv},
-        {"attention.key_length", g.head_dim, c.head_dim},
-        {"attention.indexer.head_count", g.idx_q_heads, c.idx_q_heads},
-        {"attention.indexer.key_length", g.idx_key_dim, c.idx_key_dim},
-        {"hyper_connection.count", g.hc, c.hc},
-        {"hyper_connection.low_rank", g.hc_lr, c.hc_lr},
-        {"expert_feed_forward_length", g.n_ff, c.n_ff},
-        {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
-    };
-    for (const F& f : fields)
-        if (f.got != f.want) {
-            char buf[256];
-            std::snprintf(buf, sizeof buf, "%s is %lld, this engine's kernels are built for %lld", f.what,
-                          (long long) f.got, (long long) f.want);
-            return buf;
-        }
-    return {};
 }
 
 enum class LayerKind { Gdn, Attention, Mtp };
@@ -185,8 +137,8 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
         add("ffn_down.weight", {FF, N});
     }
     if (g.has_hyper_connections()) {
-        // gated residual (Flash-Next): `gr_read` transposes, so the
-        // file's orientation is [hc_dim, hc_lr] / [hc_lr, hc_dim]
+        // gated residual (Flash-Next): the read (kernels/fused_gr.hpp) takes
+        // both projections in the file's orientation, [hc_dim, hc_lr] / [hc_lr, hc_dim]
         const int64_t H = g.hc_dim();
         add("hc_attn_down.weight", {H, g.hc_lr});
         add("hc_attn_up.weight", {g.hc_lr, H});
@@ -262,10 +214,10 @@ inline bool layout_table_complete(const ModelGeometry& g) {
 inline bool check_gguf_layout(const lamina::GgufModel& m, const ModelGeometry& g, std::string& err,
                               size_t* checked = nullptr) {
     std::vector<TensorWant> want = global_tensors(g);
-    // the MTP block's tensors where the path reads it (the qwen35 families'): Flash-Next's reads none in the file
+    // the MTP block's tensors where the table holds them (the qwen35 families'): a qwen4exp block is its drafter's
     const int64_t layers = g.n_layers + (g.family == lamina::ModelFamily::Qwen4Exp ? 0 : g.n_mtp_layers);
     for (int64_t l = 0; l < layers; ++l)
-        for (TensorWant& w : layer_tensors(g, l)) want.push_back({"blk." + std::to_string(l) + "." + w.name, w.shape});
+        for (TensorWant& w : layer_tensors(g, l)) want.push_back({lamina::block_name(l, w.name), w.shape});
     err = lamina::check_tensor_table(m, want, "the " + std::string(lamina::model_family_title(g.family)) + " layout",
                                      layout_table_complete(g), checked);
     return err.empty();

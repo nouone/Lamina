@@ -11,6 +11,7 @@
 #include "lamina/embedded.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/units.hpp"
+#include "lamina/platform/whole_file.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -770,9 +771,10 @@ std::string home_dir() {
 json git_commit() {
     const std::string top(strip(output_of({"git", "-C", self_dir(), "rev-parse", "--show-toplevel"})));
     if (top.empty()) return nullptr;
-    std::ifstream f(u8_path(top) / "CMakeLists.txt", std::ios::binary);
-    const std::string cm((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-    if (cm.find("project(lamina") == std::string::npos) return nullptr;
+    std::string cm;
+    if (!lamina::platform::read_whole_file(u8_path(top) / "CMakeLists.txt", cm) ||
+        cm.find("project(lamina") == std::string::npos)
+        return nullptr;
     const std::string head(strip(output_of({"git", "-C", top, "rev-parse", "--short=8", "HEAD"})));
     return head.empty() ? json(nullptr) : json(head);
 }
@@ -1472,12 +1474,11 @@ json load_results(const std::string& path) {
     fs::path p = u8_path(path);
     std::error_code ec;
     if (fs::is_directory(p, ec)) p /= "results.json";
-    std::ifstream f(p, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot read " + u8_str(p));
+    std::string text;
+    if (!lamina::platform::read_whole_file(p, text)) throw std::runtime_error("cannot read " + u8_str(p));
     json j;
     std::string err;
-    if (!py_loads(std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()), j, &err) ||
-        !j.is_object())
+    if (!py_loads(text, j, &err) || !j.is_object())
         throw std::runtime_error(u8_str(p) + " is not a benchmark's results.json" + (err.empty() ? "" : ": " + err));
     return j;
 }

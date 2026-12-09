@@ -64,7 +64,7 @@ constexpr int kMaxMarks = 4, kMarkRings = 2;
 uint64_t mark_bytes(const Geometry& g, bool q8);
 
 // ------------------------------------------------------------------------------------------------ the model
-using lamina::core::kWeightPad;   // zero bytes after each weight: a kernel may read past a short last row
+using lamina::kWeightPad;   // zero bytes after each weight: a kernel may read past a short last row
 static_assert(ik::kGroupTile == K::kNvfp4GemmEntries, "a chunk's grouping on the card writes nvfp4_gemm's tiles");
 static_assert(C::MAXT >= kMaxT, "the CPU's jobs hold a decode forward's rows");
 
@@ -127,6 +127,9 @@ struct ArenaPages {
 };
 
 struct Model : MessageTokens {   // (the message tokens: inkling2_marks.hpp)
+    /// its weights on each GPU (the dense ones, the experts each in their own number's slot) in one range: the first
+    /// member, the last to go
+    lamina::core::WeightArena weights;
     Geometry g;
     std::vector<Layer> layers;
     // the embedding table in host memory, as the file has it
@@ -217,6 +220,7 @@ struct SparkLayer {
                            // every one the engine keeps: --dspark-reach)
 };
 struct Spark {
+    lamina::core::WeightArena weights;   // its weights on the GPU, in one range
     int n_layer = 0, N = 0, H = 0, HK = 0, D = 0, F = 0, R = 0, block = 0, n_swa = 0, V = 0;
     float eps = 0, cap = 0;   // (load_spark: the file's, or llama.cpp's defaults)
     double rope_base = 0;

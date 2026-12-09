@@ -16,15 +16,13 @@ namespace {
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "kv_q4: %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("kv_q4: %s: %s", what, cudaGetErrorString(e));
     }
 }
 
 void validate(const QsaShapes& s, const char* what) {
     if (s.head_dim != 256 || s.n_head_kv <= 0 || s.page_size <= 0) {
-        std::fprintf(stderr, "kv_q4: %s: head_dim must be 256 (the transform's size)\n", what);
-        std::exit(1);
+        refuse("kv_q4: %s: head_dim must be 256 (the transform's size)", what);
     }
 }
 

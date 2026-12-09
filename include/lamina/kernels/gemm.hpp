@@ -52,9 +52,9 @@ int gemm16_forms(int form, char* name, size_t name_size);
 void gemm16_form(int form, int splits, bool x_inner, const Gemm16& p, const GemmScratch& scratch, void* stream);
 
 /// n products of one N and K in one launch: problem i is x[i] [rows[i]][K] . w[i] [N][K]^T into y[i] [rows[i]][N]
-/// (floats); x, w and y are arrays of n pointers in device memory, rows is host memory.  K is not split.
+/// (halves in, floats out); x, w and y are arrays of n pointers in device memory, rows is host memory.  K is not split.
 void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* const* y, const int* rows, int n,
-                    int64_t N, int64_t K, bool bf16, void* stream);
+                    int64_t N, int64_t K, void* stream);
 
 struct Gemm32 {
     const float* x = nullptr;   // [T][K]

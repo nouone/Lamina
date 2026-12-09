@@ -79,7 +79,6 @@ public:
     /// waits up to timeout_s (< 0: no limit); the exit code, or nullopt while it still runs
     std::optional<int> wait(double timeout_s = -1);
     void kill();
-    long pid() const;
 
 private:
     struct Impl;

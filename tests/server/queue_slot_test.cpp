@@ -6,6 +6,7 @@
 // the slot after it) (CPU only).
 #include "check.hpp"
 #include "engine.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "thread_cpu.hpp"
 
@@ -24,13 +25,7 @@ namespace P = lamina::program;
 
 namespace {
 
-void set_env(const char* key, const char* value) {
-#ifdef _WIN32
-    _putenv_s(key, value);
-#else
-    setenv(key, value, 1);
-#endif
-}
+using lamina::platform::set_env;
 
 /// the scripted engine: `slots` batch slots, READY, and nothing more until QUIT
 int slot_peer(int slots) {

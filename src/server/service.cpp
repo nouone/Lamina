@@ -434,8 +434,8 @@ json hit_rate_of(const DoneFigures& last) {
 }
 
 json pcie_share_of(const DoneFigures& last) {
-    // #588: the share another GPU computed or the GPU read over PCIe (not in the hit rate's lookups)
-    const int64_t routed = last.lookups.value_or(0) + last.offloaded.value_or(0);
+    // the lookups the GPU read over PCIe: misses of the expert caches, in the lookups as the hits are
+    const int64_t routed = last.lookups.value_or(0);
     return last.offloaded && routed ? json(py_round((double) *last.offloaded / (double) routed, 3)) : json(nullptr);
 }
 

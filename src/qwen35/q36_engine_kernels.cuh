@@ -351,7 +351,8 @@ constexpr AttnDec kAttnDec[2][8] = {
      k_attn_dec<6, false>, k_attn_dec<7, false>, k_attn_dec<8, false>},
     {k_attn_dec<1, true>, k_attn_dec<2, true>, k_attn_dec<3, true>, k_attn_dec<4, true>, k_attn_dec<5, true>,
      k_attn_dec<6, true>, k_attn_dec<7, true>, k_attn_dec<8, true>}};
-using FaPrompt = void (*)(const float*, const __half*, const __half*, const float*, float*, int, int, int, int, float);
+using FaPrompt = void (*)(const float*, const __half*, const __half*, const float*, float*, int, int, int, int, float,
+                          q36a::Parts);
 // [q8_0 K / V][query heads a KV head - 1]
 constexpr FaPrompt kFaPrompt[2][8] = {
     {q36a::k_fa_prompt<1, false>, q36a::k_fa_prompt<2, false>, q36a::k_fa_prompt<3, false>, q36a::k_fa_prompt<4, false>,
@@ -383,6 +384,10 @@ __global__ void k_attn_merge(const float* pacc, const float* pm, const float* pl
 
 /// *p = v (a position for the stream's next kernels, without the pinned staging a later chunk would reuse)
 __global__ void k_set_i32(int32_t* p, int32_t v) { *p = v; }
+/// A draft pick past the head's first n0 rows: a gathered row, its token's id
+__global__ void k_pick_tail(int32_t* pick, int n0, const int32_t* ids) {
+    if (*pick >= n0) *pick = ids[*pick - n0];
+}
 
 /// The prompt's routed entries sorted by expert for MMQ: bounds[x] .. bounds[x + 1] are expert x's rows; sorted row r
 /// holds entry dst[r] (= t * K + k, the row of the per-slot outputs) of token src[r].  The order inside an expert is
@@ -560,7 +565,7 @@ __global__ void k_to_f16(const float* x, __half* y, int64_t n) {
 
 /// The GDN conv for T tokens in ONE launch (the prompt): one block per 128-channel head, thread = channel, the
 /// 3-entry history carried in registers across the tokens and written back at the end; SiLU, then the L2 norm of the
-/// q/k heads (block < qk_heads) per token - fused_gdn_conv_l2's arithmetic, token after token.  History [channel][3].
+/// q/k heads (block < qk_heads) per token - gdn_conv_l2_multi's arithmetic, token after token.  History [channel][3].
 __global__ void __launch_bounds__(128) k_conv_seq(float* hist, const float* qkv, const float* w, float* h, int C,
                                                   int qk_heads, float eps, int T, bool write,
                                                   float* const* hist_tab = nullptr, const int32_t* slot_rows = nullptr,

@@ -6,9 +6,10 @@
 // `src/kernels/cuda/quantize_act.cu` replaced it with the version below, which then came out byte-exact over
 // all 20,480 blocks of the fixture.  The kernels, the host's loaders and the artifact's dequantizers all take it
 // from here (f16_bits_test: against the CPU's F16C over every fp16 and every f32 pattern) - but the CPU kernels
-// built for one ISA (expert.cpp, iq_avx1.cpp, q2_avx1.cpp, tq_states.hpp's users), whose copies have internal
-// linkage: an inline function such a file emits is compiled for its ISA, and the linker keeps one copy for every
-// caller (gguf_loader.cpp calls f32_from_f16 out of line), so a shared one could run AVX-512 code on any CPU.
+// built for one ISA keep copies with internal linkage (src/kernels/cpu/f16c.hpp's F16C conversion in the AVX2 and
+// AVX-512 files, tq_states.hpp's written-out one in the trellis files, the baseline scalar one among them): an
+// inline function such a file emits is compiled for its ISA, and the linker keeps one copy for every caller
+// (gguf_loader.cpp calls f32_from_f16 out of line), so a shared one could run AVX-512 code on any CPU.
 //
 // The rounding is ROUND-TO-NEAREST-EVEN, which is what numpy's `.astype(np.float16)` does and what IEEE-754
 // specifies for the default mode.  The three interesting regimes are all handled explicitly and all three are

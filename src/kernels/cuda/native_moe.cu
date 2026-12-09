@@ -22,7 +22,6 @@
 // SOFTWARE.
 #include "lamina/kernels/native_moe.hpp"
 #include <cuda_runtime.h>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>

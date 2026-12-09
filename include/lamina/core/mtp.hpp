@@ -27,10 +27,14 @@
 //     model's own layers there.
 #pragma once
 
+#include "lamina/core/cuda_owners.hpp"
+#include "lamina/core/draft_pass.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/session.hpp"
+#include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/sampler.hpp"
+#include "lamina/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -39,9 +43,16 @@
 #include <string>
 #include <vector>
 
+namespace lamina {
+class GgufFile;
+class GgufModel;
+struct TensorInfo;
+}   // namespace lamina
+
 namespace lamina::core {
 
 class NativeHead;
+struct Bump;
 
 /// What the batched prompt path needs for the draft layer's K/V over a prompt (lamina/prefill/prefill.hpp): the two
 /// input norms and projections, the attention hyper-connection read, the K and V projections and the K norm.
@@ -53,13 +64,53 @@ struct MtpPromptKv {
     const void *k_proj = nullptr, *v_proj = nullptr;           ///< Q8_0 [n_head_kv * head_dim, n_embd]
     const float* k_norm = nullptr;                             ///< [head_dim]
     QsaState* kv = nullptr;                                    ///< the layer's K/V cells
-    int64_t first_cell = 0;                                    ///< cells before it the window never reaches again
+    int64_t first_cell = 0;                                    ///< cells before it zeroed, not computed (set_prompt)
+
+    /// Each weight above, a reference to its pointer, given to `f` in one order: the list the prompt split's copies
+    /// of them and the prompt path's check go by (a weight added above is added here)
+    template <class Kv, class F> static constexpr void each_weight(Kv& kv, F&& f) {
+        f(kv.norm_emb);
+        f(kv.norm_hidden);
+        f(kv.fc_emb);
+        f(kv.fc_hidden);
+        f(kv.hc_norm);
+        f(kv.hc_down);
+        f(kv.hc_up);
+        f(kv.k_proj);
+        f(kv.v_proj);
+        f(kv.k_norm);
+    }
 };
+
+/// MtpPromptKv's weights: each_weight's count
+inline constexpr int kMtpPromptKvWeights = [] {
+    MtpPromptKv kv;
+    int n = 0;
+    MtpPromptKv::each_weight(kv, [&n](auto&) { ++n; });
+    return n;
+}();
 
 /// Why the drafter cannot take a model's MTP block's routed experts of gate/up type `gu` and down type `d` at the
 /// widths n_embd x n_ff (MtpDrafter::load_nextn), or "": a format the GPU expert kernels read, taken as stored, else
 /// one this build reads, rounded to Q8_0 as the block's projections are (a BF16 block's)
 std::string mtp_experts_problem(uint32_t gu, uint32_t d, int64_t n_embd, int64_t n_ff);
+/// Why the drafter cannot take the MTP block (the layers past the trunk's `n_layers`) of a file whose Hadamard fold
+/// (prism.hadamard.weight_names) lists a weight of it, or "": it would read that weight as a plain one, every draft
+/// wrong (the trunk's fold skips the block: PackImage)
+std::string mtp_fold_problem(const lamina::GgufFile& meta, int64_t n_layers);
+
+/// A dense tensor of the draft layer in VRAM: the name and kind ("f32", "bf16", "q8_0") the drafter reads it by, its
+/// shape (rows of `cols` values) and its bytes at `off` in the layer's dense buffer (dense.txt's columns)
+struct MtpTensor {
+    std::string name, kind;
+    int64_t rows = 0, cols = 0;
+    uint64_t off = 0, bytes = 0;
+};
+
+/// Why the dense tensors a loader left (`t`: the layer's file's, a folder's dense.txt, a model's MTP block in the
+/// layer's forms) are not the layer the drafter runs at the geometry `g`: the first tensor it reads that is missing,
+/// or of another kind or shape; "" when none is (one it does not read is left alone)
+std::string mtp_tensors_problem(const std::vector<MtpTensor>& t, const ModelGeometry& g);
 
 class MtpDrafter {
 public:
@@ -73,10 +124,11 @@ public:
     /// layer's K/V and buffers for up to `max_t` rows.  Call before the VRAM expert tier is sized: this takes ~0.9 GB.
     bool load(const std::string& path, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
               int64_t window = 32768);
-    /// The prompt's length: the prompt's K/V skip the cells the attention window can never reach again.
-    void set_prompt_len(int64_t n) { prompt_len_ = n; }
-    /// The draft chain stops after `n` drafts (0: max_t - 1).
-    void set_max_drafts(int n) { max_drafts_ = n; }
+    /// The prompt: cells [reused, n).  Its K/V skip the cells the request's attention window never reaches (prompt_kv's
+    /// first_cell); the loaded layer's cells there are zeroed instead: a prompt cache keeps them with a conversation's,
+    /// and a later request continued inside the prompt reads them (zeros pass the drafts the cells would, what another
+    /// conversation left there fewer).
+    void set_prompt(int64_t reused, int64_t n);
     /// The request's sampling.  A sampled one (a temperature above 0, no penalties) keeps its drafts by their chance
     /// to pass under the number each position is drawn with (core/draft_pass.hpp, `draft`'s `min_p`); the draft
     /// stays the layer's likeliest token.  LAMINA_DRAFT_PASS=0: by their probability, as a greedy request's.
@@ -96,19 +148,30 @@ public:
     bool bind(const WeightTable& wt, const NativeEmbed& embed, const NativeHead* head, const float* window_R,
               std::string& err);
 
-    /// One round of a window of T cells from `p` (rows = the window's final residuals, `tokens` = the window's
-    /// argmaxes: row t pairs R_{p+t} with the token at p+t+1): the catch-up over the cells up to the last accepted
-    /// row `a` (the rejected rows' cells are written by the draft chain or the next round before anything reads
-    /// them), then the draft chain from row a at cells p+a+1 ...
-    /// The chain goes on past a draft that is kept: one with at least the probability `min_p` under the draft layer
-    /// (`probs`), or in a sampled request (`set_sampling`) one whose chance to pass under its own number is at
-    /// least the chance a draft of probability `min_p` has under an average number.  `n_kept` counts them (the
-    /// next window's drafts), `n_drafts` the drafts made: one more, unless the chain reached its limit.
-    bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
-               float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr, int* n_kept = nullptr);
+    /// A draft round: the window at cell `p` (its rows the window's final residuals, `tokens` its argmaxes: row t pairs
+    /// R_{p+t} with the token at p+t+1), its last accepted row `a`, the chain's limit (0: max_t - 1) and the
+    /// probability a kept draft needs.
+    struct Round {
+        const int32_t* tokens = nullptr;
+        int64_t p = 0;
+        int a = 0;
+        int max_drafts = 0;
+        float min_p = 0.0f;
+    };
+    /// Round `r`: the catch-up over the cells up to row a (the rejected rows' cells are written by the draft chain or
+    /// the next round before anything reads them), then the draft chain from row a at cells p+a+1 ... into `drafts`
+    /// (their probabilities into `probs`, if given).  The chain goes on past a draft that is kept: one with at least
+    /// the probability `min_p` under the draft layer, or in a sampled request (`set_sampling`) one whose chance to
+    /// pass under its own number is at least the chance a draft of probability `min_p` has under an average number.
+    /// The drafts kept (the next window's), -1 with `err`.
+    int draft(const Round& r, int32_t* drafts, float* probs, std::string& err);
+    /// A prompt window's catch-up alone: the layer's front over its T cells from `p` (their K/V) from the window's
+    /// final residuals and `tokens` as a round reads them, and no draft (the prompt's own tokens come next)
+    bool catch_up(const int32_t* tokens, int64_t p, int T, std::string& err);
 
     /// The draft head's rows gathered from the main head now (before the main GPU keeps only part of it); `bind`
-    /// then takes them as they are.
+    /// then takes them as they are.  All of it or nothing: a call that fails keeps no part (the split head's setup
+    /// goes on without it, and `bind` calls it again).
     bool bind_head(const NativeHead* head, std::string& err);
     bool has_draft_head() const { return dhead_ != nullptr; }
 
@@ -116,7 +179,8 @@ public:
     /// next window's PLE rows start there.
     std::function<void(int j, int32_t token, bool kept)> on_draft;
 
-    /// Every round's and chain step's graph, captured now, not at their first draft (Verifier::capture_all).
+    /// Every round's, catch-up's and chain step's graph, captured now, not at their first use
+    /// (Verifier::capture_all).
     bool capture_all(std::string& err);
 
     double ms_draft = 0;
@@ -133,6 +197,25 @@ private:
     /// layout), the model's own file or one holding the block alone (llama.cpp's mtp-*.gguf), in the draft layer's
     /// forms and names: no draft vocabulary (the whole head)
     bool load_nextn(const std::string& path, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err);
+    /// A model file's MTP block, for load_nextn's steps: the file, its path (for the messages) and the block's prefix
+    /// ("blk.N.", N the trunk's layer count)
+    struct NextnFile {
+        const GgufModel& m;
+        const std::string& path;
+        std::string prefix;
+        /// The block's tensor `name`, of one or two dimensions inside the file, `data` its bytes; null with `err`
+        const TensorInfo* tensor(const std::string& name, const uint8_t*& data, std::string& err) const;
+    };
+    /// load_nextn's steps: the block's dense tensors in the layer's forms (put_dense), its routed experts (`q8`: made
+    /// Q8_0 rows, a type the kernels do not read)
+    bool nextn_dense(const NextnFile& f, const ModelGeometry& g, uint64_t& dense_bytes, std::string& err);
+    bool nextn_experts(const NextnFile& f, const ModelGeometry& g, bool& q8, std::string& err);
+    /// load's steps: the weights (load_folder, load_nextn or load_file, then mtp_tensors_problem), the layer's own
+    /// K/V, the graphs' buffers (carve: their layout in one arena)
+    bool load_weights(const std::string& path, uint64_t& dense_bytes, std::string& err);
+    bool make_state(std::string& err);
+    bool make_buffers(int64_t window, std::string& err);
+    void carve(Bump& b);
     /// A dense tensor on its way to VRAM: the name and kind the layer reads it by, its shape, its bytes
     struct DenseIn {
         std::string name, kind;
@@ -142,73 +225,88 @@ private:
     };
     /// The dense tensors into one VRAM buffer, in their order, each at a 256-byte offset (zeros between)
     bool put_dense(const std::vector<DenseIn>& in, uint64_t& dense_bytes, std::string& err);
-    /// The routed experts into one VRAM buffer, blob_ bytes each: `fill(e, blob)` writes expert e's
-    bool put_experts(uint64_t n_expert, const std::function<void(uint64_t, uint8_t*)>& fill, std::string& err);
-    bool record_forward(int T, int step_row0, cudaStream_t cs, std::string& err);
+    /// The routed experts' layout for gate/up of ggml type `gu` and down of `dn`: two Q2_0 the blob layout of
+    /// cpu/expert.hpp (Flash-Next's widths alone), another pair the GPU kernels' native one; false where neither takes
+    /// them.  Sets blob_ and nat_.
+    bool set_experts(int gu, int dn, const ModelGeometry& g, std::string& err);
+    /// The routed experts into one VRAM buffer, blob_ bytes each: `fill(e, blob, why)` writes expert e's (on several
+    /// threads at once: upload_filled's), false with why where it cannot
+    bool put_experts(uint64_t n_expert, const std::function<bool(size_t, uint8_t*, std::string&)>& fill,
+                     std::string& err);
+    /// bind_head's work: the draft vocabulary's rows of the head, and their 2-bit copy where the head takes one;
+    /// `drop_draft_head` frees whatever of them is there
+    bool make_draft_head(const NativeHead* head, std::string& err);
+    void drop_draft_head();
     /// The layer's front for T rows at step rows [row0, +T): the embedding, the fc projections, the attention
     /// hyper-connection read (R_, inj_, mixed_) and the K/V appended.
     bool record_front(int T, int row0, cudaStream_t cs, std::string& err);
     /// The rest for row 0 at step row `step_row`: the attention from the q projection, the MLP, the final mixer,
     /// the head, the draft and its probability.  Needs row 0's R_, inj_ and mixed_ (its q8_1 rows in xq_).
     bool record_rest(int step_row, cudaStream_t cs, std::string& err);
-    void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_round(int T, std::string& err);
+    bool capture_front(int T, std::string& err);
+    /// Step row `row` set to cell `cell` in the mapped staging the graphs copy in
+    void stage_cell(int row, int64_t cell);
     bool capture_step(int j, std::string& err);
-    cudaGraphExec_t step_exec_[9] = {};
+    /// The step rows the host stages cells in (step_ and pos_, step_rows() of them): [0, T) a round's catch-up
+    /// cells, chain_row(j) chain step j's (1..max_t-2), rest_row() the round's rest (row a's cell)
+    int step_rows() const { return 2 * max_t_; }
+    int chain_row(int j) const { return max_t_ + j - 1; }
+    int rest_row() const { return step_rows() - 1; }
+    GraphExec step_exec_[lamina::kernels::kVerifyMaxT - 1];   // chain step j, 1..max_t-2
     const float* f32(const char* name) const;
+    /// The draft layer's hyper-connection read `name` (attn_hyper_connection, mlp_hyper_connection,
+    /// hyper_connection_mixer): its weights, with `inject` its injection's, on R_'s rows (lo_, rs_ its workspaces)
+    lamina::kernels::FusedGrArgs hc_args(const std::string& name, bool inject) const;
     const uint16_t* bf16(const char* name) const;
     const void* q8(const char* name) const;
 
     const ModelGeometry* g_ = nullptr;
     SessionState* ss_ = nullptr;
-    const WeightTable* wt_ = nullptr;
     const NativeEmbed* embed_ = nullptr;
     const NativeHead* head_ = nullptr;
     const float* window_R_ = nullptr;
-    int max_t_ = 0, max_drafts_ = 0;
+    int max_t_ = 0;
     bool pass_ = false;   // a sampled request: the drafts' chances to pass (set_sampling)
     uint64_t pass_seed_ = 0;
     float pass_temperature_ = 0.0f;
-    float pass_min_p_ = -1.0f, pass_floor_[3] = {};   // min_p's floors on the chance, per chain step (draft)
-    float chances_[9] = {};
+    float pass_min_p_ = -1.0f, pass_floor_[kDraftPassSteps] = {};   // min_p's floors on the chance, per chain step
+    float chances_[lamina::kernels::kVerifyMaxT - 1] = {};          // a draft's each: max_t - 1 at most
     int64_t n_vocab_ = 0;
     uint64_t vram_ = 0;
-    cudaStream_t cs_ = nullptr;
-    cudaStream_t side_ = nullptr;   // the shared expert's branch of the draft graphs
-    cudaEvent_t sh_fork_ = nullptr, sh_join_ = nullptr;
+    Stream cs_;
+    Stream side_;   // the shared expert's branch of the draft graphs
+    Event sh_fork_, sh_join_;
     uint32_t* rseq_ = nullptr;   // verify_router's sequence word and counter (device)
     unsigned* rcount_ = nullptr;
-    cudaGraphExec_t round_exec_[9] = {};
+    GraphExec round_exec_[lamina::kernels::kVerifyMaxT + 1];   // a round of T rows, 1..max_t
+    GraphExec front_exec_[lamina::kernels::kVerifyMaxT + 1];   // a catch-up of T rows, 1..max_t
 
-    struct Tensor {
-        std::string name, kind;
-        int64_t rows = 0, cols = 0;
-        uint64_t off = 0, bytes = 0;
-    };
-    std::vector<Tensor> tensors_;
-    uint8_t* dense_ = nullptr;
-    uint8_t* experts_ = nullptr;
+    std::vector<MtpTensor> tensors_;
+    DeviceBuffer dense_;                        // bytes
+    DeviceBuffer experts_;                      // bytes
     uint64_t blob_ = 0;                         // bytes per expert
     lamina::kernels::NativeExpertLayout nat_;   // gu_type >= 0: GGUF blocks; else the Q2_0 blobs
-    void* state_arena_ = nullptr;
+    DeviceBuffer state_arena_;
     QsaState st_;
-    void* arena_ = nullptr;
+    DeviceBuffer arena_;
 
     // mapped staging: tokens, step records (2*max_t rows), positions per head (2*max_t rows), the selected row,
-    // the drafts out
-    int32_t *h_tok_ = nullptr, *m_tok_ = nullptr, *h_step_ = nullptr, *m_step_ = nullptr;
-    int32_t *h_pos_ = nullptr, *m_pos_ = nullptr, *h_row_ = nullptr, *m_row_ = nullptr;
-    int32_t *h_out_ = nullptr, *m_out_ = nullptr;
-    float *h_prob_ = nullptr, *m_prob_ = nullptr;   // each draft's probability under the draft layer
+    // the drafts out and each one's probability under the draft layer
+    struct Io {
+        Mapped<int32_t> tok, step, pos, row, out;
+        Mapped<float> prob;
+    } io_;
     // the draft head: the main head's rows for a token subset (the file's draft_vocab), or the whole head
     std::vector<int32_t> dvocab_ids_;   ///< the subset as the file holds it, read at load
-    uint8_t* dhead_ = nullptr;
-    int32_t* dvocab_ = nullptr;
+    DeviceBuffer dhead_;                // bytes
+    DeviceBuffer dvocab_;               // int32_t
     int64_t n_dvocab_ = 0;
-    uint8_t* proxy_ = nullptr;   ///< the draft head's 2-bit copy (draft_proxy.hpp); null: the exact head over every row
-    void* proxy_scratch_ = nullptr;
+    DeviceBuffer proxy_;   ///< the draft head's 2-bit copy (draft_proxy.hpp); null: the exact head over every row
+    DeviceBuffer proxy_scratch_;
     int64_t window_ = 0;   // attention over the last window_ cells (0 = every cell)
     int64_t prompt_len_ = 0;
+    int64_t first_cell() const;   ///< the prompt's first cell the request's window reaches (with a margin), or 0
     float* probs_ = nullptr;
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' and row_top_prob_split's partials and counters
     uint8_t* top_scratch_ = nullptr;
@@ -222,16 +320,14 @@ private:
     float *qfull_ = nullptr, *qcur_ = nullptr, *kcur_ = nullptr, *vcur_ = nullptr, *attn32_ = nullptr;
     float* attn_scratch_ = nullptr;
     float *logits_ = nullptr, *w_ = nullptr, *shared_ = nullptr, *parts_ = nullptr, *y_ = nullptr, *sample_ = nullptr;
-    int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *hit_count_ = nullptr, *out_ids_ = nullptr;
+    int32_t *ids_ = nullptr, *hit_slot_ = nullptr, *hit_dst_ = nullptr, *out_ids_ = nullptr;
     uint8_t *hit_xq_ = nullptr, *nat_xq_ = nullptr;
     unsigned long long* grp_ptr_ = nullptr;
     int32_t *grp_start_ = nullptr, *grp_counts_ = nullptr;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float* sh_scratch_ = nullptr;
-    uint16_t* x_bf16_ = nullptr;
-    float* head_logits_ = nullptr;
-    float* dummy_inj_ = nullptr;
+    DeviceBuffer head_logits_;   // floats: the exact head's row (none where the 2-bit copy picks)
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
 };
 

@@ -14,9 +14,7 @@
 #include "lamina/ngram/ple_reader.hpp"
 #include "lamina/platform/direct_file.hpp"
 
-#if defined(LAMINA_NATIVE_EXPERTS)
 #include "ggml.h"
-#endif
 #if defined(__linux__)
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -113,7 +111,6 @@ constexpr Format kQ5_0 = {"Q5_0", 6, 110};   // a table type other GGUFs have, w
 /// `ple_dequant_row` against ggml's own `to_float` (llama.cpp's reading of the table), every format, bit for bit, on
 /// rows of random bytes with finite values (a NaN's payload is no part of the contract).
 void rows_match_ggml() {
-#if defined(LAMINA_NATIVE_EXPERTS)
     std::mt19937 rng(5);
     for (const Format& f : kFormats) {
         const ggml_to_float_t to_float = ggml_get_type_traits((ggml_type) f.gguf_type)->to_float;
@@ -137,7 +134,6 @@ void rows_match_ggml() {
             }
         }
     }
-#endif
 }
 
 constexpr k::PleIo kModes[] = {k::PleIo::Direct, k::PleIo::Mmap, k::PleIo::Ram};
@@ -235,7 +231,7 @@ void format_round_trip(const std::string& dir, const Format& f, uint32_t rows, i
         float tok[16 * k::PLE_HEAD_DIM];
         uint32_t rows16[16];
         for (int h = 0; h < 16; ++h) rows16[h] = want[(size_t) h + 2];
-        t.gather(rows16, tok);
+        CHECK(t.gather_batch(rows16, 1, tok, err), "%s: %s: gather: %s", f.name, name, err.c_str());
         for (int h = 0; h < 16; ++h) {
             expected_row(rows16[h], rb, raw.data());
             k::ple_dequant_row((int) f.gguf_type, raw.data(), ref, width);
@@ -306,14 +302,14 @@ void bad_tables_are_refused(const std::string& dir) {
 
 /// The read-ahead slots (`ahead`, the verify window's tokens): in every I/O mode a slot gives the bytes the mapped
 /// reader gives for its rows and holds exactly those rows until they are collected, a slot still holding rows takes
-/// others, the slots work beside a token in `issue` and are collected in any order, and each row is asked for once.
+/// others, the slots are collected in any order, and each row is asked for once.
 void ahead_slots_hold_their_rows(const std::string& dir, const Format& f) {
     const std::string path = write_format_table(dir, f, 4096);
     if (path.empty()) {
         CHECK(false, "%s: cannot write the read-ahead table", f.name);
         return;
     }
-    constexpr int S = k::PleTable::kAheadSlots, kTokens = 32, kReplaced = 20, kIssued = 30;
+    constexpr int S = k::PleTable::kAheadSlots, kTokens = 32, kReplaced = 20;
     const auto keys = [](int id) {   // token `id`'s 16 rows
         std::vector<uint32_t> r;
         for (int h = 0; h < k::PLE_N_HEADS; ++h) r.push_back((uint32_t) (id * kTokens + h));
@@ -335,7 +331,9 @@ void ahead_slots_hold_their_rows(const std::string& dir, const Format& f) {
             CHECK(false, "%s: mapped open: %s", f.name, err.c_str());
             return;
         }
-        for (int id = 0; id < kTokens; ++id) mapped.gather(keys(id).data(), ref.data() + id * tok);
+        for (int id = 0; id < kTokens; ++id)
+            CHECK(mapped.gather_batch(keys(id).data(), 1, ref.data() + id * tok, err), "%s: mapped gather: %s", f.name,
+                  err.c_str());
     }
     struct Arm {
         const char* name;
@@ -371,11 +369,6 @@ void ahead_slots_hold_their_rows(const std::string& dir, const Format& f) {
         t.ahead(3, keys(kReplaced).data());   // a slot still holding rows takes others
         CHECK(t.ahead_holds(3, keys(kReplaced).data()) && !t.ahead_holds(3, keys(3).data()),
               "%s: slot 3 kept its earlier rows", label.c_str());
-        CHECK(t.issue(keys(kIssued).data()), "%s: issue beside the slots", label.c_str());
-        std::fill(out.begin(), out.end(), sentinel);
-        CHECK(t.collect(out.data() + 1, err), "%s: collect: %s", label.c_str(), err.c_str());
-        CHECK(std::memcmp(out.data() + 1, ref.data() + kIssued * tok, tok * sizeof(float)) == 0,
-              "%s: the issued token differs", label.c_str());
         for (int s = S - 1; s >= 0; --s) {   // collected in reverse order
             const int id = s == 3 ? kReplaced : s;
             std::fill(out.begin(), out.end(), sentinel);
@@ -393,9 +386,9 @@ void ahead_slots_hold_their_rows(const std::string& dir, const Format& f) {
         t.ahead(S, keys(0).data());
         CHECK(!t.ahead_holds(S, keys(0).data()) && !t.ahead_collect(S, out.data(), err), "%s: slot %d was used",
               label.c_str(), S);
-        if (a.mode == k::PleIo::Direct)   // S slots, the replaced one's new rows and the issued token
-            CHECK(requests(t) - rq == (uint64_t) (S + 2) * k::PLE_N_HEADS, "%s: %llu rows asked for, want %d",
-                  label.c_str(), (unsigned long long) (requests(t) - rq), (S + 2) * k::PLE_N_HEADS);
+        if (a.mode == k::PleIo::Direct)   // S slots and the replaced one's new rows
+            CHECK(requests(t) - rq == (uint64_t) (S + 1) * k::PLE_N_HEADS, "%s: %llu rows asked for, want %d",
+                  label.c_str(), (unsigned long long) (requests(t) - rq), (S + 1) * k::PLE_N_HEADS);
     }
     std::filesystem::remove(path);
 }
@@ -505,13 +498,9 @@ void mapped_rows_asked_ahead(const std::string& dir) {
         t.ahead(0, token(0).data());
         CHECK(wait_cached(token(0)) == n, "ahead: %d of %d mapped rows' pages in the page cache after 2 s",
               cached(token(0)), n);
-        CHECK(t.issue(token(1).data()), "mapped issue");
-        CHECK(wait_cached(token(1)) == n, "issue: %d of %d mapped rows' pages in the page cache after 2 s",
-              cached(token(1)), n);
         std::vector<float> out((size_t) n * k::PLE_HEAD_DIM);
-        CHECK(t.collect(out.data(), err) && t.ahead_collect(0, out.data(), err), "the mapped rows: %s", err.c_str());
-        if (g_fail == 0)
-            std::printf("mapped rows asked ahead (ahead, issue; pages of %llu bytes): OK\n", (unsigned long long) page);
+        CHECK(t.ahead_collect(0, out.data(), err), "the mapped rows: %s", err.c_str());
+        if (g_fail == 0) std::printf("mapped rows asked ahead (pages of %llu bytes): OK\n", (unsigned long long) page);
     }
     t.close();
     munmap(m, (size_t) st.st_size);
@@ -630,9 +619,7 @@ void all_formats_round_trip(const std::string& dir) {
         std::printf("ple formats");
         for (const Format& f : kFormats) std::printf(" %s", f.name);
         std::printf(" (direct, mmap, ram; rows of 160 and 128 values) vs ple_dequant_row, ");
-#if defined(LAMINA_NATIVE_EXPERTS)
         std::printf("ple_dequant_row vs ggml's to_float, ");
-#endif
         std::printf("bad tables refused, read-ahead slots: OK\n");
     }
 }
@@ -884,20 +871,22 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
         }
     }
     std::vector<float> a(k::NG_N_EMBD), b(k::NG_N_EMBD);
-    double t_mm = 0, t_dir = 0, t_issue = 0;
+    double t_mm = 0, t_dir = 0, t_ahead = 0;
     for (const auto& r : tickets) {
         for (int pass = 0; pass < 2; ++pass) {
             const bool do_direct = (pass == 0) == direct_first;
             const double t0 = now_us();
             if (!do_direct) {
                 if (direct_only) continue;
-                mm.gather(r.data(), a.data());
+                if (!mm.gather_batch(r.data(), 1, a.data(), err)) {
+                    std::fprintf(stderr, "mmap: %s\n", err.c_str());
+                    return 1;
+                }
                 t_mm += now_us() - t0;
             } else {
-                const double ti = now_us();
-                const bool issued = direct.issue(r.data());
-                t_issue += now_us() - ti;
-                if (!issued || !direct.collect(b.data(), err)) {
+                direct.ahead(0, r.data());
+                t_ahead += now_us() - t0;
+                if (!direct.ahead_collect(0, b.data(), err)) {
                     std::fprintf(stderr, "direct: %s\n", err.c_str());
                     return 1;
                 }
@@ -908,9 +897,9 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
             CHECK(!std::memcmp(a.data(), b.data(), a.size() * sizeof(float)),
                   "token rows differ between mmap and direct");
     }
-    std::printf("tokens %zu: mmap %.1f us/token, direct %.1f us/token (issue on this thread %.1f us)\n%s\n",
+    std::printf("tokens %zu: mmap %.1f us/token, direct %.1f us/token (ahead on this thread %.1f us)\n%s\n",
                 tickets.size(), t_mm / (double) tickets.size(), t_dir / (double) tickets.size(),
-                t_issue / (double) tickets.size(), direct.io_report().c_str());
+                t_ahead / (double) tickets.size(), direct.io_report().c_str());
     std::printf("ple_reader real-table check: %s\n", g_fail ? "FAILED" : "OK (bit-identical)");
     return g_fail ? 1 : 0;
 }

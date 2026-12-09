@@ -89,6 +89,8 @@ struct Layer {
 };
 
 struct Model {
+    /// its weights on each GPU (the dense ones, the drafter's) in one range: the first member, the last to go
+    lamina::core::WeightArena weights;
     lamina::hy4::Geometry g;
     std::vector<Layer> layers;   // the trunk
     // the MTP block (blk.<n_layers>, --no-mtp: not loaded): a sparse layer on one stream after eh_proj

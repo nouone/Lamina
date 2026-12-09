@@ -26,11 +26,12 @@
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
+#include "f16c.hpp"
 #include "ggml-common.h"
+#include "swiglu.hpp"
 
 #include <immintrin.h>
 
-#include <cmath>
 #include <cstdlib>
 #include <cstring>
 
@@ -48,8 +49,57 @@
 namespace lamina::kernels::cpu {
 namespace {
 
-inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 #include "iq_common.inc"
+
+// keven_signs_q2xs (ggml keeps it static in arch/x86/quants.c): one u64 per 7-bit sign index, byte k = 0xFF when
+// bit k of ksigns_iq2xs[i] is set, 0x01 otherwise.  With this a whole 32-value sign vector is four scalar loads
+// and a set_epi64x - no ksigns byte packing chain and no bit_selector expansion.
+//
+// Computed at COMPILE time (constexpr), so the file has no static constructor at all.  It is compiled for AVX2, and
+// a runtime constructor there would run before main() on every CPU, ahead of the check that refuses one without AVX2:
+// MSVC turned its variable shift into BMI2 `shlx` (#391, demetree: strata.exe exited 0xC000001D before printing
+// anything on a Sandy Bridge Xeon) and GCC vectorised the loop into AVX2 (`vpbroadcastb`, found on an AVX-only Xeon E5
+// by the Strata_Dirigo fork).
+// ksigns_iq2xs[i] is i's 7 bits plus an even-parity bit 7 (ggml-common.h); a const array is not usable in a
+// constant expression, so the byte is derived the same way here, and native_expert_parity checks these kernels
+// against ggml-cpu's.
+struct EvenSigns {
+    uint64_t v[128];
+    constexpr EvenSigns() : v{} {
+        for (int i = 0; i < 128; ++i) {
+            int par = 0;
+            for (int k = 0; k < 7; ++k) par ^= (i >> k) & 1;
+            const int s = i | (par << 7);   // == ksigns_iq2xs[i]
+            uint64_t r = 0;
+            for (int k = 0; k < 8; ++k) r |= (uint64_t) (((s >> k) & 1) ? 0xFF : 0x01) << (8 * k);
+            v[i] = r;
+        }
+    }
+};
+static constexpr EvenSigns even_signs{};
+static_assert(even_signs.v[0] == 0x0101010101010101ull && even_signs.v[1] == 0xFF010101010101FFull,
+              "keven_signs_q2xs: byte k = 0xFF when bit k of ksigns_iq2xs[i] is set");
+
+// IQ3_S / IQ2_S grid indices: the high index bits of a 32-value half (one qh byte) spread one index per byte,
+// so a single punpcklbw puts them next to the low index bytes and every grid lookup is a 16-bit load plus the
+// table load - instead of a shift, a mask and an or per index.  IQ3_S: byte k = bit k (the 9th bit of index k).
+// IQ2_S: byte k = bits 2k,2k+1 (bits 8-9 of index k), k < 4.  constexpr for the same reason as EvenSigns.
+struct HiSpread {
+    uint64_t iq3s[256];
+    uint64_t iq2s[256];
+    constexpr HiSpread() : iq3s{}, iq2s{} {
+        for (int h = 0; h < 256; ++h) {
+            uint64_t r3 = 0, r2 = 0;
+            for (int k = 0; k < 8; ++k) r3 |= (uint64_t) ((h >> k) & 1) << (8 * k);
+            for (int k = 0; k < 4; ++k) r2 |= (uint64_t) ((h >> (2 * k)) & 3) << (8 * k);
+            iq3s[h] = r3;
+            iq2s[h] = r2;
+        }
+    }
+};
+static constexpr HiSpread hi_spread{};
+static_assert(hi_spread.iq3s[0x81] == 0x0100000000000001ull && hi_spread.iq2s[0xE4] == 0x0000000003020100ull,
+              "hi_spread: one high-bit group per index byte");
 
 // 32 sign bits -> 32 bytes of -1 (bit set) / +1: ggml's bit_selector pattern, shared by all tokens.
 inline __m256i sgn_vec(uint32_t m) {
@@ -57,8 +107,8 @@ inline __m256i sgn_vec(uint32_t m) {
     const __m128i lo = _mm_shuffle_epi8(bm, _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1));
     const __m128i hi = _mm_shuffle_epi8(bm, _mm_setr_epi8(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3));
     const __m256i bits = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
-    const __m256i sel = _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, (char) 0x80, 1, 2, 4, 8, 16, 32, 64, (char) 0x80, 1, 2,
-                                         4, 8, 16, 32, 64, (char) 0x80, 1, 2, 4, 8, 16, 32, 64, (char) 0x80);
+    const __m256i sel = _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32,
+                                         64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
     const __m256i nz = _mm256_cmpeq_epi8(_mm256_and_si256(bits, sel), sel);
     return _mm256_or_si256(nz, _mm256_set1_epi8(1));
 }
@@ -70,8 +120,8 @@ inline __m256i sgn_vec_at(const uint8_t* p) {
     const __m256i bits = _mm256_shuffle_epi8(_mm256_set1_epi32((int) u32(p)),
                                              _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2,
                                                               2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3));
-    const __m256i sel = _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, (char) 0x80, 1, 2, 4, 8, 16, 32, 64, (char) 0x80, 1, 2,
-                                         4, 8, 16, 32, 64, (char) 0x80, 1, 2, 4, 8, 16, 32, 64, (char) 0x80);
+    const __m256i sel = _mm256_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32, 64, -128, 1, 2, 4, 8, 16, 32,
+                                         64, -128, 1, 2, 4, 8, 16, 32, 64, -128);
     const __m256i nz = _mm256_cmpeq_epi8(_mm256_and_si256(bits, sel), sel);
     return _mm256_or_si256(nz, _mm256_set1_epi8(1));
 }
@@ -82,7 +132,7 @@ inline __m256i sc16(int a, int b) {
     return _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_set1_epi16((short) a)), _mm_set1_epi16((short) b), 1);
 }
 // One scale for the whole 32-value half (IQ2_XXS, IQ3_XXS, IQ3_S).
-inline __m256i sc32(int s) { return _mm256_set1_epi16(s); }
+inline __m256i sc32(int s) { return _mm256_set1_epi16((short) s); }
 
 // The (2s+1) scale vectors as tables (IQ3_S: one 4-bit scale per 32-value half; IQ2_S: one scale byte holding
 // the two 16-value scales of the half) - one load instead of the shift/or/broadcast chain of sc32()/sc16().
@@ -284,16 +334,16 @@ template <> struct Fmt32<GgmlType::IQ4_XS> {   // IQ4_XS: d, scales_h, scales_l[
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
     static inline void decode(const uint8_t* b, int j, int half, __m256i& g, __m256i& sgn, __m256i& sc) {
-        const int H = 2 * j + half;   // the eight 32-value sub-blocks, in the order the activation bytes come
+        const int sub = 2 * j + half;   // the eight 32-value sub-blocks, in the order the activation bytes come
         const __m128i values = _mm_loadu_si128((const __m128i*) kvalues_iq4nl);
-        const __m128i bits = _mm_loadu_si128((const __m128i*) (b + 8 + 16 * H));
+        const __m128i bits = _mm_loadu_si128((const __m128i*) (b + 8 + 16 * sub));
         const __m128i m4 = _mm_set1_epi8(0x0f);
         const __m256i q4 =
             _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_shuffle_epi8(values, _mm_and_si128(bits, m4))),
                                     _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4)), 1);
         g = _mm256_sign_epi8(q4, q4);                      // |w|, the unsigned operand of maddubs
         sgn = _mm256_sign_epi8(_mm256_set1_epi8(1), q4);   // w's sign, applied to the activation
-        const int ls = ((b[4 + (H >> 1)] >> (4 * (H & 1))) & 0xf) | (((u16(b + 2) >> (2 * H)) & 3) << 4);
+        const int ls = ((b[4 + (sub >> 1)] >> (4 * (sub & 1))) & 0xf) | (((u16(b + 2) >> (2 * sub)) & 3) << 4);
         sc = _mm256_set1_epi16((short) (ls - 32));
     }
 };
@@ -383,46 +433,6 @@ void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
             _mm256_storeu_si256((__m256i*) (y[i].qs + j), p8);
         }
         y[i].d = 1 / iscale;
-    }
-}
-
-void iq256_gu_rows_exact_one(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* act,
-                             float* ff, int r0, int r1) {
-    const auto* y = (const block_q8_K*) act;
-#if LAMINA_AVXVNNI
-    if (vnni_on()) {
-        if (type == GgmlType::IQ2_XXS) vnni::gu_ggml_one<GgmlType::IQ2_XXS>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else if (type == GgmlType::IQ2_XS) vnni::gu_ggml_one<GgmlType::IQ2_XS>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else if (type == GgmlType::IQ3_XXS) {
-            if (iq256_variant() & kIq256Gather)
-                vnni::gu_ggml_one<GgmlType::IQ3_XXS + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
-            else vnni::gu_ggml_one<GgmlType::IQ3_XXS>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        } else if (type == GgmlType::IQ3_S) {
-            if (iq256_variant() & kIq256Gather)
-                vnni::gu_ggml_one<GgmlType::IQ3_S + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
-            else vnni::gu_ggml_one<GgmlType::IQ3_S>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        } else if (type == GgmlType::IQ2_S) {
-            if (iq256_variant() & kIq256Gather)
-                vnni::gu_ggml_one<GgmlType::IQ2_S + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
-            else vnni::gu_ggml_one<GgmlType::IQ2_S>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        }
-        return;
-    }
-#endif
-    if (type == GgmlType::IQ2_XXS) plain::gu_ggml_one<GgmlType::IQ2_XXS>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    else if (type == GgmlType::IQ2_XS) plain::gu_ggml_one<GgmlType::IQ2_XS>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    else if (type == GgmlType::IQ3_XXS) {
-        if (iq256_variant() & kIq256Gather)
-            plain::gu_ggml_one<GgmlType::IQ3_XXS + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else plain::gu_ggml_one<GgmlType::IQ3_XXS>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    } else if (type == GgmlType::IQ3_S) {
-        if (iq256_variant() & kIq256Gather)
-            plain::gu_ggml_one<GgmlType::IQ3_S + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else plain::gu_ggml_one<GgmlType::IQ3_S>(blob, gu_row, up_off, n, y, ff, r0, r1);
-    } else if (type == GgmlType::IQ2_S) {
-        if (iq256_variant() & kIq256Gather)
-            plain::gu_ggml_one<GgmlType::IQ2_S + kGather>(blob, gu_row, up_off, n, y, ff, r0, r1);
-        else plain::gu_ggml_one<GgmlType::IQ2_S>(blob, gu_row, up_off, n, y, ff, r0, r1);
     }
 }
 

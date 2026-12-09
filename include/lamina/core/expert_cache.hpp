@@ -1,25 +1,10 @@
 // include/lamina/core/expert_cache.hpp - the VRAM-resident expert tier.
 //
-// **WHY THIS EXISTS, IN ONE PARAGRAPH.** The CPU expert pool is the engine's largest single cost: measured,
-// **663.6 MB of expert bytes per token at ~40 GB/s = 16.2 ms**, on a token of ~53 ms, and the pipeline was
-// measured hiding **1.055 ms of 19.035** - the CPU work is 96% exposed because the residual chain is
-// strictly serial. The only way past it is to stop reading those bytes: put some of the 48 x 512 experts in
-// VRAM and let the GPU compute them, so the CPU reads only the misses.
-//
-// **THE DESIGN IS SIZED AGAINST MEASUREMENTS, NOT AGAINST ASSUMPTIONS.**
-//
-//   * `h_expert` at 4,105 slots, **ten-fold leave-one-out: 0.6447 [0.6110, 0.6750]**.
-//     The 0.6573 the README published is in-sample and 0.4720 measured a single-prompt CORPUS, not the metric.
-//   * VRAM, measured on a live run rather than at startup: **6414 MiB free** with the engine at steady state,
-//     against **5413 MiB** for 4,105 slots. It fits, with ~1 GB spare. A figure taken at startup, before the
-//     dense arena exists, would not count.
-//   * `h_layer` held-out is **0.0456** - only 4.6% of (layer, token) pairs have all ten experts resident - so
-//     this cannot be a per-layer grouped kernel and the three-way split is not an optimisation.
-//
-// **WHAT THIS FILE IS.** The SLOT STORAGE and the RESIDENCY TABLE: it allocates the VRAM, fills it from the host
-// arena, and answers `(layer, expert) -> slot or -1`. It computes nothing itself: the GPU computes the experts it
-// holds in the verify window's grouped kernels and the prompt path (the hit/miss split), and the CPU pool the rest.
-// (Written when nothing consumed the slots yet and `--expert-cache` defaulted to 0; the presets use `auto`.)
+// The routed experts a GPU holds, so the CPU pool reads only the others: the SLOT STORAGE and the RESIDENCY TABLE.  It
+// allocates a card's slots, fills them from the host arena, and answers `(layer, expert) -> slot or kNotResident`.  It
+// computes nothing itself: the GPU computes the experts it holds (the verify window's grouped kernels, the prompt
+// path's hit/miss split), the CPU pool the rest.  Which experts it holds: a profile ranked by routing frequency
+// (read_expert_profile), learned anew as a run goes (blend_learned_profile).
 #pragma once
 
 #include <cstddef>
@@ -56,29 +41,12 @@ bool legacy_expert_profile_path(const std::string& path);
 /// `profile.bin` is `STRP`, then `version, n_layers, n_expert, slots, n_ranked`, then `n_ranked` `(layer,
 /// expert)` pairs ranked by descending routing frequency, then a `n_layers x n_expert` frequency table.
 ///
-/// **WHY A PROFILE AND NOT THE COMPULSORY-MISS POLICY THIS ENGINE ALREADY HAD.**  Compulsory-miss fills with
-/// the first `S` DISTINCT experts the run happens to route, which on this workload is whatever the prompt
-/// touched first - it measured `h = 0.4864`.  A profile ranked by frequency over a whole trace is what the
-/// ten-fold `0.6447` above refers to, and the CPU's half of the drain is linear in `h`, so the gap is worth about
-/// 4 ms of drain.  The point of reading it from a file is that a profile built on ONE prompt can be scored on
-/// ANOTHER, which is the only way to know whether it transfers.
-///
-/// The frequency table is not returned: it is the profile's own working, and the engine measures `h` by
-/// running rather than by re-deriving what the file claims.  `path` kBuiltinExpertProfile reads the built-in one
+/// A profile ranked over a whole trace, rather than the first experts a run happens to route: those are whatever its
+/// first prompt touched.  The frequency table is not returned: it is the profile's own working, and the engine measures
+/// `h` by running rather than by re-deriving what the file claims.  `path` kBuiltinExpertProfile reads the built-in one
 /// of this shape.
 bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
                          std::vector<std::pair<int32_t, int32_t>>& ranked, int64_t& slots, std::string& err);
-
-/// #477 (--expert-profile-save): what the adaptive tier learned, as a profile ranking EVERY (layer, expert) pair -
-/// the experts resident in VRAM now first (where the swaps left the cache), then the rest; within each, by `heat`
-/// (the routing the adaptive tier counted since the start, descending), then by `prior` (the profile the engine
-/// started from: an expert this run never routed keeps its old place), then by index.  A start from it begins
-/// where this one ended; one with more slots adds the hottest of the rest, one with fewer keeps the hottest.
-/// `resident` and `heat`: n_layers x n_expert entries (`heat` may be empty: no counts, the prior decides).
-std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, int64_t n_expert,
-                                                              const std::vector<uint8_t>& resident,
-                                                              const std::vector<double>& heat,
-                                                              const std::vector<std::pair<int32_t, int32_t>>& prior);
 
 /// Lamina's learned profile: every (layer, expert) pair ranked by its share of its layer's routing counted in this run
 /// (`heat`, n_layers x n_expert) plus `w` times a share estimated from `prior` (the profile the engine started from: a
@@ -111,7 +79,8 @@ public:
     /// A cache that silently allocates less than it was asked for would report a hit rate for slots it does
     /// not have, which is the shape of error this project keeps paying for.
     /// `vmm`, for the elastic K/V (--kv-grow): the arena in a VMM range (vmm.hpp) instead of one cudaMalloc, so the K/V
-    /// can take single chunks of it and give them back; one cudaMalloc where VMM is not available.
+    /// can take single chunks of it and give them back; one cudaMalloc where VMM is not available.  The arena is
+    /// zeroed, and resident, when it returns (the device waited for).
     bool open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes, std::string& err,
               bool vmm = false);
     /// Slots of the given sizes, back to back (a native pack's blobs differ per layer, and a
@@ -128,12 +97,8 @@ public:
     const uint64_t* slot_offsets() const { return off_.empty() ? nullptr : off_.data(); }
     void close();
 
-    bool valid() const { return base_ != nullptr; }
     /// The slots `open` allocated.
     int64_t slots() const { return slots_; }
-    /// Slots actually claimed.  Not the same as `slots()` - the cache does not evict, so a run that routes
-    /// fewer distinct experts than there are slots leaves the rest empty.
-    int64_t resident() const { return next_free_; }
     /// The bytes of every slot.
     int64_t bytes() const { return slot_end(slots_); }
     double gib() const { return (double) bytes() / kGiB; }
@@ -141,46 +106,40 @@ public:
     /// `(layer, expert)` -> slot index, or `kNotResident`.  Bounds-checked: a bad layer or expert returns
     /// `kNotResident` rather than reading whatever is adjacent in the table.
     int32_t slot_of(int64_t layer, int64_t expert) const;
-    /// Claims the next free slot for `(layer, expert)`.  Returns the slot, or `kNotResident` when the cache is
-    /// full - **it never evicts**: a resident gives way only through `replace`, which the adaptive tier
-    /// (`adaptive_tier.hpp`) calls on its decayed routing counts.
+    /// Claims the next free slot for `(layer, expert)`: the start's placement.  Returns the slot, or `kNotResident`
+    /// when the cache is full - it never evicts.  The adaptive tier (`adaptive_tier.hpp`) moves experts later in a
+    /// residency table of its own, writing their slots through `device_slot`.
     int32_t admit(int64_t layer, int64_t expert);
 
-    /// Publish a same-layer replacement after its slot copy has completed.
-    void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
-        auto& old = residency_[(size_t) layer * n_expert_ + old_expert];
-        residency_[(size_t) layer * n_expert_ + new_expert] = old;
-        old = kNotResident;
-    }
+    /// One slot's fill from the host: `bytes` of `blob` (its own size where it is smaller than the slot, a native
+    /// pack's; 0: the slot's).
+    struct SlotFill {
+        int32_t slot = -1;
+        const uint8_t* blob = nullptr;
+        int64_t bytes = 0;
+        bool pinned = false;   ///< the blob in pinned host memory: sent with the other pinned ones as one submission
+    };
 
     /// The device address of one slot.
     uint8_t* device_slot(int32_t slot);
     const uint8_t* device_slot(int32_t slot) const;
 
-    /// Copies `(layer, expert)`'s blob from `host_blob` into `slot` on `stream`.  Asynchronous: the caller
-    /// orders it.  Returns false if the indices are out of range rather than reading past the arena.
-    /// `bytes`: the blob's own size when it is smaller than the slot (a native pack); 0 = the slot.
-    bool fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes = 0);
+    /// The fills queued on `stream`, those of pinned blobs as one submission and the others a copy each (copy_runs);
+    /// nothing waits for them: a kernel or verify_slot reads the slots once the stream has passed them (verify_slot's
+    /// legacy stream is not ordered against a `cudaStreamNonBlocking` one).  False before any copy where a slot is
+    /// outside the arena, a blob is null or larger than its slot (slot_room), rather than writing past it; false with
+    /// the runtime's error where a copy is refused (those before it queued).
+    bool fill_slots(const std::vector<SlotFill>& fills, void* stream, std::string& err);
 
-    /// **THE SAME COPY, BUT BLOCKING, AND THE PROFILE FILL NEEDS IT.**  `fill_slot` is asynchronous because on
-    /// the token path the fill and the kernel that reads it are ordered by one stream and waiting would be a
-    /// synchronisation per layer.  At STARTUP there is no such ordering to lean on: the source is pageable host
-    /// memory, `verify_slot` reads the slot back on the LEGACY stream, and a legacy-stream copy is not ordered
-    /// against a `cudaStreamNonBlocking` one.  The first version used the async form and `verify_slot` refused
-    /// the whole run with "slot 0 differs from the arena at byte 0" - which is the check doing its job.
-    bool fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
-    /// perf-review D-4: `fill_slot_blocking`'s copy on the same (legacy) stream, but queued: many slots are refilled
-    /// with one `sync_queued` at the end instead of a wait per slot. Same ordering against earlier work, same bytes.
-    bool fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
-    bool sync_queued(std::string& err);
-
-    /// Reads `slot` back to the host and compares it to `host_blob`, byte for byte.  **THE ONLY THING THAT SAYS
-    /// THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about indices and wrong about
-    /// bytes produces a plausible token, which is exactly the failure this project has paid for most often.
+    /// Reads `bytes` of `slot` (0: its room) back to the host and compares them to `host_blob`, byte for byte.
+    /// **THE ONLY THING THAT SAYS THE CACHE HOLDS THE EXPERT IT CLAIMS TO.**  A slot table that is right about
+    /// indices and wrong about bytes produces a plausible token, which is exactly the failure this project has paid
+    /// for most often.  False where `bytes` passes the slot's room.
     bool verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes = 0);
-
-    /// Slots filled so far, for the startup report.
-    int64_t fills() const { return fills_; }
+    /// The bytes slot `slot` (a valid one) holds: a sized slot's stride less its guard, a uniform slot's blob
+    int64_t slot_room(int32_t slot) const {
+        return off_.empty() ? blob_ : (int64_t) (off_[(size_t) slot + 1] - off_[(size_t) slot]) - kSlotGuard;
+    }
 
     /// The arena's range (null: one cudaMalloc).
     VmmRange* vmm_range() { return vmm_.get(); }
@@ -188,6 +147,8 @@ public:
     uint64_t slot_offset(int64_t s) const { return off_.empty() ? (uint64_t) s * (uint64_t) blob_ : off_[(size_t) s]; }
 
 private:
+    bool make_arena(uint64_t want, const std::string& what, bool vmm, std::string& err);
+    void set_slots(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes);
     int64_t slot_end(int64_t n) const { return off_.empty() ? n * blob_ : (int64_t) off_[(size_t) n]; }
     uint8_t* base_ = nullptr;
     std::unique_ptr<VmmRange> vmm_;    ///< the arena's range when it is in VMM (open's `vmm`)
@@ -197,7 +158,6 @@ private:
     int64_t n_expert_ = 0;
     int64_t blob_ = 0;
     int64_t next_free_ = 0;
-    int64_t fills_ = 0;
     std::vector<uint64_t> off_;   ///< slot offsets (slots + 1 entries) when sized
 };
 

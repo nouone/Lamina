@@ -43,10 +43,9 @@ portable`, or name them (`-DCMAKE_CUDA_ARCHITECTURES=86;120`, quoted for `build.
 older one beside it (g++-14) and name it: `CXX=g++-14 ./build.sh --fresh` (nvcc then takes it too; `CUDAHOSTCXX`
 names nvcc's alone).
 
-**"llama.cpp ...: the download failed".** The build fetches llama.cpp from GitHub at its first configure: check the
-network (an HTTPS proxy is taken from `https_proxy`) and build again. **"... holds a llama.cpp this build did not
-download"**: `third_party/llama.cpp` is a copy of another origin; move it away, or name it with
-`-DLAMINA_GGML_DIR=<folder>`.
+**"ggml ...: the download failed".** The build fetches ggml from GitHub at its first configure: check the network
+(an HTTPS proxy is taken from `https_proxy`) and build again. **"... holds a ggml this build did not download"**:
+`third_party/ggml-src` is a copy of another origin; move it away, or name it with `-DLAMINA_GGML_DIR=<folder>`.
 
 ## Starting
 
@@ -80,9 +79,9 @@ and the IOMMU in passthrough (`iommu=pt`). The engine runs the same either way; 
 **"the check of GPU A's and GPU B's peer copies failed (...)".** With `"p2p": "auto"` (or a rule) the start checks
 the pair's copies in a process of its own, and that process failed: a crash of the driver's peer copies (an IOMMU
 translating them), no room on a card for the check's buffers, a driver that offers peer access but cannot make it.
-The copies go through host memory. The check's result is kept until the next boot (`~/.cache/lamina/peer-links.txt`;
-`%LOCALAPPDATA%\lamina\peer-links.txt`): delete the file to check again, `lamina check` rechecks every pair, and
-`"p2p": "off"` skips the check.
+The copies go through host memory. No room on a card is not kept: the next start checks again. Any other failure is
+kept until the next boot (`~/.cache/lamina/peer-links.txt`; `%LOCALAPPDATA%\lamina\peer-links.txt`): delete the file
+to check again, `lamina check` rechecks every pair, and `"p2p": "off"` skips the check.
 
 **"peer copies between GPU A and GPU B came back wrong ... the usual cause (Linux: iommu=pt)".** A setting of the
 pair's peer access copied wrong data in the check: it is not used (another that copied right may be). The IOMMU

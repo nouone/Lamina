@@ -1,27 +1,9 @@
-// include/lamina/kernels/s2_expert_grouped.hpp - routed experts on the GPU, grouped, from Q2_0 blobs (the MTP
-// draft layer's experts in that layout run through it).
+// include/lamina/kernels/s2_expert_grouped.hpp - routed experts on the GPU, grouped, from Q2_0 blobs (cpu/expert.hpp's
+// layout): the draft layer's experts where its file holds them in that layout (core/mtp.cpp).
 //
-// **WHAT THIS IS FOR.** The CPU expert pool is the engine's largest single cost - 663.6 MB of expert bytes per
-// token at ~40 GB/s = 16.2 ms on a ~53 ms token - and `test_expert_pool` measures the pipeline hiding
-// **1.055 ms of 19.035**. The CPU work is 96% exposed because the residual chain is strictly serial, so the
-// only way past it is to stop reading those bytes on the CPU: put experts in VRAM and compute them on the GPU.
-//
-// **WHY GROUPED, AND WHY THAT WORD IS THE WHOLE DESIGN.** A layer routes ten experts. The obvious
-// implementation is a loop over hits calling the per-matrix kernel, and it is wrong by arithmetic: five
-// launches per expert at ~6.45 hits and 48 layers is **~1,550 launches per token**, which at a real-stream
-// launch cost of ~3.6 us is 5.6 ms - most of the 10.4 ms the tier is supposed to save. So the hits are grouped
-// into ONE launch per projection:
-//
-//     1. `gu_kernel`    n_hits x 2 x FF rows   - gate and up, together
-//     2. `swiglu_kernel` n_hits x FF           - silu(gate) * up
-//     3. `quantize_q8_0` (the existing one)    - the down weight's own activation contract
-//     4. `down_kernel`   n_hits x H rows
-//
-// **four launches per layer, not five per expert.**
-//
-// `h_layer` held-out is **0.0456** - only 4.6% of (layer, token) pairs have all ten experts resident - so this
-// cannot be a per-layer grouped kernel with a fixed grid, and the hit list is passed **as data** so the caller
-// can keep one captured graph per layer with the maximum grid and a device-side count.
+// The hits are grouped into one launch per projection, not launches per expert, and the hit list is passed as data
+// (a device-side count over the maximum grid), so one captured graph serves any routing: gate and up for every hit in
+// one launch, SwiGLU with the intermediate's Q8_0 in one (two with LAMINA_S2_SWIGLU_Q8=0), down in one.
 #pragma once
 
 #include "lamina/core/geometry.hpp"
@@ -32,19 +14,20 @@ namespace lamina::kernels {
 
 /// Bytes of caller-owned scratch `moe_grouped_s2` needs for `n_hits` experts.
 ///
-/// Two regions: the gate/up activations (`n_hits x 2 x FF` floats) and the quantized intermediate
-/// (`n_hits x (FF/32) x 34` bytes).  Carved from the caller's arena rather than allocated - the token path
-/// allocates nothing, and a `cudaMalloc` is illegal during stream capture; this is called from both.
-uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_embd, int64_t n_ff);
+/// Three regions: the gate/up activations (`n_hits x 2 x FF` floats), the quantized intermediate
+/// (`n_hits x (FF/32) x 34` bytes) and its fp32 scales (`n_hits x (FF/32)`).  Carved from the caller's arena rather
+/// than allocated - the token path allocates nothing, and a `cudaMalloc` is illegal during stream capture; this is
+/// called from both.
+uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_ff);
 
-void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const int32_t* count, int64_t cap,
-                 int64_t n_embd, void* stream);
 /// Routed experts GROUPED.  Group g's blob is at device address grp_ptr[g] (a VRAM slot, or a mapped
 /// host blob the kernel reads over PCIe); its entries are [grp_start[g], grp_start[g+1]) with ent_tok (the token
 /// whose activation row of x_q8_0/x_scales it reads) and ent_dst (its row of `out`).  Each row of a blob is read
-/// once for all of its entries.  Counts are read from device memory; every entry is bitwise the per-entry kernel.
-/// Flash-Next's canonical Q2_0 pack alone (n_embd 2560, n_ff 640): `shape` (core::kCompiledShapes) another stops the
-/// process.
+/// once for all of its entries.  Counts are read from device memory; an entry's result does not depend on its group.
+/// x_q8_0 and x_scales as quantize_q8_0_scaled writes them (the kernels multiply by the fp32 scales; null stops the
+/// process).  x_q8_0 and scratch 4-byte aligned, every blob 8-byte aligned (the activations are read as aligned
+/// words, the codes as uint2); unaligned activations or scratch stop the process.
+/// Flash-Next's widths alone (n_embd 2560, n_ff 640): another `shape` (core::kCompiledShapes) stops the process.
 void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                     const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries,
                     const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream,

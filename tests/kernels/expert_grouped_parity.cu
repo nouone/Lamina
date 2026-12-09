@@ -45,6 +45,12 @@ void use_shape(int shape) {
 // (sign masks through __vcmpne4 / __vsub4)
 namespace lamina::kernels::ref {
 
+__device__ __forceinline__ uint32_t unpack_ksigns(const uint8_t v) {
+    const uint32_t p = __popc(v) & 1;
+    const uint32_t s = v ^ p << 7;
+    return s * 0x01010101;
+}
+
 __device__ __forceinline__ float ref_vec_dot_iq2_xxs_q8_1(const void* __restrict__ vbq,
                                                           const block_q8_1* __restrict__ bq8_1, const int& kbx,
                                                           const int& iqs) {
@@ -292,17 +298,15 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float xi = x[i];
-    float amax = fabsf(xi), sum = xi;
+    float amax = fabsf(xi);
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    }
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     const float d = amax / 127.0f;
     const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
+    const int sum = __reduce_add_sync(0xffffffffu, (int) q);   // the codes', as ggml's quantize_q8_1
     const long long ib = i / 32, iqs = i % 32;
     y[ib].qs[iqs] = q;
-    if (iqs == 0) y[ib].ds = make_half2(d, sum);
+    if (iqs == 0) y[ib].ds = make_half2(d, d * sum);
 }
 
 size_t scratch_bytes(int64_t cap, int64_t n_ff) {

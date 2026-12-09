@@ -17,6 +17,7 @@
 // names differ only where `Geometry::mainline` says.  Header-only and GPU-free.
 #pragma once
 
+#include "lamina/artifact/block_name.hpp"
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
@@ -434,11 +435,10 @@ inline std::string mtp_tensor_name(const std::string& n) {
         {"dspark_hidden_out.weight", "markov_head.hidden_out.weight"},
         {"dspark_hidden_out.bias", "markov_head.hidden_out.bias"},
         {"markov_w1.weight", "markov_head.markov_w1.weight"}};
-    if (n.rfind("blk.", 0) == 0) {
-        const size_t dot = n.find('.', 4);
-        if (dot == std::string::npos) return {};
+    std::string_view rest;
+    if (const int64_t l = block_layer(n, &rest); l >= 0) {
         for (const auto& [g, m] : layer)
-            if (n.compare(dot + 1, std::string::npos, g) == 0) return "layers." + n.substr(4, dot - 4) + "." + m;
+            if (rest == g) return "layers." + std::to_string(l) + "." + m;
         return {};
     }
     for (const auto& [g, m] : top)

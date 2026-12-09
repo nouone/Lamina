@@ -56,15 +56,15 @@ __device__ __forceinline__ float fexp_fm(float a) { return expf(a); }
 /// `y` points at the row's blocks, `i` is the element index within the row.
 __device__ __forceinline__ void q8_store(BlockQ8_1* __restrict__ y, int i, float v, int lane) {
     const float amax = warp_max(fabsf(v));
-    const float sum = warp_sum(v);
     const float d = lamina::kernels::q8_1_finite(fdiv_fm(amax, 127.0f));
     int8_t q = 0;   // lamina::kernels::q8_1_quant with the division of the fast-math TU
     if (amax != 0.0f) {
         const float qf = roundf(fdiv_fm(v, d));
         q = (int8_t) (qf > 127.0f ? 127.0f : qf < -127.0f ? -127.0f : qf);
     }
+    const half2 ds = lamina::kernels::q8_1_warp_ds(d, q);
     y[i >> 5].qs[lane] = q;
-    if (lane == 0) y[i >> 5].ds = lamina::kernels::q8_1_ds(d, sum);
+    if (lane == 0) y[i >> 5].ds = ds;
 }
 
 /// k_add_rms (x += y; h = rms(x) * w, one block of 256 per row) and the q8_1 image of h in the same launch.

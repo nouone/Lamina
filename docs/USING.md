@@ -119,9 +119,11 @@ penalties (`presence_penalty`, `frequency_penalty`, `repetition_penalty` with `p
 `repeat_penalty` and `repeat_last_n` too) are honored. What a request leaves out comes from the config's `sampling`
 block, else from the model card's settings for the request's thinking state (both:
 [PARAMETERS.md](PARAMETERS.md#request-defaults), with each setting's range: a value outside it is a 400).
-`"temperature": 0` decodes greedy; `top_k` keeps at most 64 candidates (0 or -1: off, as llama.cpp's and vLLM's). The
-sampler runs on the GPU in llama.cpp's order: the penalties (over the text before the token, a picture's cells left
-out), top_k, top_p, min_p, then the temperature. A request without a `seed` (or with one of 0 or less) takes its draws'
+`"temperature": 0` decodes greedy; `top_k` keeps at most 64 candidates (0 or -1: off, as llama.cpp's and vLLM's). A
+chat completion's `logit_bias` (`{"<token id>": bias}`, or a list of `[id, bias]` pairs, where `false` bans the token)
+adds each bias, within +-100, to its token's logit; -100 bans the token. Not with continuous batching (`--batch`). The
+sampler runs on the GPU in llama.cpp's order: the bias, the penalties (over the text before the token, a picture's
+cells left out), top_k, top_p, min_p, then the temperature. A request without a `seed` (or with one of 0 or less) takes its draws'
 seed from the clock, so the same request sent again draws another text.
 
 Every token, drafted or not, is the model's own pick: with sampling, a draft is kept only when it equals the token the
@@ -456,7 +458,8 @@ card's changes last until the server stops.
 
 `POST /v1/choose` answers a multiple-choice question without generating: the chat is rendered as for
 `/v1/chat/completions` with thinking off (so it shares a conversation's cached prompt), `answer_prefix` (optional)
-follows the assistant header, and each option's probability is read from the head's logits there. Options must be
+follows the assistant header (Inkling 2 Mini's, which thinks at every effort, an empty thinking block and a text
+block's opening), and each option's probability is read from the head's logits there. Options must be
 single tokens (letters are; after a prefix ending in a word, `" A"` is one token and `"A"` another):
 
 ```bash
@@ -468,7 +471,6 @@ curl http://127.0.0.1:8081/v1/choose -H "Content-Type: application/json" -d '{
 ```
 
 `probs` are renormalized over the options; `mass` is what they got of everything the model could have said there.
-Not on the path of Qwen3.6-35B-A3B and Qwen3.8-27B yet.
 
 ## Codex CLI and the Responses API
 

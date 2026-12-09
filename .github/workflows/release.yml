@@ -1,13 +1,14 @@
-# A release from the release branch, which holds the latest released state: a push of it builds the four platforms
-# (build.yml) and publishes the GitHub release v<version> with their downloads, the version the programs report
-# (CMakeLists.txt's project(lamina VERSION ...)), its tag made on the pushed commit.  A version released already, or
-# its tag on another commit, stops the run before the builds.  A v* tag pushed by itself builds nothing.
+# A release from a v* tag on the release branch, which holds the latest released state: a pushed tag whose commit is
+# release's head (or behind it: an earlier release built again) builds the four platforms (build.yml) and publishes
+# the GitHub release with their downloads.  The tag must be the version the programs report (CMakeLists.txt's
+# project(lamina VERSION ...)); a tag on another commit, one of another version or one released already stops the run
+# before the builds.  A push of release itself builds nothing: push release first, then the tag.
 name: Release
 
 on:
   push:
-    branches: [release]
-  workflow_dispatch:   # a push's run lost (GitHub's workflows disabled at the push): on release alone
+    tags: ['v*']
+  workflow_dispatch:   # a tag's run lost (GitHub's workflows disabled at the push, release pushed after the tag): on the tag
 
 permissions:
   contents: read
@@ -18,7 +19,7 @@ concurrency:
 
 jobs:
   version:
-    if: github.ref == 'refs/heads/release'   # (a run by hand on another ref builds nothing)
+    if: github.ref_type == 'tag'   # (a run by hand on a branch builds nothing)
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
@@ -28,21 +29,24 @@ jobs:
           persist-credentials: false
           sparse-checkout: CMakeLists.txt
           sparse-checkout-cone-mode: false
-      - name: The release's tag, not released yet
+      - name: The tag is the programs' version, on release, not released yet
         id: tag
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          tag="$GITHUB_REF_NAME"
           version=$(sed -n 's/^project(lamina VERSION \([0-9.]*\).*/\1/p' CMakeLists.txt)
-          if [[ -z "$version" ]]; then echo "::error::CMakeLists.txt names no project(lamina VERSION ...)"; exit 1; fi
-          tag="v$version"
-          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
-            echo "::error::$tag is released already: set the next version in CMakeLists.txt, then move release to that commit"
+          if [[ "$tag" != "v$version" ]]; then
+            echo "::error::the tag $tag is not the version the programs report, v$version: set project(lamina VERSION ...) in CMakeLists.txt to the release's and tag that commit"
             exit 1
           fi
-          at=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha 2> /dev/null) || at=   # (no such tag)
-          if [[ -n "$at" && "$at" != "$GITHUB_SHA" ]]; then
-            echo "::error::the tag $tag is on $at, not on release's $GITHUB_SHA: delete the tag, or move release to it"
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/release...$GITHUB_SHA" --jq .status)
+          if [[ "$status" != identical && "$status" != behind ]]; then
+            echo "::error::$tag ($GITHUB_SHA) is not on the release branch (compared: $status): push release with it, then run this workflow on the tag (gh workflow run release.yml --ref $tag)"
+            exit 1
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "::error::$tag is released already"
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -71,4 +75,4 @@ jobs:
             Each platform has one download, `lamina-<version>-bin-<os>-cuda-<x.y>-<cpu>`: the server, with the CUDA runtime linked in (it needs the NVIDIA driver alone, one for CUDA 13 or newer). Extract it into a folder and run `lamina serve -m MODEL.gguf` ([docs/SETUP.md](${{ github.server_url }}/${{ github.repository }}/blob/${{ needs.version.outputs.tag }}/docs/SETUP.md#a-model-file)). It is built for RTX 30, 40 and 50 GPUs.
         run: |
           ls -l dist
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes --notes "$NOTES"
+          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --notes "$NOTES"

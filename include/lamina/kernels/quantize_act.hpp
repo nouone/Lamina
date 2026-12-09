@@ -1,41 +1,24 @@
 // include/lamina/kernels/quantize_act.hpp - activation quantization, host-callable.
 //
-// `ggml_mul_mat` converts src1 (the ACTIVATION) to the weight's `vec_dot_type` before the dot product.  The
-// CPU expert path already does this (int8 + vpdpbusd, parity 1.461e-06); the GPU
-// kernels take FP16 activations.  Leaving the two inconsistent means the same token computes different
-// numbers for different experts, so this is the GPU half of the same rule.
-//
-// Q2_0 -> Q8_0 is the case that matters most: the routed experts are all Q2_0, which is 31.64 GiB of the 38
-// GiB pack.  Q8_K is the OTHER HALF of `VEC_DOT_TYPE` (Q3_K/Q4_K/Q5_K/Q6_K/IQ4_XS) and covers 2.89 GiB of
-// dense weights - the attention projections and `ssm_out`, i.e. the numerically sensitive ones.
-//
-// BOTH must exist and be used: an FP16 activation against a quantized weight disagrees with the oracle by
-// 0.6-0.9%, which is 6-9x the 1e-3 the FP16 paths are held to.
+// `ggml_mul_mat` converts src1 (the ACTIVATION) to the weight's `vec_dot_type` before the dot product; the GPU kernels
+// that read ggml's blocks take their activations in the same form: Q8_0 (Q2_0's) and Q8_K (the K-quants' and
+// IQ4_XS's).  An FP16 activation against a quantized weight disagrees with ggml by far more than the rounding.
 #pragma once
 
 #include <cstdint>
 
 namespace lamina::kernels {
 
-// x (n floats) -> ggml's block_q8_0 layout: 34 bytes per 32 elements, { fp16 d ; int8 qs[32] }.
-// n must be a multiple of 32.  `stream` may be null, in which case the call synchronises.
-void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream);
-
-// **THE SAME BLOCKS, PLUS THE CPU's fp32 SCALE - and the CPU's rounding rule with it.**  The engine
-// computes each routed expert twice (misses on the CPU through `act_quant_q8_1`, hits on the GPU through
-// `quantize_q8_0`) and the two disagreed: `ActQ::scale` is fp32 while a `block_q8_0` stores fp16 `d`, which is
-// **4.761e-04 relative on 80 of 80 chunks**.  This variant exists so the
-// hit path can use the CPU's multiplier.  Writes `blocks[n/32 * 34]` and `scales[n/32]`; `scales` must not be
-// null.  `quantize_q8_0` is unchanged and still matches ggml's bytes, which is what `quantize_act_parity`
-// checks.
+// x (n floats) -> ggml's block_q8_0 layout (34 bytes per 32 elements, { fp16 d ; int8 qs[32] }) plus each block's
+// fp32 scale, with the CPU Q2_0 kernels' rounding (cpu/expert.hpp's act_quant: multiply by the reciprocal, round half
+// away from zero): the activations of the Q2_0 blob experts (s2_expert_grouped.hpp), which multiply by the fp32 scale
+// rather than the block's fp16 `d`.  Writes `blocks[n/32 * 34]` and `scales[n/32]`; `scales` must not be null.
+// n must be a multiple of 32.
 void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_t n, void* stream);
-
-// The inverse, for round-trip checks: each element becomes `q * d16`.
-void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream);
 
 // x (n floats) -> ggml's block_q8_K layout: 292 bytes per 256 elements
 //   { float d ; int8_t qs[256] ; int16_t bsums[16] }
-// n must be a multiple of 256.  `stream` may be null, in which case the call synchronises.
+// n must be a multiple of 256.
 //
 // This is `quantize_row_q8_K_ref` (ggml-quants.c L2768) transcribed, including the two things that look like
 // mistakes and are not:
@@ -52,8 +35,5 @@ void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream);
 // precisely why the wrong one would survive any amount of end-to-end testing; the parity test constructs
 // exact ties on purpose.
 void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream);
-
-// The inverse: each element becomes `d * qs[j]`, with `d = 1/iscale` stored as f32.
-void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream);
 
 }   // namespace lamina::kernels

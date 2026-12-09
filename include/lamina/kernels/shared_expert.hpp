@@ -5,33 +5,18 @@
 //     g = sigmoid(x @ gate_inp_shexp)                     one SCALAR per token
 //     return h * g[:, None]
 //
-// The result is ADDED to the routed output, not weighted against it.  Shape note: `n_ff` for the shared expert
-// matches the routed experts' width (640) in this artifact.
-//
-// The SForm arguments describe canonical planes for the three expert projections and their historical
-// CPU-derived activation images (Q8_0 or Q8_K). The default scalar gate separately consumes BF16 activations.
-// The opt-in native BF16 gate instead consumes the original F32 activation and uses the pinned CUDA MMVF
-// contract. Optional native projection weights select the pinned CUDA Q8_1 MMVQ contract independently.
+// The result is ADDED to the routed output, not weighted against it.  The projections are the model's GGUF blocks
+// (NativeSharedWeights) through the pinned CUDA Q8_1 MMVQ (MMVF for a BF16 one in shared_expert_multi) with FP32
+// SwiGLU; the scalar gate is BF16 through the pinned MMVF on the unrounded F32 activation, with an FP32 sigmoid.
 #pragma once
 
 #include <cstdint>
 
-#include "lamina/kernels/s_gemv.hpp"
-
 namespace lamina::kernels {
 
-/// Pinned CUDA BF16/F32 MMVF and FP32 sigmoid for the shared scalar gate (default true, the engine's;
-/// shared_expert_parity switches it off to compare).
-/// Configure before session capture; captured graphs retain their selected kernels.
-/// In this mode shared_expert requires its optional unrounded x_f32 input.
-void shared_expert_set_native_bf16(bool enabled);
-
-/// Optional native GGUF projections. Each supported type with nonnull data
-/// replaces only that canonical projection; absent or unsupported entries fall
-/// back independently. Any active entry selects pinned FP32 SwiGLU arithmetic.
-/// Caller owns device weights and Q8_1 scratch for the largest active input
-/// (n_embd for gate/up, n_ff for down), sized by native_q8_1_bytes. All storage
-/// must survive graph execution; use one ordered nonnull stream with no overlap.
+/// The projections' GGUF weights: their ggml types and device data, and the caller's Q8_1 scratch for the largest
+/// input (n_embd for gate/up, n_ff for down), sized by native_q8_1_bytes.  All storage must survive graph execution;
+/// use one ordered nonnull stream with no overlap.
 struct NativeSharedWeights {
     int gate_type = -1, up_type = -1, down_type = -1;
     const void* gate_data = nullptr;
@@ -41,33 +26,15 @@ struct NativeSharedWeights {
     void* q8_1_il = nullptr;   // shared_expert_multi: the interleaved copy of 2+ tokens' inputs (native_q8_1_il_bytes)
 };
 
-/// Bytes of caller-owned scratch `shared_expert` needs.  **THE KERNEL USED TO `cudaMalloc` FOUR BUFFERS ON
-/// EVERY CALL**, which is two separate violations in one line: `cudaMalloc` is ILLEGAL INSIDE A CAPTURE
-/// (`cudaErrorStreamCaptureUnsupported`), so the MoE - and therefore the whole per-layer graph - could not be
-/// captured at all; and the token path allocates NOTHING, which this did.  Neither is visible in a
-/// test that only checks the output, and the capture test found it in one run.
+/// Bytes of caller-owned scratch `shared_expert` needs: the token path allocates nothing, and a `cudaMalloc` is
+/// illegal inside a capture.
 uint64_t shared_expert_scratch_bytes(int64_t n_ff);
 
-/// `x_q8_0` and `x_q8k` are the TWO QUANTIZED IMAGES of the same activation, and which one a projection uses is
-/// decided per weight by its `SForm::act_kind`.  There is no fp16 activation here any more.
-///
-/// **THE fp16 PATH WAS A REAL ERROR AND IT WAS DESCRIBED WRONG FOR A LONG TIME.**  This header used to say
-/// the weights "are Q3_K / IQ4_XS / Q5_0 whose `vec_dot_type` is Q8_K, which is not implemented".  In fact
-/// `ffn_down_shexp` is IQ4_NL/Q4_0/Q5_0/Q8_0/Q2_0 in every layer - **no K-quant at all** - so its contract is
-/// Q8_0; and its `n_in` is 640, which is not a multiple of 256, so **Q8_K is structurally impossible for it**.
-/// The gate/up weights are Q2_0 on 21 and 13 layers (Q8_0 again) and K-quants on the rest.
-///
-/// x_f32 is required for the native BF16 gate or native gate/up projections.
-/// Native down reads the unrounded F32 SwiGLU intermediate directly. No allocation occurs.
-///
-/// Measured cost of the wrong choice: 0.66-1.41% per GEMV.  `s_gemv_q8_0_split` was written for the Q8_0 half
-/// and `s2_gemv_q8` already served the Q2_0 half.
-void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* x_bf16, const SForm& gate_form,
-                   const uint8_t* gate_codes, const float* gate_scales, const float* gate_off, const SForm& up_form,
-                   const uint8_t* up_codes, const float* up_scales, const float* up_off, const SForm& down_form,
-                   const uint8_t* down_codes, const float* down_scales, const float* down_off,
-                   const uint16_t* gate_inp_bf16, float* scratch, float* out, int64_t n_embd, int64_t n_ff, int tpr,
-                   void* stream, const float* x_f32 = nullptr, const NativeSharedWeights* native = nullptr);
+/// The shared expert for one token: `x_f32` (n_embd) -> `out` (n_embd), its three projections MMVQ formats
+/// (native_mmvq_supported; a missing or other one is refused with std::invalid_argument before anything is enqueued).
+/// `scratch` holds shared_expert_scratch_bytes(n_ff); `stream` must be non-null.  No allocation occurs.
+void shared_expert(const float* x_f32, const NativeSharedWeights& w, const uint16_t* gate_inp_bf16, float* scratch,
+                   float* out, int64_t n_embd, int64_t n_ff, void* stream);
 
 /// The native scalar gate applied: `g` (n_tok logits) becomes sigmoid(g), and each token's row of `out` (n_tok,
 /// n_embd) is multiplied by it.
@@ -83,27 +50,5 @@ void shared_expert_gate_rows(float* out, float* g, int64_t n_embd, int n_tok, vo
 void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& nw, const uint16_t* gate_inp_bf16,
                          float* gate, float* up, float* g, float* out, int64_t n_embd, int64_t n_ff, void* stream,
                          void* gate_stream);
-
-/// The MoE block's final combination:
-///
-///     y = sum over the k routed experts of  w[k] * parts[k]  +  shared
-///
-/// `parts` is (k, n_embd) contiguous - one row per SELECTED expert, in the router's own order - and `shared`
-/// may be null for a layer with no shared expert.
-///
-/// TWO THINGS A READER GETS WRONG HERE, and they are why this is not inlined at the call site:
-///
-///   * The ROUTED outputs are router-WEIGHTED; the SHARED output is ADDED PLAIN - not router-weighted, not
-///     renormalised against them - and weighting the shared term too is a one-line change that produces a
-///     plausible number.
-///   * The weights come from the router ALREADY renormalised (they sum to 1 over the selected experts).
-///     Normalising again here would be a second, different normalisation, and it is invisible whenever the
-///     router's weights happen to sum near 1 anyway.
-///
-/// One thread per output element, k accumulations each; k is 10 at the real geometry.  This is where the CPU
-/// expert pool's outputs are summed: `ExpertPool` carries a `weight` per job and deliberately does NOT apply
-/// it, because the sum has to happen once over all k and not once per worker.
-void moe_combine(const float* parts, const float* weights, const float* shared, float* y, int64_t n_embd, int64_t k,
-                 void* stream);
 
 }   // namespace lamina::kernels

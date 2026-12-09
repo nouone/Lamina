@@ -471,7 +471,6 @@ void PleReader::close() {
 }
 
 bool PleReader::is_open() const { return impl_->file.is_open(); }
-uint32_t PleReader::row_bytes() const { return impl_->row_bytes; }
 
 PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_raw) {
     Impl& m = *impl_;

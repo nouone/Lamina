@@ -6,8 +6,6 @@
 namespace lamina::inkling2 {
 
 void Engine::cards_add(int dev, size_t at, uint64_t per_pos, int64_t& on_cards, uint64_t budget) {
-    const Geometry& g = m->g;
-    const size_t D_ = (size_t) g.head_dim, rows = (size_t) kMaxT * (size_t) g.n_head;
     if (cudaSetDevice(dev) != cudaSuccess) {
         (void) cudaGetLastError();
         std::fprintf(stderr, "lamina: --cell-gpus: GPU %d cannot be used: left out\n", dev);
@@ -15,6 +13,20 @@ void Engine::cards_add(int dev, size_t at, uint64_t per_pos, int64_t& on_cards, 
     }
     Card c;
     c.dev = dev;
+    try {
+        if (!card_make(c, at, per_pos, budget)) return;
+    } catch (...) {   // (a CUDA call's Fatal part-way: what the card holds so far, freed)
+        card_free(c);
+        throw;
+    }
+    on_cards += c.cap;
+    cards.push_back(std::move(c));
+}
+
+bool Engine::card_make(Card& c, size_t at, uint64_t per_pos, uint64_t budget) {
+    const Geometry& g = m->g;
+    const size_t D_ = (size_t) g.head_dim, rows = (size_t) kMaxT * (size_t) g.n_head;
+    const int dev = c.dev;
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) c.name = prop.name;
     const bool own = budget > 0;
@@ -43,7 +55,7 @@ void Engine::cards_add(int dev, size_t at, uint64_t per_pos, int64_t& on_cards, 
         if (!own)
             std::fprintf(stderr, "lamina: --cell-gpus: GPU %d (%s) has no room for cells: left out\n", dev,
                          c.name.c_str());
-        return;
+        return false;
     }
     CK(cudaStreamCreateWithFlags(&c.st, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&c.ev, cudaEventDisableTiming));
@@ -70,8 +82,27 @@ void Engine::cards_add(int dev, size_t at, uint64_t per_pos, int64_t& on_cards, 
     card_empty(c);
     c.empty_d = (float*) c.dev_buf(rows * (D_ + 2) * 4);
     CK(cudaMemcpy(c.empty_d, c.sum_h, rows * (D_ + 2) * 4, cudaMemcpyHostToDevice));
-    on_cards += c.cap;
-    cards.push_back(std::move(c));
+    return true;
+}
+
+void Engine::card_free(Card& c) {
+    if (cudaSetDevice(c.dev) != cudaSuccess) return;
+    if (c.st != nullptr) (void) cudaStreamSynchronize(c.st);
+    c.k_vm.clear();
+    c.v_vm.clear();
+    for (Card::Park& q : c.park) {
+        q.k_vm.clear();
+        q.v_vm.clear();
+    }
+    for (void* d : c.dev_mem) cudaFree(d);
+    for (void* h : c.host_mem) cudaFreeHost(h);
+    c.dev_mem.clear();
+    c.host_mem.clear();
+    if (c.ev != nullptr) cudaEventDestroy(c.ev);
+    if (c.ev2 != nullptr) cudaEventDestroy(c.ev2);
+    if (c.st != nullptr) cudaStreamDestroy(c.st);
+    c.ev = c.ev2 = nullptr;
+    c.st = nullptr;
 }
 
 void Engine::card_empty(Card& c) {
@@ -303,7 +334,7 @@ void Engine::seg_end(int fi, int T) {
 
 void Engine::seg_begin() {
     cards_wait();
-    if (capturing) CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    if (capturing) capture_begin(st);
 }
 
 }   // namespace lamina::inkling2

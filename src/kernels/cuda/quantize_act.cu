@@ -1,27 +1,11 @@
 // src/kernels/cuda/quantize_act.cu - quantize an activation the way ggml converts src1.
 //
-// WHY THIS EXISTS AT ALL.  `ggml_mul_mat` converts the ACTIVATION (src1) to the weight's `vec_dot_type` before the dot
-// product.  The CPU expert path already honours it (cpu/expert.cpp quantizes to int8 and uses `vpdpbusd`; its parity
-// passes at 1.461e-06).  The first GPU kernels took FP16 activations instead.  **Left that way, the two paths would
-// compute different numbers for different experts of the SAME token** - not a tolerance question, an inconsistency
-// inside one forward pass.
-//
-// Q2_0 IS THE CASE THAT MATTERS: the routed experts are all Q2_0, `Q2_0 -> Q8_0`, and that is 31.64 GiB of the
-// 38 GiB pack.  Q8_K (for the K-quants and IQ4_XS) is the other half of the table (`quantize_q8_K` below).
-//
-// THE THREE SUBTLETIES, each of which was paid for once already and is transcribed rather than recalled:
-//
-//   1. `d32 = amax / 127.0f` is computed in FP32, and the QUANTIZED INTEGERS divide by **d32**, not by the
-//      fp16-rounded value that gets stored.  Conflating the two shifts every quant near a rounding boundary -
-//      measured against ggml's own bytes, 18 of 80 blocks differed, and because Q2_0 experts convert to Q8_0
-//      the error landed in all 48 MoE blocks and made the end-to-end KL WORSE.
-//   2. The reference divides in FLOAT64 (`blk.astype(np.float64) / float(np.float32(d32))`) and rounds with
-//      `rint` - half to even.  This kernel therefore divides in double too: an FP32 division followed by
-//      `rintf` differs from the reference wherever the f32 quotient rounds across a .5 boundary.
-//   3. The DEQUANTIZED value is `q * d16`, the fp16 scale, not `q * d32`.  The block stores fp16 and that is
-//      what a reader multiplies by.
+// `ggml_mul_mat` converts the ACTIVATION (src1) to the weight's `vec_dot_type` before the dot product, and a GPU kernel
+// that reads ggml's blocks takes its activation in that form (quantize_act.hpp): Q8_0 for Q2_0, Q8_K for the K-quants
+// and IQ4_XS (`quantize_q8_K` below).
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/f16_bits.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/quantize_act.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -44,57 +28,10 @@ constexpr int QK8_0 = 32;
 // inf, and this file's fixture is O(1) throughout, so it passed.  A numpy-generated oracle caught it on its
 // first run.  Three copies of a converter whose failure mode is silent wrong bits was two copies too many.
 
-__global__ void quantize_q8_0_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks, long long n_blocks) {
-    const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= n_blocks) return;
-    const float* xb = x + b * QK8_0;
-    uint8_t* out = blocks + b * kQ8_0Bytes;   // { fp16 d ; int8 qs[32] }
-
-    float amax = 0.0f;
-    for (int i = 0; i < QK8_0; ++i) amax = fmaxf(amax, fabsf(xb[i]));
-    if (amax == 0.0f) {
-        // ggml leaves the block zeroed: d = 0 and every q = 0.  Writing the fp16 zero explicitly rather than
-        // skipping keeps the block layout deterministic for the byte comparison.
-        const uint16_t zb = f16_from_f32(0.0f);
-        out[0] = (uint8_t) (zb & 0xFF);
-        out[1] = (uint8_t) (zb >> 8);
-        for (int i = 0; i < QK8_0; ++i) out[2 + i] = 0;
-        return;
-    }
-    const float d32 = amax / 127.0f;
-    const uint16_t d16bits = f16_from_f32(d32);
-    out[0] = (uint8_t) (d16bits & 0xFF);
-    out[1] = (uint8_t) (d16bits >> 8);
-
-    // double division, matching the reference exactly (subtlety 2)
-    for (int i = 0; i < QK8_0; ++i) {
-        double q = rint((double) xb[i] / (double) d32);
-        if (q > 127.0) q = 127.0;
-        if (q < -128.0) q = -128.0;
-        out[2 + i] = (uint8_t) (int8_t) q;
-    }
-}
-
-/// **THE HIT PATH'S QUANTIZER, AND IT EXISTS TO REPRODUCE `act_quant_q8_1` EXACTLY.**
-///
-/// The engine computes every routed expert twice.  MISSES go through `cpu/expert.cpp:138 act_quant_q8_1`
-/// into the VNNI kernel; HITS went through `quantize_q8_0` above.  **Those are not the same quantization**,
-/// and the difference, measured with both real implementations linked, is:
-///
-///     int8 activations differing : 0 of 2560                       <- this rule's ties are measure-zero
-///     chunks whose SCALE differs : 80 of 80, max rel 4.761e-04     <- 2^-11: fp32 vs the block's fp16
-///
-/// The scale is the difference that matters: `ActQ::scale` is `float` and the CPU kernel multiplies by it
-/// (`expert.cpp:92`), while a GPU row dot reads the `block_q8_0`'s fp16 `d`.  So this variant
-/// writes the SAME 34-byte blocks (the kernel's indexing is unchanged) **and** a parallel fp32 scale array
-/// carrying `d32` unrounded.
-///
-/// It also adopts the CPU's ROUNDING RULE - multiply by the reciprocal, round half AWAY FROM ZERO - rather
-/// than this file's `rint`.  That is deliberate and it is the opposite of the direction the comment above
-/// argues for.  `quantize_q8_0` was tuned to match **ggml's Q8_0 bytes**, which is right for the pack.  This
-/// function's job is different: it must match **this engine's own CPU reference**,
-/// because a hit and a miss for the same expert on the same layer have to produce the same number.  The CPU
-/// path is the reference - it agrees with llama.cpp's logits - so the hit path is brought to it, not the reverse.
+/// The Q2_0 blob experts' quantizer (quantize_act.hpp): ggml's 34-byte Q8_0 blocks { fp16 d ; int8 qs[32] } and a
+/// parallel fp32 scale array carrying the scale unrounded, which the kernels multiply by instead of the block's fp16
+/// `d` (2^-11 apart, relatively).  Its rounding is the CPU Q2_0 kernels' (cpu/expert.hpp's act_quant: multiply by the
+/// reciprocal, round half away from zero), not ggml's Q8_0 quantizer's (a division, `rint`).
 // A warp a block, lane i on value i: the block's |max| is a max over the same values (0 for none above it, as the
 // serial scan from 0 through fmaxf), so every byte is the per-thread loop's.
 __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t* __restrict__ blocks,
@@ -124,16 +61,6 @@ __global__ void quantize_q8_0_scaled_kernel(const float* __restrict__ x, uint8_t
     int v = (int) r;
     v = v < -127 ? -127 : (v > 127 ? 127 : v);
     out[2 + i] = (uint8_t) (int8_t) v;
-}
-
-__global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x, long long n_blocks) {
-    const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= n_blocks) return;
-    const uint8_t* blk = blocks + b * kQ8_0Bytes;
-    const uint16_t dbits = (uint16_t) (blk[0] | (blk[1] << 8));
-    const float d = f32_from_f16(dbits);
-    float* out = x + b * QK8_0;
-    for (int i = 0; i < QK8_0; ++i) out[i] = (float) (int8_t) blk[2 + i] * d;
 }
 
 // ===================== Q8_K =====================
@@ -204,49 +131,17 @@ __global__ void quantize_q8_K_kernel(const float* __restrict__ x, uint8_t* __res
     *d = 1.0f / iscale;
 }
 
-__global__ void dequant_q8_K_kernel(const uint8_t* __restrict__ blocks, float* __restrict__ x, long long n_blocks) {
-    const long long b = (long long) blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= n_blocks) return;
-    const uint8_t* blk = blocks + b * kQ8KBytes;
-    float d;
-    memcpy(&d, blk, 4);
-    const int8_t* qs = (const int8_t*) (blk + 4);
-    float* out = x + b * QK_K;
-    for (int i = 0; i < QK_K; ++i) out[i] = (float) qs[i] * d;
-}
-
 }   // namespace
 
-void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
-    if (n <= 0) return;
-    if (n % QK8_0 != 0) {
-        std::fprintf(stderr, "quantize_q8_0: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
-        std::exit(1);
-    }
-    const long long nb = n / QK8_0;
-    const int threads = 128;
-    const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
-    quantize_q8_0_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "quantize_q8_0 launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) cudaDeviceSynchronize();
-}
-
-/// See `quantize_q8_0_scaled_kernel`.  Writes the same 34-byte `block_q8_0` layout as `quantize_q8_0`, plus
-/// `scales[n/32]` carrying the fp32 `s` the CPU path used - so a hit can be computed with the CPU's
-/// multiplier instead of the block's fp16 `d`.  `scales` must not be null.
+/// See `quantize_q8_0_scaled_kernel`: the 34-byte `block_q8_0` layout plus `scales[n/32]`, the fp32 `s` of the CPU
+/// path's rounding, which the Q2_0 kernels multiply by instead of the block's fp16 `d`.  `scales` must not be null.
 void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_t n, void* stream) {
     if (n <= 0) return;
     if (n % QK8_0 != 0) {
-        std::fprintf(stderr, "quantize_q8_0_scaled: n %lld is not a multiple of %d\n", (long long) n, QK8_0);
-        std::exit(1);
+        refuse("quantize_q8_0_scaled: n %lld is not a multiple of %d", (long long) n, QK8_0);
     }
     if (scales == nullptr) {
-        std::fprintf(stderr, "quantize_q8_0_scaled: scales is null\n");
-        std::exit(1);
+        refuse("quantize_q8_0_scaled: scales is null");
     }
     const long long nb = n / QK8_0;
     const int threads = 128;
@@ -254,31 +149,14 @@ void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_
     quantize_q8_0_scaled_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, scales, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "quantize_q8_0_scaled launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("quantize_q8_0_scaled launch: %s", cudaGetErrorString(e));
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
-}
-
-void dequant_q8_0(const uint8_t* blocks, float* x, int64_t n, void* stream) {
-    if (n <= 0) return;
-    const long long nb = n / QK8_0;
-    const int threads = 128;
-    const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
-    dequant_q8_0_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(blocks, x, nb);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "dequant_q8_0 launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) cudaDeviceSynchronize();
 }
 
 void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     if (n <= 0) return;
     if (n % QK_K != 0) {
-        std::fprintf(stderr, "quantize_q8_K: n %lld is not a multiple of %d\n", (long long) n, QK_K);
-        std::exit(1);
+        refuse("quantize_q8_K: n %lld is not a multiple of %d", (long long) n, QK_K);
     }
     const long long nb = n / QK_K;
     const int threads = 64;   // one block per thread, and a block is 256 elements
@@ -286,24 +164,8 @@ void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     quantize_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(x, blocks, nb);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "quantize_q8_K launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("quantize_q8_K launch: %s", cudaGetErrorString(e));
     }
-    if (stream == nullptr) cudaDeviceSynchronize();
-}
-
-void dequant_q8_K(const uint8_t* blocks, float* x, int64_t n, void* stream) {
-    if (n <= 0) return;
-    const long long nb = n / QK_K;
-    const int threads = 64;
-    const unsigned grid = (unsigned) ((nb + threads - 1) / threads);
-    dequant_q8_K_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(blocks, x, nb);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "dequant_q8_K launch: %s\n", cudaGetErrorString(e));
-        std::exit(1);
-    }
-    if (stream == nullptr) cudaDeviceSynchronize();
 }
 
 }   // namespace lamina::kernels

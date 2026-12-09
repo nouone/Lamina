@@ -22,25 +22,26 @@
 //     conversation the RAM cannot hold is written from the device to a file through a small pinned stage, never
 //     whole in RAM, and one that leaves the RAM goes from its copy; read back the same way where a request takes or
 //     borrows it.  Matched as any parked one (its tokens and checkpoint positions stay in RAM); its I/O runs in
-//     begin() and between requests only.  A
-//     conversation taken back keeps its file while it is live: the cells before where the sequence is rewritten
-//     stay the file's, its checkpoints there are read when a request needs one, and its next park writes only the
-//     cells and checkpoints the file lacks.
+//     begin() and between requests only.  A conversation taken back keeps its file while it is live: the cells before
+//     where the sequence is rewritten stay the file's, its checkpoints there are read when a request needs one, and
+//     its next park writes only the cells and checkpoints the file lacks.  Between requests the conversations the next
+//     park would evict from RAM are written there ahead (write_ahead), so the request that parks finds them written.
 //
 // Each conversation owns its checkpoints, at most `chain_cap` of them, which thin out geometrically back from its
 // newest (chain_victim); a parked conversation leaves only whole (ConversationCache, conversation_cache.hpp).  One
-// allocator serves every chain, a free list between uses: the first chain_cap + 1 buffers pinned where the driver
-// allows (the live chain and its end), the rest pageable.
+// allocator serves every chain, an idle list of each kind between uses: the first chain_cap + 1 buffers pinned where
+// the driver allows (the live chain and its end), the rest pageable; a checkpoint knows its buffer's kind.
 //
 // SequenceCache is that policy over an engine's own state, which it reaches through five hooks (the fixed-size state
 // to and from a buffer, an empty sequence, the K/V cells to and from a parked copy), where the engine has several
 // sessions two more (the session the others act on, K/V cells from one session to another), and for the disk tier
 // its copies of a range of cells (kv_range and the hooks beside it); PromptCache is
 // Flash-Next's: its session state (session_ckpt_*) and the cells of its QSA layers.  The qwen35 path has its own
-// (src/qwen35/q36_serve.cpp), over its batch slots' sessions, and so has the Inkling 2 path
-// (src/inkling2/inkling2_serve.cpp).
+// (src/qwen35/q36_serve.cpp), over its batch slots' sessions, and so have the Inkling 2 path
+// (src/inkling2/inkling2_serve.cpp) and Hy4-flash's (src/hy4/hy4_serve.cpp).
 #pragma once
 
+#include "lamina/core/cache_options.hpp"
 #include "lamina/core/conversation_cache.hpp"
 #include "lamina/core/conversation_disk_policy.hpp"
 #include "lamina/core/conversation_spill.hpp"
@@ -58,31 +59,16 @@
 
 namespace lamina::core {
 
-/// The prompt cache's options under --serve, every path's flags and defaults
-struct CacheOptions {
-    int chain = 16;                   ///< --prompt-cache: checkpoints a conversation keeps (0: off)
-    int64_t every = 16384;            ///< --prompt-cache-every: a long prompt's checkpoints, in cells
-    int64_t park_mib = 16384;         ///< --conversation-cache-mib: the parked conversations' RAM
-    int64_t park_slots = 0;           ///< --conversation-cache-slots: their number at most (0: no limit)
-    int64_t min_tokens = 1024;        ///< --conversation-cache-min-tokens: shorter ones are not parked
-    int64_t ram_reserve_mib = 6144;   ///< --ram-reserve-mib: they take no RAM below this much available to the system
-    int64_t tail_role = -1;           ///< --tail-role-token: a trailing turn of this role stays after the turn's
-                                      ///< checkpoint (-1: off)
-    bool effort_end = false;          ///< --effort-position end (Inkling 2's path): the reasoning effort is a trailing
-                                      ///< system turn, so the turn's checkpoint is its start (inkling2/effort_end.hpp)
-    std::string spill_dir;            ///< --conversation-spill-dir: the disk tier's folder (empty: none)
-    int64_t spill_mib = -1;           ///< --conversation-spill-mib: its files' MiB at most (-1: its default; 0: none)
-    /// `a` with its value from next(), where it is one of these flags (--tail-role-token only with `tail`): true
-    bool parse(const std::string& a, const std::function<std::string()>& next, bool tail = true);
-};
-
 class SequenceCache {
 public:
     /// `chain_cap`: checkpoints a conversation keeps (0: the cache is off); `ckpt_bytes`: one checkpoint's buffer;
     /// `park_budget`, `park_slots`, `min_tokens`: the park's (ConversationCache); `sessions`: the engine's sessions,
-    /// each holding one live conversation (one, or as many as requests decode together).
+    /// each holding one live conversation (one, or as many as requests decode together), kMaxSessions at most (begin's
+    /// busy mask; more: std::invalid_argument).
     SequenceCache(int chain_cap, uint64_t ckpt_bytes, uint64_t park_budget, size_t park_slots, int64_t min_tokens,
                   int sessions = 1);
+    /// The same with the options' chain, park and shortest conversation kept.
+    SequenceCache(const CacheOptions& o, uint64_t ckpt_bytes, int sessions = 1);
     virtual ~SequenceCache();
     SequenceCache(const SequenceCache&) = delete;
     SequenceCache& operator=(const SequenceCache&) = delete;
@@ -96,6 +82,10 @@ public:
     /// --conversation-spill-dir and --conversation-spill-mib (-1: the default budget, 0: none): open_disk where the
     /// cache is on and a folder is named, and its line in the log.
     void open_disk(const std::string& dir, int64_t mib);
+    /// The cache opened as the options ask, once its owner has set it up: the RAM reserve (reserve_ram), the line
+    /// saying what it keeps (a path's own words after "per conversation" and after "the conversations requests
+    /// replace": `per_conversation`, `per_park`), the disk tier (open_disk).
+    void open(const CacheOptions& o, const std::string& per_conversation = {}, const std::string& per_park = {});
     /// The elastic K/V (--kv-grow): called before any copy of `cells` K/V cells to or from the device (a parked
     /// conversation's restore, the live one's park), so the pools can grow to hold them first.  false: no room.
     std::function<bool(int64_t cells)> ensure_kv;
@@ -148,10 +138,11 @@ public:
     void touch(int s);
     /// A buffer for the checkpoint a prompt run fills as it goes (prefill::Prefill::set_checkpoint), where the cache
     /// has a pinned one to give (else null: checkpoint() copies at the end).  checkpoint() takes it; one it does not
-    /// goes back at the next prepare(), begin() or clear().  With `pageable` (an engine that brings a checkpoint into
-    /// any buffer itself): a pinned one where one is idle or can still be pinned, else a pageable one, and which.
-    /// `end`: for a prompt's end (checkpoint()'s `end`) - the conversation's last one goes first, and its buffer is
-    /// the one to take.
+    /// goes back at the next prepare(), begin() or clear(), once the engine's copies have ended (kv_settle: one whose
+    /// checkpoint it lost inside a run may have some still queued).  With `pageable` (an engine that brings a
+    /// checkpoint into any buffer itself): a pinned one where one is idle or can still be pinned, else a pageable one,
+    /// and which.  `end`: for a prompt's end (checkpoint()'s `end`) - the conversation's last one goes first, and its
+    /// buffer is the one to take.
     void* prepare(bool* pageable = nullptr, bool end = false);
     /// Another pinned buffer beside prepare()'s, for a checkpoint the same run fills inside it (prefill::Prefill::
     /// set_marks; null: none to give).  Where none is idle and no more may be pinned, a held checkpoint gives its
@@ -169,9 +160,12 @@ public:
     /// state the run has copied in (null: copied now).  `end`: a prompt's end, with the engine's output there
     /// (whole_prompt); a conversation keeps its last one.
     void checkpoint(int64_t pos, void* filled = nullptr, bool end = false);
-    /// Forgets the live sequence, every checkpoint and every parked conversation (after non-finite logits: whatever
-    /// the state holds may be poisoned).
-    void clear();
+    /// Forgets every checkpoint, every parked conversation and the sessions' conversations, but for the cells and
+    /// pictures of those in `busy` (bit s: session s decodes, its state still holding them).
+    void clear(uint64_t busy = 0);
+    /// Session `s`'s state took non-finite logits: its conversation is not continued, nor is anything else the cache
+    /// holds (it may be bad too), which the next begin() forgets (clear() with that begin()'s busy sessions).
+    void poison(int s);
     /// Between requests, delete matching live state, parked entries and persistent snapshots.
     /// The returned counts cover the parked entries and persistent snapshots.
     struct CacheDelete {
@@ -187,6 +181,20 @@ public:
     /// the deficit is covered, and the idle checkpoint buffers (pinned ones too) go back to the system.  Returns how
     /// many conversations left.
     size_t shed();
+    /// Between requests, while none waits (a serve loop calls it until it returns false or a request comes): a step
+    /// of writing to the disk tier the conversations parked in RAM that a session's conversation, parked now, would
+    /// evict (the least recently used first; their copies whole in RAM, kv_in_ram: one an engine holds in part on its
+    /// device is left to its eviction): a block of a stage half of its cells, or a checkpoint.  Their eviction
+    /// then gives their RAM back without writing (a request's begin() wrote 1.3 GiB there in 355 ms).  Such a file
+    /// takes room no other needs (it goes first where the tier needs room: its conversation stays in RAM); a
+    /// conversation taken back from RAM keeps it, and once parked in RAM again only what it then lacks is written.
+    /// Where the RAM will not take the next park's own conversation (it parks on the disk tier, all of it written
+    /// inside the next request's begin()), its cells instead, a block a step, once the park holds a conversation (a
+    /// client that alternates: one that never does would write them for nothing); the park then writes the cells
+    /// after them and its chain's checkpoints, which thin out as it goes on (written ahead, most would be written for
+    /// nothing).  false: nothing to write (no disk tier, none such), or no room for what the next one's file lacks
+    /// without another going.
+    bool write_ahead();
 
     // ---- the persistent snapshot tier under the park (lamina/core/conversation_spill.hpp): the conversations the
     // RAM park evicts, refuses or sheds are written to NVMe as versioned snapshots - exact ids, image keys, K/V
@@ -240,6 +248,7 @@ public:
     void set_identity(const std::string& chat, const std::string& chat_name, int64_t expected_cells) {
         identity_chat_ = chat;
         identity_name_ = chat_name;
+        if (!chat.empty()) identities_used_ = true;
         identity_expected_ = expected_cells;
     }
     /// The branch begin() actually served: 0 none, 1 the RAM park or the session's own state, 2 the snapshot tier.
@@ -256,6 +265,9 @@ public:
     SpillReadProgress restore_progress;   ///< a disk restore's byte progress
 
     std::string identity_chat_, identity_name_;
+    /// Whether any request has carried a conversation identity: until one has (the engine run without the server's
+    /// ids, the cache's own tests) every request counts as a conversation of its own, as the cache had it before.
+    bool identities_used_ = false;
     int64_t identity_expected_ = 0;
 
     /// The cache's state: the live conversation, the park's contents, its budgets and its evictions (the CACHE line,
@@ -263,9 +275,8 @@ public:
     /// ram_spare from the system's available RAM above `reserve_mib` (0 or the RAM unknown: no reserve); whether the
     /// RAM is known, and the RAM available now in *avail
     bool reserve_ram(int64_t reserve_mib, uint64_t* avail = nullptr);
-    /// The CACHE line's text without its newline (the server's conversation cache card): the state, `sessions` the
-    /// engine's
-    std::string cache_line(int sessions) const;
+    /// The CACHE line's text without its newline (the server's conversation cache card): the state and the sessions
+    std::string cache_line() const;
     struct State {
         int64_t live_cells = 0;                         ///< in every session
         size_t checkpoints = 0;                         ///< of the sessions' conversations
@@ -302,7 +313,9 @@ protected:
     /// The first `cells` K/V cells between the device and `host`, a parked copy of `held` >= cells cells.
     virtual bool kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) = 0;
     /// A parked copy's buffer `host` is about to be freed: an engine whose kv_copy kept those cells elsewhere (on the
-    /// device while its memory is free) forgets them.
+    /// device while its memory is free) forgets them.  Not at the cache's end, where the base's destructor reaches this
+    /// no-op: the engine ends with its cache, and its hook (syncs, CUDA calls that throw on a failure) has no place in
+    /// a destructor.  An engine that goes on after its cache calls clear() before.
     virtual void kv_drop(const uint8_t* host) { (void) host; }
     /// The parked conversation whose copy is `host` leaves the park: the kv_copy to the device that follows, whole or
     /// cut at a checkpoint, is its last (kv_drop comes after).  An engine that left the cells where they were hands
@@ -349,13 +362,29 @@ protected:
         (void) host;
         return true;
     }
+    /// The bytes of the parked copy `host`, `bytes` in all, its buffer holds now: an engine that left cells on its
+    /// device (kv_copy) and has not brought them in (kv_complete, or for the room) holds the rest.  The park reckons
+    /// the RAM by it (its budget by `bytes`); a copy not whole in RAM is not written ahead, and its eviction to the
+    /// disk tier, which completes it, waits for the RAM to take the rest.
+    virtual uint64_t kv_in_ram(const uint8_t* host, uint64_t bytes) const {
+        (void) host;
+        return bytes;
+    }
 
 private:
-    /// A checkpoint buffer (the header's allocator) and its return to the free list.  An idle buffer past what a
-    /// live chain takes goes back to the system at the next begin() (trim) and not when it is given back: an engine
-    /// that fills its buffers behind the run (prepare()'s `pageable`) may still owe one its contents until then.
-    void* take_buffer();
-    void give_back(void* h);
+    /// A checkpoint buffer and its kind (the header's allocator), given back to its kind's idle list.  An idle buffer
+    /// past what a live chain takes goes back to the system at the next begin() (trim) and not when it is given back:
+    /// an engine that fills its buffers behind the run (prepare()'s `pageable`) may still owe one its contents until
+    /// then.
+    struct Buffer {
+        void* p = nullptr;
+        bool pinned = false;
+    };
+    Buffer take_buffer();   // an idle pinned one first, then an idle pageable one, else a new one
+    void give_back(Buffer b);
+    /// A pinned buffer while the cache may pin more (the first chain_cap + 1), owned; null past them or where the
+    /// driver refuses one (the refusal's error read back, no other).
+    void* pin_buffer();
 
 protected:
     /// The shutdown's one pass over the groups (persist_on_stop's body, behind spill_stop's drain).  The tests'
@@ -376,12 +405,19 @@ private:
     void drop_ckpt(Seq& seq, size_t i);
     /// Thins `seq`'s chain to the cap (chain_victim).
     void enforce_cap(Seq& seq);
-    /// The state at `pos` (== the live length) in a buffer of its own (`filled`: prepare()'s, the device state in it
-    /// already); nullptr: none.
-    void* save(int64_t pos, void* filled = nullptr);
+    /// The state at `pos` (== the live length) in a buffer of its own (`filled`, where not empty: prepare()'s, the
+    /// device state in it already); an empty one: none.  (No default argument: a nested class's member initializers
+    /// are not usable before the class holding it is complete; GCC and Clang refuse it.)
+    Buffer save(int64_t pos, Buffer filled);
     /// Parks a copy of the live sequence: its K/V cells, its checkpoints after `keep_upto` (the ones before stay with
     /// the live sequence, which continues from there) and one at its end.
     void stash_live(int64_t keep_upto, bool named = true);
+    /// The RAM a park of the session conversation `c` takes (stash_live's): its K/V copy and its chain after
+    /// `keep_upto` with one at its end, capped.
+    uint64_t park_bytes(const Seq& c, int64_t keep_upto) const;
+    /// write_ahead's next conversation: of those a session's conversation parked now would evict, the first whose file
+    /// lacks a cell or a checkpoint; null: none.
+    Seq* ahead_next();
     /// The parked copy `s`'s chain: the live sequence's checkpoints after `keep_upto` moved into it, and one saved at
     /// its end `L` where it has none (`has_end`).  Then, once it is kept, its record: the tokens, the tag and the
     /// pictures that start before L.
@@ -395,7 +431,31 @@ private:
     /// begin()'s choice of the start; begin() keeps it in `begun_`.
     int64_t begin_from(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag, uint64_t busy,
                        int* session);
-    int64_t begun_ = -1;   // where the request continues the live conversation (-1: before any begin())
+    /// Its starts, by kind (conversation_cache.hpp's Start): each returns the cells the session continues from, the
+    /// request's pictures and tag the session's
+    int64_t start_fresh(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag, bool named_request);
+    int64_t start_continue(const Start& st, int64_t n_ids, const std::vector<ImgKey>& imgs, uint64_t tag,
+                           bool named_request);
+    int64_t start_borrow_session(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag);
+    int64_t start_borrow_parked(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag);
+    /// (st.from == -2: `dseq`, a conversation the persistent tier read back)
+    int64_t start_take(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag, bool named_request, Seq& dseq);
+    /// The request's conversation identity (set_identity's) onto the session's conversation, once the start has
+    /// parked the outgoing one; nothing for a conversationless request.
+    void land_identity();
+    /// The live conversation of `L` cells at `best` for a prompt of `n_ids`: the whole prompt's end restores its end's
+    /// checkpoint (the engine's output with it, also where the state stands there); a start free_rewind cells or
+    /// fewer before the live end has the engine cut its state back; another before the end restores its checkpoint;
+    /// the end itself is where the state stands.  False where it fails.
+    bool resume(Seq& c, int64_t L, int64_t best, int64_t n_ids);
+    /// The session's conversation starts over, empty, with `tag` (its pictures the caller's); 0.
+    int64_t restart(uint64_t tag);
+    /// The session's own conversation gives way to another one: parked whole where the park takes it, then empty.
+    void vacate();
+    /// The session holds `lender`'s first `cells` cells, the request's pictures and tag; `cells`.
+    int64_t started(const Seq& lender, int64_t cells, const std::vector<ImgKey>& imgs, uint64_t tag);
+    int64_t begun_ = -1;      // where the request continues the live conversation (-1: before any begin())
+    bool poisoned_ = false;   // poison(): the next begin() forgets what the cache holds
     /// The branch begin() actually served: 0 none, 1 the RAM park or the session's own state, 2 the snapshot tier.
     int restore_src_ = 0;
     size_t disk_hits_ = 0;
@@ -406,16 +466,48 @@ private:
     const Seq& live() const { return lives_[(size_t) cur_]; }
 
     // ---- the disk tier (lamina/core/disk_tier.hpp: its folder, its stage, the files)
-    /// A conversation the park evicts from RAM (`why`, for the log): to the disk tier where it has room for it,
-    /// readmitted there, else gone.
-    void evict(Seq&& s, const char* why);
+    /// The conversations the park evicts from RAM (`why`, for the log), the most recently used first: to the disk
+    /// tier where it has room for one (what a file written ahead lacks) without a more recently used one's going,
+    /// readmitted there, else gone; the files written ahead of the ones after it count as the tier's meanwhile.
+    void evict(std::vector<Seq>& evicted, const char* why);
+    void evict_one(Seq&& s, const char* why, uint64_t others);
+    /// Whether `s`'s file, written from its copy in RAM, lacks a cell or a checkpoint (none: all).
+    bool lacks(const Seq& s) const;
+    /// Where a file (null: none yet) continues for a sequence of `cells` cells: `cells` where it holds them all, else
+    /// the start of the unit its cells end in (that unit written again: the sequence grew since).
+    int64_t file_from(const DiskFile* f, int64_t cells) const;
+    /// The bytes `s`'s file grows by with its cells from `from` and the checkpoints it has no slot for.
+    uint64_t ahead_need(const Seq& s, int64_t from) const;
+    /// Whether the tier has room for `need` bytes more written ahead, with nothing going.
+    bool ahead_fits(uint64_t need) const;
+    /// Whether the session conversation `c`, parked now, goes to the disk tier (stash_live's choice): one back from
+    /// it with its file, or one the RAM will not take.
+    bool parks_on_disk(const Seq& c) const;
+    /// write_ahead's step for the conversation of session `at`, the next park's own, which parks on the disk tier.
+    bool live_ahead(int at);
+    /// The bytes a file (null: none yet) grows by with the cells [from, cells) and the checkpoints of `ckpts` it has
+    /// no slot for; `block`, where given: those cells' blocks' bytes.
+    uint64_t file_growth(const DiskFile* had, const std::vector<Ckpt>& ckpts, int64_t from, int64_t cells,
+                         uint64_t* block = nullptr) const;
+    /// The bytes of the files written ahead of the conversations parked in RAM; and those files gone, the most recently
+    /// used conversation's first, while `over(freed)` holds (`freed`: their bytes so far, which it returns).
+    uint64_t ahead_files() const;
+    uint64_t drop_ahead(const std::function<bool(uint64_t freed)>& over);
     /// The live sequence, which the RAM does not hold, parked on the disk tier as stash_live parks it in RAM.
     void park_on_disk(int64_t keep_upto);
+    /// The parked copy `s`'s file written: a new one where it has none, the live sequence's cells [from, L), the
+    /// checkpoints without a slot (`wrote` counting them).
+    bool write_file(Seq& s, int64_t from, int64_t L, size_t* wrote);
+    /// `s`'s checkpoints without a slot in `f` written there, each from its buffer (`wrote`, if given, counting them).
+    bool disk_put_chain(DiskFile& f, const Seq& s, size_t* wrote = nullptr);
+    /// `s`'s checkpoints' buffers back (their records on the disk, or gone).
+    void unbuffer(Seq& s);
     /// Room on the disk tier for `bytes` more: within its budget and the disk's free space above its floor beside
-    /// the files there, the cells of the files the sessions keep leaving first (but `keep`'s, which a park appends
-    /// to), then the least recently used parked files.  fit_lives: the sessions' files within what the parked ones
-    /// leave.
-    bool disk_room(uint64_t bytes, const Seq* keep = nullptr);
+    /// the files there (and `outside`'s, a file of neither the park nor the sessions: an evicted conversation's,
+    /// written ahead), the files written ahead leaving first, then the cells of the files the sessions keep (but
+    /// `keep`'s, which a park appends to), then the least recently used parked files (of those used before `before`
+    /// alone: ConversationCache::make_disk_room).  fit_lives: the sessions' files within what the parked ones leave.
+    bool disk_room(uint64_t bytes, const Seq* keep = nullptr, uint64_t outside = 0, uint64_t before = UINT64_MAX);
     void fit_lives();
     std::unique_ptr<DiskFile, FileFree> new_file();
     void drop_file(DiskFile* f);
@@ -423,8 +515,8 @@ private:
     DiskTier::Bytes range_bytes() const;
     /// Cells [lo, hi) of the live sequence to the end of `f`, in blocks of kv_range's layout.
     bool disk_put_kv(DiskFile& f, int64_t lo, int64_t hi);
-    /// A parked copy in RAM (kv_copy's layout of `held` cells) to `f`, in the same blocks.
-    bool disk_put_copy(DiskFile& f, const uint8_t* copy, int64_t held);
+    /// Cells [lo, hi) of a parked copy in RAM (kv_copy's layout of `held` cells) to `f`, in the same blocks.
+    bool disk_put_copy(DiskFile& f, int64_t lo, int64_t hi, const uint8_t* copy, int64_t held);
     /// The first `cells` cells of `f`'s blocks to the device.
     bool disk_get_kv(const DiskFile& f, int64_t cells);
     bool disk_put_ckpt(DiskFile& f, int64_t pos, const void* host);
@@ -449,17 +541,15 @@ private:
     std::vector<Seq> lives_;   // each session's conversation
     int cur_ = 0;              // the session of the last begin()
     ConversationCache parked_;
-    bool (*take_parked_)(int64_t matched_cells, int64_t newest_checkpoint) = nullptr;
-    std::vector<void*> free_;
-    std::vector<std::pair<void*, bool>> owned_;   // every buffer, and whether it is pinned
-    int pinned_ = 0;
-    std::vector<void*> prepared_;   // prepare()'s and prepare_more()'s, until checkpoint() takes them
+    std::vector<void*> idle_pinned_, idle_pageable_;
+    int pinned_ = 0;                 // pinned buffers made
+    std::vector<Buffer> prepared_;   // prepare()'s and prepare_more()'s, until checkpoint() takes them
     void drop_prepared();
-    bool pinned_buffer(const void* b) const;
-    void pinned_first();   // an idle pinned buffer where take_buffer takes the next
-    void drop_end();       // the live conversation's checkpoint of a prompt's end, if it has one (keep_ends:
-                           // it stays, a checkpoint as the others)
-
+    void free_idle();   // the idle buffers back to the system
+    void drop_end();    // the live conversation's checkpoint of a prompt's end, if it has one (keep_ends: it stays, a
+                        // checkpoint as the others)
+    bool (*take_parked_)(int64_t matched_cells, int64_t newest_checkpoint) = nullptr;
+    
     // ---- the persistent snapshot tier (lamina/core/conversation_spill.hpp): the entries, the writer and the
     // shutdown capture's pieces
     ConversationSpill spill_;
@@ -493,8 +583,8 @@ class PromptCache : public SequenceCache {
 public:
     /// `kv`: every state whose cells a parked conversation keeps (the QSA layers and the draft layer).  The rest:
     /// SequenceCache's.
-    PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream, int chain_cap,
-                uint64_t park_budget, size_t park_slots, int64_t min_tokens);
+    PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream,
+                const CacheOptions& o);
     /// Shutdown: drain the snapshot writer and persist the parked and live conversations (restart recovery).
     /// Runs here, in the derived destructor, where the state hooks still dispatch to this engine.
     ~PromptCache() override { spill_stop(); }

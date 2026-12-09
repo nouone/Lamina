@@ -82,8 +82,8 @@ public:
     virtual int n_embd() const = 0;
     /// a GPU's encoder: its weights and buffers there, in bytes (the CPU's: 0)
     virtual uint64_t gpu_bytes() const { return 0; }
-    /// The picture sized, normalized and encoded.  False with `err`.  One call at a time; a GPU's encoder makes its
-    /// device the calling thread's current one.
+    /// The picture sized, normalized and encoded.  False with `err`.  One call at a time; a GPU's encoder runs with its
+    /// device current, the calling thread's current device again after it.
     virtual bool encode(const Rgb& picture, Rows& out, std::string& err) = 0;
     /// A video's group of frames (video.hpp's plan), each already at the plan's size (whole merged patches), normalized
     /// and encoded as it is: Qwen's two frames, the first through the first patch kernel and `second` through the
@@ -100,8 +100,8 @@ bool write_rows(const std::string& path, const Rows& rows);
 /// projector's largest picture.  The file's header is read, no GPU touched.  0 with `err`.
 uint64_t encoder_gpu_bytes(const EncoderParams& params, std::string& err);
 
-/// The free memory of this process's CUDA device `device`, which becomes the calling thread's current one (0 when
-/// it cannot be asked).  Under WDDM an allocation past it does not fail: Windows pages the GPU's memory.
+/// The free memory of this process's CUDA device `device` (0 when it cannot be asked); the calling thread's current
+/// device stays.  Under WDDM an allocation past it does not fail: Windows pages the GPU's memory.
 uint64_t gpu_free_bytes(int device);
 
 /// The encoder: a GPU's (the weights and the buffers for the largest picture taken on params.device now) or the

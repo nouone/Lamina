@@ -141,7 +141,6 @@ case("bad-budget", "POST", "/v1/chat/completions", chat(reasoning_budget_tokens=
 case("bad-tool-choice", "POST", "/v1/chat/completions", chat(tools=TOOLS, tool_choice={"type": "function",
                                                                                           "function": {"name": "nope"}}))
 case("bad-logit-bias", "POST", "/v1/chat/completions", chat(logit_bias={"x": 1}))
-case("logit-bias", "POST", "/v1/chat/completions", chat(logit_bias={"5": 1}))
 case("too-long", "POST", "/v1/chat/completions", chat(max_tokens=10 ** 7, fit_max_tokens=False))
 case("responses-retrieve", "POST", "/v1/responses/resp_x", {"model": "m"})
 case("images-off", "POST", "/v1/images/generations", {"prompt": "a cat"})
@@ -176,6 +175,8 @@ case("detokenize-bad", "POST", "/detokenize", {"tokens": [1, -1]})
 case("apply-template", "POST", "/apply-template", chat(tools=TOOLS, chat_template_kwargs={"enable_thinking": False}))
 case("media-check-no-vision", "POST", "/v1/media/check", {"url": "file:///videos/talk.mp4", "video_start": 60})
 case("media-check-no-url", "POST", "/v1/media/check", {"video_start": 60})
+# a chat biased (a script, the last one: the scripted cases before it keep theirs)
+case("logit-bias", "POST", "/v1/chat/completions", chat(logit_bias={"5": 1, "7": -100}))
 
 IDS = re.compile(r"\b(chatcmpl|msg|call|resp|rs|fc|msg_item|toolu)[-_][0-9A-Za-z]{6,}")
 REQUEST_ID = re.compile(r"^[0-9a-f]{12}$")   # a request's random id ("id")

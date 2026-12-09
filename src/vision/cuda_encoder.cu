@@ -32,6 +32,7 @@
 #include "backends.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/kernels/fa_tile64.cuh"
 #include "lamina/kernels/gemm.hpp"
@@ -390,15 +391,14 @@ struct Mat {
     bool fp16 = false;   ///< a Q8_0 matrix whose products are FP16 ones: its values through a scratch a product
 };
 
-constexpr int kChunk = 1024;        // rows a product at most: its input and output buffers are this many rows
-constexpr size_t kMmqTail = 4096;   // bytes after a Q8_0 matrix
+constexpr int kChunk = 1024;   // rows a product at most: its input and output buffers are this many rows
 
 class CudaEncoder final : public Encoder {
 public:
     CudaEncoder() = default;
     ~CudaEncoder() override {
         if (dev_ < 0) return;
-        cudaSetDevice(dev_);
+        const lamina::core::OnDevice on(dev_);
         mctx_.reset();
         stage_free();
         for (void* p : work_) cudaFree(p);
@@ -427,7 +427,8 @@ public:
             throw std::runtime_error("no GPU " + std::to_string(p.device) + " (CUDA sees " + std::to_string(n_dev) +
                                      ")");
         dev_ = p.device;
-        ck(cudaSetDevice(dev_), "cudaSetDevice");
+        const lamina::core::OnDevice on(dev_);
+        ck(on.ok ? cudaSuccess : cudaGetLastError(), "cudaSetDevice");
         ck(cudaStreamCreateWithFlags(&st_, cudaStreamNonBlocking), "the encoder's stream");
         mem("the context and a stream");
         ck(cudaFuncSetAttribute(va::k_vit_attn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(va::Smem)),
@@ -495,7 +496,8 @@ public:
 
     bool encode(const Rgb& picture, Rows& out, std::string& err) override {
         try {
-            ck(cudaSetDevice(dev_), "cudaSetDevice");
+            const lamina::core::OnDevice on(dev_);
+            ck(on.ok ? cudaSuccess : cudaGetLastError(), "cudaSetDevice");
             if (picture.w <= 0 || picture.h <= 0 || picture.px.size() != (size_t) picture.w * (size_t) picture.h * 3)
                 throw std::runtime_error("an empty picture");
             int tw = 0, th = 0;
@@ -511,7 +513,8 @@ public:
 
     bool encode_frames(const Rgb& first, const Rgb* second, Rows& out, std::string& err) override {
         try {
-            ck(cudaSetDevice(dev_), "cudaSetDevice");
+            const lamina::core::OnDevice on(dev_);
+            ck(on.ok ? cudaSuccess : cudaGetLastError(), "cudaSetDevice");
             const std::vector<float> pixels = frame_planes(proj_, first, second);
             std::vector<float> more;
             if (second != nullptr) more = planes(*second, proj_.mean, proj_.std);
@@ -615,9 +618,9 @@ private:
             // the blocks as they are; a matrix MMQ has no tile for here is multiplied as FP16 values too
             m.type = kQ8_0;
             m.fp16 = q8_fp16_ || !mmq::fits(kQ8_0, n_out);
-            m.d = dmalloc(bytes + kMmqTail);
+            m.d = dmalloc(bytes + kWeightPad);
             to_device(m.d, raw.data(), bytes);
-            if (!measuring_) ck(cudaMemsetAsync((uint8_t*) m.d + bytes, 0, kMmqTail, st_), "a weight's tail");
+            if (!measuring_) ck(cudaMemsetAsync((uint8_t*) m.d + bytes, 0, kWeightPad, st_), "a weight's tail");
             if (m.fp16) q8_elems_ = std::max(q8_elems_, n);
             else any_mmq_ = true;
         } else if (info->type == kF32 && proj_.kind != ProjectorKind::qwen3vl) {
@@ -1295,7 +1298,8 @@ private:
 
 uint64_t gpu_free_bytes(int device) {
     size_t fr = 0, total = 0;
-    if (cudaSetDevice(device) != cudaSuccess || lamina::core::device_mem_info(&fr, &total) != cudaSuccess) {
+    const lamina::core::OnDevice on(device);
+    if (!on.ok || lamina::core::device_mem_info(&fr, &total) != cudaSuccess) {
         (void) cudaGetLastError();
         return 0;
     }

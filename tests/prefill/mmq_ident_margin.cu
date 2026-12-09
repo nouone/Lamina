@@ -1,6 +1,6 @@
-// mmq_ident_margin - an MMQ MoE launch reads its row map (mmq::Product::ids) past the launch's rows: the kernels copy
-// a tile's ids at a time, the product to the end of each expert's last tile, the stream-k fixup for any tile of the
-// launch grid from every expert's first row.  mmq::ids_table_rows names the entries a map takes for that.
+// mmq_ident_margin - an MMQ MoE launch reads its row map (mmq::Product::ids) past the launch's rows: each tile, the
+// product's and the stream-k fixup's, copies its J ids from its first row, the last ones up to J - 1 past the rows.
+// mmq::ids_table_rows names the entries a map takes for that.
 //
 // Each product's map here has exactly those entries and ends where a mapping ends, the addresses after it reserved
 // and not mapped (core::VmmRange), so a read past the map is an illegal access, which the launch's synchronize
@@ -12,7 +12,7 @@
 //
 // mmq_ident_margin [--margin N] [rows of each expert ...]: the given group alone; with --margin N the maps get the
 // rows and N entries more, and the run passes when a launch faults (the control: it ends its CUDA context).  0: the
-// rows alone, which the product reads past; 128: a tile more, which the fixup reads past.
+// rows alone, which a tile of the last rows reads past.
 #include "lamina/core/vmm.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 
@@ -127,7 +127,7 @@ struct Run {
 // A group's product: gathered, or in place where the shape takes it.  The row map, its last entry at the guard: the
 // rows, then `tail` entries as the identity goes on or zeroed.  false: the launch read past it (the context is gone).
 bool product(Run& r, const Experts& e, const std::vector<int>& cnt, bool in_place, int64_t tail, bool zeroed,
-             float* dst) {
+             float* dst, const int32_t* bounds_h) {
     const int n = (int) cnt.size();
     int64_t total = 0, max_rows = 0;
     for (const int c : cnt) {
@@ -147,10 +147,11 @@ bool product(Run& r, const Experts& e, const std::vector<int>& cnt, bool in_plac
     p.n = n;
     p.xq = e.xq.p;
     p.bounds = (const int32_t*) e.bd.p;
+    p.bounds_h = bounds_h;
     p.ids = map;
     p.total_rows = total;
     p.max_rows = max_rows;
-    p.ids_rows = mmq::ids_table_rows(total, max_rows);   // what run() asks for: the control's map is shorter
+    p.ids_rows = mmq::ids_table_rows(total);   // what run() asks for: the control's map is shorter
     p.dst = dst;
     p.ld_dst = e.sh.rows;
     if (in_place) p.tab = tab;
@@ -178,11 +179,14 @@ void group(Run& r, const Experts& e, const std::vector<int>& cnt) {
     }
     upload(e.bd.p, bounds.data(), bounds.size() * 4);
     mmq::quantize((const float*) e.x.p, nullptr, e.xq.p, (int) e.sh.t, e.sh.cols, e.sh.cols, total, r.s);
-    const int64_t reach = mmq::ids_table_rows(total, max_rows) - total, tail = r.margin < 0 ? reach : r.margin;
-    for (int in_place = 0; in_place <= (e.sh.in_place ? 1 : 0); ++in_place) {
-        const char* how = in_place ? "in place" : "gathered";
-        const bool within = product(r, e, cnt, in_place != 0, tail, false, (float*) e.a.p) &&
-                            (r.margin >= 0 || product(r, e, cnt, in_place != 0, tail, true, (float*) e.b.p));
+    const int64_t reach = mmq::ids_table_rows(total) - total, tail = r.margin < 0 ? reach : r.margin;
+    for (int run = 0; run < (e.sh.in_place ? 4 : 2); ++run) {
+        const int in_place = run / 2;   // each layout of the tiles: ggml's, and the experts' own (bounds on the host)
+        const int32_t* bh = run % 2 ? bounds.data() : nullptr;
+        const char* how = in_place ? (bh ? "in place, the experts' tiles" : "in place, ggml's tiles")
+                                   : (bh ? "gathered, the experts' tiles" : "gathered, ggml's tiles");
+        const bool within = product(r, e, cnt, in_place != 0, tail, false, (float*) e.a.p, bh) &&
+                            (r.margin >= 0 || product(r, e, cnt, in_place != 0, tail, true, (float*) e.b.p, bh));
         if (!within) {
             std::printf("%s %s %s, %zu experts, %lld rows, %lld an expert: a launch read past its map of the rows and "
                         "%lld entries (ids_table_rows: the rows and %lld)\n",

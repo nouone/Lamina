@@ -5,9 +5,11 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 
 #include "ggml-common-tq.h"
+#include "swiglu.hpp"
 #include "tq_states.hpp"
 
 #include <cmath>
@@ -89,14 +91,14 @@ void rows_scalar_t(const uint8_t* w, size_t row_bytes, int n, const TqAct* a, in
 // A call's activation scales, once for all its rows (the q8_1 rows themselves are read in place)
 struct ActSet {
     TqAct act[kTqMaxTokens];
-    alignas(64) float d[kTqMaxTokens][kTqMaxWidth / 32];
+    alignas(64) float d[kTqMaxTokens][kTqMaxWidth / kQ8Values];
 };
 
 ActSet& unpack_all(const void* const* act, int n, int nt) {
     thread_local ActSet set;
     for (int t = 0; t < nt; ++t) {
         const uint8_t* p = (const uint8_t*) act[t];
-        for (int b = 0; b < n / 32; ++b)
+        for (int b = 0; b < n / kQ8Values; ++b)
             set.d[t][b] = tq_detail::tq_half_to_float(tq_detail::tq_ld16(p + (size_t) b * kQ8_1Bytes));
         set.act[t].blocks = p;
         set.act[t].d = set.d[t];
@@ -159,13 +161,11 @@ void tq_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off
     rows_on(kb, blob, gu_row, n, s.act, nt, gp, r0, r1);
     rows_on(kb, blob + up_off, gu_row, n, s.act, nt, up, r0, r1);
     for (int t = 0; t < nt; ++t)
-        for (int r = r0; r < r1; ++r) {
-            const float g = gp[t][r], u = up[t][r];
-            ff[t][r] = (g / (1.f + std::exp(-g))) * u;   // native_gu_rows' SwiGLU expression
-        }
+        for (int r = r0; r < r1; ++r) ff[t][r] = swiglu(gp[t][r], up[t][r]);
 }
 
 void tq_dequant_row(int ggml_type, const uint8_t* row, int n, float* out) {
+    if (!tq_supported(ggml_type)) refuse("tq_dequant_row: type %d is not a trellis type", ggml_type);
     const int kb = tq_kbits(ggml_type);
     const size_t bsz = tq_block_bytes(ggml_type);
     for (int i = 0; i < n / kTqBlock; ++i) {

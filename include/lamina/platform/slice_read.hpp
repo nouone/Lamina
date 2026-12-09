@@ -40,6 +40,41 @@ bool read_slices(const std::vector<SliceRun>& runs, int threads, bool uncached, 
                  const std::function<uint8_t*(int)>& base, std::string& err, double* seconds = nullptr,
                  const std::function<void(int)>& done = nullptr);
 
+/// A file read at given offsets by several threads at once, past the OS file cache (`uncached`: unbuffered reads, on
+/// Windows through an aligned buffer of the calling thread's own; on Linux the pages dropped from the cache once read)
+/// or through it.  A read takes a handle no other read holds (one is opened where none is free: under Windows a
+/// synchronous handle's reads are serialized, and an overlapped one's cached reads leave the cache manager's fast path
+/// where the pages wait on the standby list); none is held before the first read or after release().  Moves, does not
+/// copy; released and closed while nothing reads.
+class FileAt {
+public:
+    FileAt() = default;
+    ~FileAt() { close(); }
+    FileAt(const FileAt&) = delete;
+    FileAt& operator=(const FileAt&) = delete;
+    FileAt(FileAt&& o) noexcept;
+    FileAt& operator=(FileAt&& o) noexcept;
+
+    /// `path` (UTF-8) to read; false with the reason where it cannot be opened.
+    bool open(const std::string& path, bool uncached, std::string& err);
+    /// The handles no read holds closed (a later read opens one again): under Windows a cached handle held on a file
+    /// slowed another reader's unbuffered reads of it (the PLE table's, 2.6 ms a verify window).
+    void release();
+    void close();
+    /// `n` bytes at `offset` into `dst`; false with the reason where a read fails or the file ends before them.
+    bool read(uint64_t offset, void* dst, uint64_t n, std::string& err) const;
+
+private:
+    mutable std::mutex mu_;
+#if defined(_WIN32)
+    mutable std::vector<void*> free_;   // the handles no read holds now
+#else
+    mutable std::vector<int> free_;
+#endif
+    bool uncached_ = false;
+    std::string path_;
+};
+
 /// The groups' places made in order on a thread of their own while the reads go on: the maker says how many it has
 /// made (made) and that it stopped (stop: no more will come); base(group) waits for its group's (wait).  What `made`
 /// published before is seen by the thread that `wait` lets through.

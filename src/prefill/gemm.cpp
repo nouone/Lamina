@@ -1,7 +1,8 @@
 // src/prefill/gemm.cpp - see include/lamina/prefill/gemm.hpp.
 #include "lamina/prefill/gemm.hpp"
-#include "lamina/kernels/dequant_bf16.hpp"
+#include "lamina/kernels/dequant_f16.hpp"
 #include "lamina/kernels/gemm.hpp"
+#include "lamina/kernels/launch.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -46,7 +47,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 
 void Gemm::f16_grouped(const uint16_t* const* X, const uint16_t* const* W, float* const* Y, const int* rows, int n,
                        int64_t N, int64_t K) {
-    lamina::kernels::gemm16_grouped(X, W, Y, rows, n, N, K, false, stream_);
+    lamina::kernels::gemm16_grouped(X, W, Y, rows, n, N, K, stream_);
 }
 
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
@@ -55,8 +56,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         // Too large for the scratch at once: in row slices.
         const int64_t rows = scratch_elems_ / K;
         if (rows <= 0) {
-            std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K);
-            std::exit(1);
+            lamina::kernels::refuse("prefill gemm: scratch too small for K=%lld", (long long) K);
         }
         if (ldy <= 0) ldy = N;
         for (int64_t r0 = 0; r0 < N; r0 += rows) {

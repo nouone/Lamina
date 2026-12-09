@@ -2,6 +2,8 @@
 // (prompt_buffers.hpp).
 #include "prompt_buffers.hpp"
 
+#include "lamina/core/cuda_owners.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <functional>
@@ -54,24 +56,56 @@ void SlotLoan::lend() {
 }
 
 bool SlotLoan::give_back(lamina::core::ExpertSource& src, int64_t n_expert, std::string& err) {
-    if (lent.empty()) return true;
-    cudaSetDevice(device);
-    cudaDeviceSynchronize();
+    return give_back_loans({this}, src, n_expert, err);
+}
+
+bool give_back_loans(const std::vector<SlotLoan*>& loans, lamina::core::ExpertSource& src, int64_t n_expert,
+                     std::string& err) {
+    struct Back {
+        SlotLoan* loan = nullptr;
+        lamina::core::Stream stream;   // the copies' (cudaMemcpyBatchAsync takes no legacy stream)
+    };
+    std::vector<Back> backs;
     bool ok = true;
     const auto& lay = src.layout();
-    for (const auto& [i, slot] : lent) {
-        const int64_t l = i / n_expert;
-        const uint8_t* b = src.blob(l, i % n_expert);
-        if (b == nullptr || !cache->fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(l))) {
-            if (b == nullptr) err = "no arena blob for a lent slot";
-            ok = false;
-            break;
+    for (SlotLoan* l : loans) {
+        if (!ok || l->lent.empty()) continue;
+        const lamina::core::OnDevice on(l->device);
+        cudaDeviceSynchronize();   // the borrower's last use of the slots
+        std::vector<lamina::core::ExpertCache::SlotFill> fills;
+        for (const auto& [i, slot] : l->lent) {
+            const int64_t layer = i / n_expert, e = i % n_expert;
+            const uint8_t* b = src.blob(layer, e);
+            if (b == nullptr) {
+                err = "no arena blob for a lent slot";
+                ok = false;
+                break;
+            }
+            fills.push_back({slot, b, (int64_t) lay.blob_bytes(layer), src.pinned(layer, e)});
         }
-        (*res)[(size_t) i] = slot;
+        Back& back = backs.emplace_back();
+        back.loan = l;
+        if (ok && !back.stream.create(cudaStreamNonBlocking)) {
+            err = "no stream for a loan's copies back";
+            ok = false;
+        }
+        ok = ok && l->cache->fill_slots(fills, back.stream, err);
     }
-    cudaSetDevice(main_device);
-    if (ok && d_res != nullptr) res_put(d_res, *res);
-    lent.clear();
+    for (Back& b : backs) {   // every loan's copies landed, a failed one's too
+        const cudaError_t e = b.stream != nullptr ? cudaStreamSynchronize(b.stream) : cudaSuccess;
+        if (ok && e != cudaSuccess) {
+            err = std::string("a loan's copies back: ") + cudaGetErrorString(e);
+            ok = false;
+        }
+    }
+    for (Back& b : backs) {
+        SlotLoan& l = *b.loan;
+        const lamina::core::OnDevice on(l.main_device);
+        if (ok)
+            for (const auto& [i, slot] : l.lent) (*l.res)[(size_t) i] = slot;
+        if (ok && l.d_res != nullptr) res_put(l.d_res, *l.res);
+        l.lent.clear();
+    }
     return ok;
 }
 
@@ -206,8 +240,7 @@ bool PromptBuffers::take(int64_t chunk, std::string& err, const std::vector<uint
 }
 
 bool PromptBuffers::give_back(lamina::core::ExpertSource& src, std::string& err) {
-    return loan.give_back(src, g->n_expert, err) && loan2.give_back(src, g->n_expert, err) &&
-           loan3.give_back(src, g->n_expert, err);
+    return give_back_loans({&loan, &loan2, &loan3}, src, g->n_expert, err);
 }
 
 bool PromptBuffers::give_back_tiers(lamina::core::AdaptiveTier* t1, lamina::core::AdaptiveTier* t2,
@@ -219,15 +252,16 @@ bool PromptBuffers::give_back_tiers(lamina::core::AdaptiveTier* t1, lamina::core
         if (l->res != nullptr)
             for (size_t i = 0; i < taken.size() && i < l->res->size(); ++i) taken[i] |= (*l->res)[i] >= 0 ? 1 : 0;
     const std::pair<SlotLoan*, lamina::core::AdaptiveTier*> loans[3] = {{&loan, t1}, {&loan2, t2}, {&loan3, t3}};
+    std::vector<SlotLoan*> back;   // the loans of GPUs without a tier: copied back first, at once
+    for (const auto& [l, t] : loans)
+        if (!l->lent.empty() && (t == nullptr || !t->on())) back.push_back(l);
+    if (!give_back_loans(back, src, g->n_expert, err)) return false;
     for (const auto& [l, t] : loans) {
-        if (l->lent.empty()) continue;
-        if (t == nullptr || !t->on()) {
-            if (!l->give_back(src, g->n_expert, err)) return false;
-            continue;
+        if (l->lent.empty()) continue;   // (those given back among them)
+        {
+            const lamina::core::OnDevice on(l->device);
+            cudaDeviceSynchronize();   // the prompt path's last use of the slots
         }
-        cudaSetDevice(l->device);
-        cudaDeviceSynchronize();   // the prompt path's last use of the slots
-        cudaSetDevice(l->main_device);
         const auto moves = refill_plan(*l, routed, taken, g->n_expert, src);
         l->lent.clear();
         // the refill's batches: what the card's link moves in ~8 ms, 64 to 256 MiB (an RTX 3090's x4: 64; an RTX

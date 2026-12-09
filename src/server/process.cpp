@@ -183,7 +183,6 @@ HANDLE inheritable_copy(DWORD which, bool write) {
 
 struct Process::Impl {
     HANDLE process = nullptr, job = nullptr, in = nullptr, out = nullptr, err = nullptr;
-    DWORD pid = 0;
     std::shared_ptr<LineChannel> lines = std::make_shared<LineChannel>();
     std::thread out_reader, err_reader;
     std::mutex in_mu, tail_mu;
@@ -323,7 +322,6 @@ Process::Process(SpawnOptions o) : impl_(std::make_unique<Impl>()) {
         throw std::runtime_error(os_error(error));
     }
     p.process = pi.hProcess;
-    p.pid = pi.dwProcessId;
     if (o.contain) {
         p.job = CreateJobObjectW(nullptr, nullptr);   // no security attributes: the handle is not inherited
         JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
@@ -397,8 +395,6 @@ void Process::kill() {
     if (p.job != nullptr) TerminateJobObject(p.job, 1);
     else if (p.process != nullptr) TerminateProcess(p.process, 1);
 }
-
-long Process::pid() const { return (long) impl_->pid; }
 
 Environment environment() {
     Environment env;
@@ -784,8 +780,6 @@ void Process::kill() {
     if (p.group) ::kill(-p.pid, SIGKILL);
     ::kill(p.pid, SIGKILL);
 }
-
-long Process::pid() const { return (long) impl_->pid; }
 
 Environment environment() {
     Environment env;

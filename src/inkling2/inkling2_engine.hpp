@@ -30,7 +30,6 @@
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
-#include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
@@ -114,18 +113,23 @@ using lamina::core::ms_since;
 using Clock = std::chrono::steady_clock;
 
 #define CK(x) LAMINA_CK(x)
+using lamina::core::capture_abandon;
+using lamina::core::capture_begin;
 using lamina::core::dalloc;
 using lamina::core::dfree;
 using lamina::core::dzero;
 using lamina::core::event_new;
 using lamina::core::Fatal;
-using lamina::core::g_owned;
+using lamina::core::graph_capture;
 using lamina::core::graph_drop;
 using lamina::core::graph_end;
 using lamina::core::hfree;
 using lamina::core::hmalloc;
 using lamina::core::hzero;
 using lamina::core::OnDevice;
+using lamina::core::Owned;
+using lamina::core::owned_count;
+using lamina::core::owned_since;
 using lamina::core::soft;
 using lamina::core::stream_new;
 /// An environment switch set to a number other than 0
@@ -782,9 +786,9 @@ struct Engine : CardState {
     const uint8_t* taking = nullptr;      // the buffer of the conversation that leaves
                                           // the park with the next kv_copy (kv_take)
     // The conversation the live sequence left in its lot at the last park, until the sequence has cells again (a
-    // copy in, a reset).  The cache may go on with the live one from a checkpoint all the same (another conversation
-    // that keeps its start drops a sixteenth of it): the sequence, in a free lot now, then takes the cells before
-    // it from that lot (live_cells).
+    // copy in from RAM or the disk tier, a reset).  The cache may go on with the live one from a checkpoint all the
+    // same (another conversation that keeps its start drops a sixteenth of it): the sequence, in a free lot now, then
+    // takes the cells before it from that lot (live_cells).
     const uint8_t* left_in_lot = nullptr;
     // A parked conversation's last checkpoint image (the rings and the convolutions' states; what `snap` holds when
     // it is parked) kept on the cards beside its lot - each card its own visits' part - for its return: a state the
@@ -1033,6 +1037,12 @@ struct Engine : CardState {
     /// `budget` (a split's own card, at = SIZE_MAX): the VRAM it has past its share of the cells, already above what
     /// it leaves free; no clocks of a cell card's
     void cards_add(int dev, size_t at, uint64_t per_pos, int64_t& on_cards, uint64_t budget = 0);
+    /// cards_add's card `c` made, its device current: its room for cells, stream, event, clocks, address ranges and
+    /// buffers; false where it has no room for cells (left out)
+    bool card_make(Card& c, size_t at, uint64_t per_pos, uint64_t budget);
+    /// A card's memory, address ranges, stream and events freed, the card current (left so): one kept or one
+    /// card_make did not finish
+    void card_free(Card& c);
     /// A card that scores nothing: its sums say so (s = 0)
     void card_empty(Card& c);
 
@@ -1380,7 +1390,17 @@ struct Engine : CardState {
     // row's draw is Philox(seed, the position its token takes), so a window's rows draw what a row at a time would.
     lamina::kernels::SamplerParams smp;
     lamina::program::HeadSampler sampler{kMaxT};
-    void sampling(const lamina::program::Sampling& q) { smp = lamina::program::sampler_params(q); }
+    lamina::program::BiasRow logit_bias;   // a request's logit_bias, the row sampler's picks add
+    /// A request's chain from now on, its logit_bias a row on the head's GPU (the first card's, current from then on):
+    /// false where that GPU refuses it (why in err)
+    bool sampling(const lamina::program::Sampling& q, std::string& err) {
+        smp = lamina::program::sampler_params(q);
+        if (const cudaError_t e = cudaSetDevice(main_dev); e != cudaSuccess) {
+            err = std::string("logit_bias: cudaSetDevice failed: ") + cudaGetErrorString(e);
+            return false;
+        }
+        return logit_bias.set(q.bias, m->g.n_vocab, smp.logit_bias, err);
+    }
     /// A token from each of the last head's first `rows` rows, into out: row t's is the one at position `at + t` (its
     /// draw's number) and follows tail[0..n_tail), then win[0..t] (the penalties' history; `win` null: the tail alone,
     /// one row).  -1 where a row's logits hold a non-finite one.
@@ -1422,6 +1442,9 @@ struct Engine : CardState {
     /// The parked copy `host` with all its cells: those its lot and the cell cards still hold to the buffer (the disk
     /// tier writes it next)
     void parked_settle(const uint8_t* host);
+    /// The bytes of the parked copy `host`, `bytes` in all, its buffer holds: all of them, but for a conversation
+    /// still in its lot, the cells that gave way to RAM (its lot and the cell cards hold the others)
+    uint64_t parked_in_ram(const uint8_t* host, uint64_t bytes) const;
     /// The same through the buffer alone: every cell copied
     bool kv_plain(int64_t cells, int64_t held, uint8_t* host, bool to_host);
 

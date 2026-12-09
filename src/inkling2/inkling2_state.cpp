@@ -304,6 +304,7 @@ bool Engine::kv_range(int64_t from, int64_t to, int64_t held, uint8_t* host, boo
         const int64_t a = std::max(from, lo);
         return a >= to || host_xfer(xfers(a, to, true));
     }
+    left_in_lot = nullptr;   // (the sequence's cells come from a copy now, as kv_copy's)
     if (cards.empty()) return ensure(to) && host_xfer(xfers(from, to, false));
     if (from == 0) cards_clear();
     bool ok = true;
@@ -328,6 +329,12 @@ void Engine::parked_settle(const uint8_t* host) {
         parked_all(*r);
         parked_trim();
     }
+}
+
+uint64_t Engine::parked_in_ram(const uint8_t* host, uint64_t bytes) const {
+    for (const Parked& r : parked)   // (its cells [ncard, from) and [upto, held) in the buffer)
+        if (r.host == host) return kv_bytes((r.from - r.ncard) + (r.held - r.upto));
+    return bytes;
 }
 
 bool Engine::kv_plain(int64_t cells, int64_t held, uint8_t* host, bool to_host) {

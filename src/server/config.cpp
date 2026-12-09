@@ -8,6 +8,8 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/platform/env.hpp"
+#include "lamina/platform/whole_file.hpp"
 #include "lamina/program/engine.hpp"
 #include "lamina/program/gpu_cards.hpp"
 #include "lamina/program/options.hpp"
@@ -29,13 +31,7 @@ namespace {
 
 constexpr int kParallelMax = lamina::kernels::kVerifyMaxT;   // the rows the engine's batch window holds at most
 
-void set_env(const std::string& k, const std::string& v) {
-#ifdef _WIN32
-    _putenv_s(k.c_str(), v.c_str());
-#else
-    setenv(k.c_str(), v.c_str(), 1);
-#endif
-}
+using platform::set_env;
 
 std::string arg_str(const json& a) { return a.is_string() ? a.get<std::string>() : py_dumps(a); }
 
@@ -48,11 +44,7 @@ std::vector<std::string> args_of(const json& cfg) {
 /// an expert profile's (layers, experts per layer) from its header (tools/make_profile.py's format)
 std::optional<std::pair<uint32_t, uint32_t>> profile_shape(const std::string& path) {
     std::string bytes;
-    {
-        std::ifstream f(u8_path(path), std::ios::binary);
-        if (!f) return std::nullopt;
-        bytes.assign(std::istreambuf_iterator<char>(f), {});
-    }
+    if (!lamina::platform::read_whole_file(u8_path(path), bytes)) return std::nullopt;
     const std::streamoff size = (std::streamoff) bytes.size();
     unsigned char head[24];
     if (bytes.size() < sizeof head || std::memcmp(bytes.data(), "STRP", 4) != 0) return std::nullopt;
@@ -91,9 +83,8 @@ std::string config_path(const json& cfg, const std::string& p) {
 }
 
 json read_config(const std::string& path) {
-    std::ifstream f(u8_path(path), std::ios::binary);
-    if (!f) throw ConfigError(path + " cannot be read");
-    std::string text((std::istreambuf_iterator<char>(f)), {});
+    std::string text;
+    if (!lamina::platform::read_whole_file(u8_path(path), text)) throw ConfigError(path + " cannot be read");
     if (starts_with(text, "\xEF\xBB\xBF")) text.erase(0, 3);   // Notepad adds a BOM
     json cfg;
     std::string err;
@@ -289,9 +280,8 @@ std::filesystem::path find_dspark(const std::filesystem::path& model_dir) {
 std::filesystem::path dfly_in(const std::filesystem::path& dir) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    std::ifstream in(dir / "config.json", std::ios::binary);
-    if (!in) return {};
-    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::string text;
+    if (!lamina::platform::read_whole_file(dir / "config.json", text)) return {};
     if (text.find("\"dfly_target_kv_layers\"") == std::string::npos) return {};
     std::vector<fs::path> shards;
     for (const fs::directory_entry& e : fs::directory_iterator(dir, ec))   // (each shard's header alone is read)
@@ -439,15 +429,13 @@ std::vector<json> gpu_items(const json& g) {
             }
         }
         const std::vector<std::string> parts = split(s, ",");
-        const bool numbers = std::all_of(parts.begin(), parts.end(), [](const std::string& p) {
-            const std::string q(strip(p));
-            return !q.empty() && std::all_of(q.begin(), q.end(), ::isdigit);
-        });
+        const bool numbers = std::all_of(parts.begin(), parts.end(),
+                                         [](const std::string& p) { return core::card_number(strip(p)).has_value(); });
         if (!numbers) {
             out.push_back(s);
             return;
         }
-        for (const std::string& p : parts) out.push_back(std::stoi(std::string(strip(p))));
+        for (const std::string& p : parts) out.push_back(*core::card_number(strip(p)));
     };
     if (g.is_array()) {
         for (const json& x : g) {
@@ -524,7 +512,7 @@ std::optional<std::vector<json>> card_objects(const json& cfg) {
 json cards_json(const std::vector<json>& cards) {
     auto number = [](const json& c) {
         const std::string id = card_value(c["id"]);
-        return c.size() == 1 && !id.empty() && std::all_of(id.begin(), id.end(), ::isdigit);
+        return c.size() == 1 && core::card_number(id).has_value();
     };
     const bool objects = std::all_of(cards.begin(), cards.end(), number);
     json out = json::array();
@@ -629,8 +617,8 @@ const std::optional<std::vector<std::string>> g_visible = [] {
 bool visible(const GpuInfo& g) {
     if (!g_visible) return true;
     for (const std::string& v : *g_visible) {
-        const bool number = std::all_of(v.begin(), v.end(), ::isdigit);
-        if (number ? std::strtol(v.c_str(), nullptr, 10) == g.index : lower(g.uuid).rfind(v, 0) == 0) return true;
+        const std::optional<int> number = core::card_number(v);
+        if (number ? *number == g.index : lower(g.uuid).rfind(v, 0) == 0) return true;
     }
     return false;
 }
@@ -654,9 +642,8 @@ std::optional<GpuInfo> gpu_from_smi(const std::string& line) {
 namespace {
 // a PCI bus id's domain, bus and device, nvidia-smi's ("00000000:01:00.0") and CUDA's ("0000:01:00.0") alike
 bool same_bus(const std::string& a, const std::string& b) {
-    unsigned d1 = 0, b1 = 0, v1 = 0, d2 = 0, b2 = 0, v2 = 0;
-    return std::sscanf(a.c_str(), "%x:%x:%x", &d1, &b1, &v1) == 3 &&
-           std::sscanf(b.c_str(), "%x:%x:%x", &d2, &b2, &v2) == 3 && d1 == d2 && b1 == b2 && v1 == v2;
+    const std::optional<core::PciBus> x = core::parse_pci_bus(a);
+    return x && x == core::parse_pci_bus(b);
 }
 }   // namespace
 
@@ -707,72 +694,23 @@ std::vector<GpuInfo> nvidia_gpus() {
 }
 
 int pick_main_gpu(const std::vector<GpuInfo>& gpus, const std::vector<int>& allowed) {
-    int best = -1;
-    for (size_t i = 0; i < gpus.size(); ++i) {
-        const GpuInfo& g = gpus[i];
-        // 0: nvidia-smi does not say, and the engine's own check decides
-        if ((g.cc != 0 && g.cc < 80) ||
-            (!allowed.empty() && std::find(allowed.begin(), allowed.end(), g.index) == allowed.end()))
-            continue;
-        if (best >= 0) {
-            const GpuInfo& b = gpus[(size_t) best];
-            if (g.display != b.display         ? g.display
-                : g.memory_mib != b.memory_mib ? g.memory_mib < b.memory_mib
-                                               : g.index > b.index)
-                continue;
-        }
-        best = (int) i;
-    }
-    return best;
+    std::vector<core::MainCard> cards;   // (a compute capability nvidia-smi does not say: the engine's check decides)
+    for (const GpuInfo& g : gpus)
+        cards.push_back({g.index, g.cc, g.display, g.memory_mib,
+                         allowed.empty() || std::find(allowed.begin(), allowed.end(), g.index) != allowed.end()});
+    return core::pick_main_card(cards);
 }
 
 int find_gpu(const std::string& spec_in, const std::vector<GpuInfo>& gpus, std::string* why) {
     // a number (or, when no card has it, a word of a name: "3090"), a UUID or its start, a PCI bus id, or a name or a
-    // part of one (a whole name first), as src/core/gpu_select.cpp reads them
+    // part of one (a whole name first): core::find_cards, nvidia-smi's numbers
     const std::string s(strip_chars(strip(spec_in), "\"'"));
-    const std::string low = lower(s);
-    const bool num = !s.empty() && std::all_of(s.begin(), s.end(), ::isdigit);
-    if (num)
-        for (const auto& g : gpus)
-            if (g.index == std::stoi(s)) return g.index;
-    static const std::regex bus_re(R"(^(?:([0-9a-fA-F]+):)?([0-9a-fA-F]+):([0-9a-fA-F]+)(?:\.[0-9a-fA-F]+)?$)");
-    auto bus = [](const std::string& text) -> std::optional<std::tuple<long, long, long>> {
-        std::smatch m;
-        if (!std::regex_match(text, m, bus_re)) return std::nullopt;
-        auto hex = [&](int i) { return m[i].matched && m[i].length() ? std::stol(m[i].str(), nullptr, 16) : 0L; };
-        return std::make_tuple(hex(1), hex(2), hex(3));
-    };
-    std::vector<const GpuInfo*> hits;
-    if (starts_with(low, "gpu-")) {
-        for (const auto& g : gpus)
-            if (starts_with(lower(g.uuid), low)) hits.push_back(&g);
-    } else if (bus(s)) {
-        for (const auto& g : gpus)
-            if (bus(g.bus_id) == bus(s)) hits.push_back(&g);
-    } else {
-        for (const auto& g : gpus)
-            if (lower(g.name) == low) hits.push_back(&g);
-        if (hits.empty()) {
-            for (const auto& g : gpus) {
-                const std::string name = lower(g.name);
-                if (num) {   // a number as a word of a name: not a part of a longer number or word
-                    for (size_t at = name.find(low); at != std::string::npos; at = name.find(low, at + 1)) {
-                        const bool left = at == 0 || !std::isalnum((unsigned char) name[at - 1]);
-                        const bool right =
-                            at + low.size() >= name.size() || !std::isalnum((unsigned char) name[at + low.size()]);
-                        if (left && right) {
-                            hits.push_back(&g);
-                            break;
-                        }
-                    }
-                } else if (name.find(low) != std::string::npos) {
-                    hits.push_back(&g);
-                }
-            }
-        }
-    }
-    if (hits.size() == 1) return hits[0]->index;
-    if (why != nullptr) {   // the engine's words (src/core/gpu_select.cpp), nvidia-smi's list in place of CUDA's
+    std::vector<core::CardName> cards;
+    for (const GpuInfo& g : gpus) cards.push_back({g.index, g.name, g.bus_id, g.uuid});
+    const std::vector<size_t> hits = core::find_cards(cards, s);
+    if (hits.size() == 1) return gpus[hits[0]].index;
+    if (why != nullptr) {   // the engine's words (core::find_gpu), nvidia-smi's list in place of CUDA's
+        const bool num = !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
         if (gpus.empty()) {
             *why = "nvidia-smi lists no GPU";
         } else if (hits.empty() && num) {
@@ -781,7 +719,8 @@ int find_gpu(const std::string& spec_in, const std::vector<GpuInfo>& gpus, std::
             *why = "no GPU is " + s;
         } else {
             *why = "several GPUs match " + s + " (name one by its UUID):";
-            for (const GpuInfo* g : hits) *why += " " + std::to_string(g->index) + " " + g->name + " " + g->uuid + ";";
+            for (const size_t i : hits)
+                *why += " " + std::to_string(gpus[i].index) + " " + gpus[i].name + " " + gpus[i].uuid + ";";
             why->pop_back();
         }
     }
@@ -803,7 +742,7 @@ std::vector<int> engine_gpus(const json& cfg, const std::vector<GpuInfo>& gpus, 
     if (cards.empty()) return gpus.empty() ? std::vector<int>{} : std::vector<int>{main_gpu};
     auto name = [](const std::string& card) { return std::string(strip(card.substr(0, card.find(',')))); };
     auto index = [&](const std::string& spec, std::string* w) {   // a number as given when nvidia-smi lists nothing
-        if (gpus.empty() && !spec.empty() && std::all_of(spec.begin(), spec.end(), ::isdigit)) return std::stoi(spec);
+        if (const std::optional<int> k = core::card_number(spec); gpus.empty() && k) return *k;
         return find_gpu(spec, gpus, w);
     };
     std::vector<std::string> tiers;
@@ -1045,8 +984,7 @@ void show_vision_gpu(const json& cfg, std::vector<GpuInfo>& gpus) {
     if (spec.empty()) return;
     if (gpus.empty()) gpus = nvidia_gpus();
     const int index = find_gpu(spec, gpus);   // -1 where nvidia-smi lists nothing: the name as it is
-    const bool number = std::all_of(spec.begin(), spec.end(), ::isdigit);
-    const int named = index >= 0 ? index : number ? std::stoi(spec) : -1;
+    const int named = index >= 0 ? index : core::card_number(spec).value_or(-1);
     if (named >= 0 && std::find(engine.begin(), engine.end(), named) != engine.end()) return;   // one of the engine's
     std::string list;
     for (const int g : engine) list += (list.empty() ? "" : ",") + std::to_string(g);

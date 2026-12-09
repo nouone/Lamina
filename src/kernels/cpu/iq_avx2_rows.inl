@@ -7,7 +7,7 @@
 // Every function here is LAMINA_ROWS_FN: nothing in the plain copy, GCC/Clang's target("avxvnni") in the VNNI copy, so
 // the AVX-VNNI intrinsics compile in these functions only and the plain copy stays AVX2 (-mavxvnni on the whole file
 // would let the compiler use the extension anywhere).  MSVC takes the intrinsics under /arch:AVX2.  The VNNI copy is
-// called only where cpu_avxvnni_ok().
+// called only where cpu_avxvnni_ok().  The row loops over row_dot are iq_rows.inc's, which iq_avx512.cpp shares.
 
 // acc + madd(p16, sc).  vpdpwssd is the madd and the add in one uop; both wrap the same way.
 LAMINA_ROWS_FN inline __m256i madd_add(__m256i acc, __m256i p16, __m256i sc) {
@@ -28,59 +28,8 @@ LAMINA_ROWS_FN inline __m256i dot4u(__m256i u8, __m256i s8) {
 #endif
 }
 
-LAMINA_ROWS_FN inline float ggml_hsum8(__m256 x) {
-    __m128 s = _mm_add_ps(_mm256_extractf128_ps(x, 1), _mm256_castps256_ps128(x));
-    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
-    s = _mm_add_ss(s, _mm_movehdup_ps(s));
-    return _mm_cvtss_f32(s);
-}
-
-template <int NT, bool GGML = false>
-LAMINA_ROWS_FN inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res);
-
-template <int TY> LAMINA_ROWS_FN inline float row_dot_ggml_one(const uint8_t* row, int nblocks, const block_q8_K* y) {
-    if constexpr (TY == GgmlType::IQ2_XS) {
-        const block_q8_K* act[1] = {y};
-        float result = 0.0f;
-        row_dot_iq2xs<1, true>(row, nblocks, act, &result);
-        return result;
-    }
-    __m256 accum = _mm256_setzero_ps();
-    const int pf = prefetch_distance();
-    for (int i = 0; i < nblocks; ++i) {
-        const uint8_t* blk = row + (size_t) i * Fmt32<TY>::bytes;
-        rows_ahead(blk, pf);
-        __m256i sums[2] = {_mm256_setzero_si256(), _mm256_setzero_si256()};
-        for (int j = 0; j < 4; ++j)
-            for (int half = 0; half < 2; ++half) {
-                __m256i g, sign, scale;
-                Fmt32<TY>::decode(blk, j, half, g, sign, scale);
-                const __m256i act = _mm256_loadu_si256((const __m256i*) (y[i].qs + 64 * j + 32 * half));
-                const __m256i signed_act = _mm256_sign_epi8(act, sign);
-                sums[half] = madd_add(sums[half], _mm256_maddubs_epi16(g, signed_act), scale);
-            }
-        const float d = h2f(u16(blk)) * y[i].d;
-        accum = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sums[0], sums[1])), accum);
-    }
-    if constexpr (TY == GgmlType::IQ2_XXS || TY == GgmlType::IQ2_XS || TY == GgmlType::IQ2_S ||
-                  TY == GgmlType::IQ2_S + kGather)
-        return 0.125f * ggml_hsum8(accum);
-    else if constexpr (TY == GgmlType::IQ3_XXS || TY == GgmlType::IQ3_XXS + kGather) return 0.25f * ggml_hsum8(accum);
-    else return ggml_hsum8(accum);
-}
-
-template <int TY>
-LAMINA_ROWS_FN void gu_ggml_one(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const block_q8_K* y,
-                                float* ff, int r0, int r1) {
-    for (int r = r0; r < r1; ++r) {
-        const float g = row_dot_ggml_one<TY>(blob + (size_t) r * gu_row, n / QK_K, y);
-        const float u = row_dot_ggml_one<TY>(blob + up_off + (size_t) r * gu_row, n / QK_K, y);
-        ff[r] = (g / (1.f + std::exp(-g))) * u;
-    }
-}
-
 template <int TY, int NT>
-LAMINA_ROWS_FN inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+LAMINA_ROWS_FN inline void row_dot_fmt32(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     const int pf = prefetch_distance();
     __m256 accf[NT];
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
@@ -114,7 +63,7 @@ LAMINA_ROWS_FN inline void row_dot(const uint8_t* row, int nblocks, const block_
 // 32-byte load.  The 8 scale bytes become all 16 half-scales with ggml's unpack trick.  The grid lookups
 // stay scalar loads into set_epi64x (ggml does the same).  Every token still only pays a load, a sign,
 // a maddubs, a madd and an add per half, into alternating accumulators.
-template <int NT, bool GGML>
+template <int NT>
 LAMINA_ROWS_FN inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     static const uint8_t bit_sel[32] = {1, 2, 4, 8, 16, 32, 64, (uint8_t) 0x80, 1, 2, 4, 8, 16, 32, 64, (uint8_t) 0x80,
                                         1, 2, 4, 8, 16, 32, 64, (uint8_t) 0x80, 1, 2, 4, 8, 16, 32, 64, (uint8_t) 0x80};
@@ -164,22 +113,21 @@ LAMINA_ROWS_FN inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const 
             const __m256i q2 = _mm256_loadu_si256((const __m256i*) (blk + 2 + 32 * jj));
             const __m256i p7 = _mm256_srli_epi16(q2, 9);    // 7 sign bits per u16, even bytes
             const __m256i p3 = _mm256_srli_epi16(q2, 13);   // sign index bits 4-6
-            const __m256i fsb =
-                _mm256_or_si256(p7, _mm256_shuffle_epi8(bhelp, _mm256_xor_si256(p7, p3)));       // + the parity
-                                                                                                 // sign bit 7
+            // the 8 signs: the 7 stored bits and their parity as bit 7
+            const __m256i fsb = _mm256_or_si256(p7, _mm256_shuffle_epi8(bhelp, _mm256_xor_si256(p7, p3)));
             const __m256i s01 = _mm256_broadcastsi128_si256(_mm256_castsi256_si128(fsb));        // u16 0-7
             const __m256i s23 = _mm256_broadcastsi128_si256(_mm256_extracti128_si256(fsb, 1));   // u16 8-15
             alignas(32) uint16_t gi[16];
             _mm256_store_si256((__m256i*) gi, _mm256_and_si256(q2, m511));
-            for (int h = 0; h < 4; ++h) {   // the four 32-value halves of this group
-                const int H = 4 * jj + h;   // global half index -> scales byte pair
+            for (int h = 0; h < 4; ++h) {    // the four 32-value halves of this group
+                const int gh = 4 * jj + h;   // global half index -> scales byte pair
                 const __m256i g =
                     _mm256_set_epi64x((long long) iq2xs_grid[gi[4 * h + 3]], (long long) iq2xs_grid[gi[4 * h + 2]],
                                       (long long) iq2xs_grid[gi[4 * h + 1]], (long long) iq2xs_grid[gi[4 * h]]);
                 const __m256i sb = _mm256_shuffle_epi8(h < 2 ? s01 : s23, (h & 1) ? shod : shev);
                 const __m256i sgn = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sb, bsel), bsel), one8);
                 const __m256i sc =
-                    _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc_shuffle + H)));
+                    _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, _mm_loadu_si128((const __m128i*) k_sc_shuffle + gh)));
                 const int off = 128 * jj + 32 * h;
                 for (int t = 0; t < NT; ++t) {
                     const __m256i yv = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + off));
@@ -189,77 +137,23 @@ LAMINA_ROWS_FN inline void row_dot_iq2xs(const uint8_t* row, int nblocks, const 
             }
         }
         for (int t = 0; t < NT; ++t) {
-            const float d = h2f(u16(blk)) * (GGML ? y[t][i].d : 0.125f);
-            const float scale = GGML ? d : d * y[t][i].d;
+            const float d = h2f(u16(blk)) * 0.125f;
+            const float scale = d * y[t][i].d;
             accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(scale), _mm256_cvtepi32_ps(_mm256_add_epi32(acc[t][0], acc[t][1])),
                                       accf[t]);
         }
     }
-    for (int t = 0; t < NT; ++t) res[t] = GGML ? 0.125f * ggml_hsum8(accf[t]) : hsum8(accf[t]);
+    for (int t = 0; t < NT; ++t) res[t] = hsum8(accf[t]);
 }
 
+// The row dot the loops take: IQ2_XS's own decode, the others' Fmt32
 template <int TY, int NT>
-LAMINA_ROWS_FN inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+LAMINA_ROWS_FN inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     if constexpr (TY == GgmlType::IQ2_XS) row_dot_iq2xs<NT>(row, nblocks, y, res);
-    else row_dot<TY, NT>(row, nblocks, y, res);
+    else row_dot_fmt32<TY, NT>(row, nblocks, y, res);
 }
 
-template <int TY, int NT>
-LAMINA_ROWS_FN void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
-                            float* const* ff, int r0, int r1) {
-    const block_q8_K* y[NT];
-    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
-    const int nb = n / QK_K;
-    float g[NT], u[NT];
-    for (int r = r0; r < r1; ++r) {
-        row_dot_any<TY, NT>(blob + (size_t) r * gu_row, nb, y, g);
-        row_dot_any<TY, NT>(blob + up_off + (size_t) r * gu_row, nb, y, u);
-        for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
-    }
-}
-
-template <int TY, int NT>
-LAMINA_ROWS_FN void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out,
-                             int r0, int r1) {
-    const block_q8_K* y[NT];
-    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
-    float res[NT];
-    for (int r = r0; r < r1; ++r) {
-        row_dot_any<TY, NT>(w + (size_t) r * row_bytes, n / QK_K, y, res);
-        for (int t = 0; t < NT; ++t) out[t][r] = res[t];
-    }
-}
-
-template <int TY>
-LAMINA_ROWS_FN void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
-                               float* const* ff, int r0, int r1) {
-    switch (nt) {
-        case 1: gu_rows<TY, 1>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 2: gu_rows<TY, 2>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 3: gu_rows<TY, 3>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 4: gu_rows<TY, 4>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 5: gu_rows<TY, 5>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 6: gu_rows<TY, 6>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        case 7: gu_rows<TY, 7>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-        default: gu_rows<TY, 8>(blob, gu_row, up_off, n, act, ff, r0, r1); break;
-    }
-}
-
-template <int TY>
-LAMINA_ROWS_FN void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act,
-                                float* const* out, int r0, int r1) {
-    switch (nt) {
-        case 1: dot_rows<TY, 1>(w, row_bytes, n, act, out, r0, r1); break;
-        case 2: dot_rows<TY, 2>(w, row_bytes, n, act, out, r0, r1); break;
-        case 3: dot_rows<TY, 3>(w, row_bytes, n, act, out, r0, r1); break;
-        case 4: dot_rows<TY, 4>(w, row_bytes, n, act, out, r0, r1); break;
-        default:
-            for (int t0 = 0; t0 < nt; t0 += 4) {
-                const int k = nt - t0 < 4 ? nt - t0 : 4;
-                dot_rows_nt<TY>(k, w, row_bytes, n, act + t0, out + t0, r0, r1);
-            }
-    }
-}
+#include "iq_rows.inc"
 
 // The decode of each format for a variant: the gathered one (kIq256Gather) for IQ3_XXS, IQ3_S and IQ2_S.
 template <bool G>

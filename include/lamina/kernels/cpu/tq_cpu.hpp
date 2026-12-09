@@ -23,8 +23,8 @@
 namespace lamina::kernels::cpu {
 
 inline bool tq_supported(int ggml_type) noexcept { return ggml_type >= GgmlType::TQP5 && ggml_type <= GgmlType::TQP7; }
-/// Bits per step: 5, 6, 7 (0 for any other type).
-inline int tq_kbits(int ggml_type) noexcept { return tq_supported(ggml_type) ? ggml_type - 142 : 0; }
+/// Bits per step: TQP5's 5, TQP6's 6, TQP7's 7 (0 for any other type).
+inline int tq_kbits(int ggml_type) noexcept { return tq_supported(ggml_type) ? 5 + (ggml_type - GgmlType::TQP5) : 0; }
 /// Values per block of the trellis types, and bytes per block (2 + 8 * bits: 42, 50, 58).
 inline constexpr int kTqBlock = 128;
 inline size_t tq_block_bytes(int ggml_type) noexcept { return (size_t) (2 + 8 * tq_kbits(ggml_type)); }
@@ -39,7 +39,8 @@ void tq_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const voi
 /// Gate and up rows [r0, r1) (gate at blob, up at blob + up_off): ff[t][r] = silu(g) * u, native_gu_rows' SwiGLU.
 void tq_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                 float* const* ff, int r0, int r1);
-/// One row's `n` weights as floats (d * the fp16 codebook, what the fork's ggml reads the type as).
+/// One row's `n` weights as floats (d * the fp16 codebook, what the fork's ggml reads the type as); another type than
+/// the trellis ones: std::invalid_argument.
 void tq_dequant_row(int ggml_type, const uint8_t* row, int n, float* out);
 
 namespace tq_detail {

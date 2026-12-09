@@ -530,7 +530,11 @@ json Service::choose(const json& req, Cancel& cancel) {
     Converted c = openai_to_messages(req, convert_options());
     load();
     Prepared p = prepare(c.messages, c.tools, json{{"enable_thinking", false}}, 1);
-    const std::vector<int32_t> pre = tok.encode(prefix, false);
+    // a block form (Inkling 2's) thinks whatever its effort says, and its prompt opens no reply: the assistant header
+    // up to its answer is an empty thinking block and a text block's opening
+    std::string header;
+    if (const BlockTags* b = tok.form.blocks()) header = b->model + b->think + b->end + b->model + b->text;
+    const std::vector<int32_t> pre = tok.encode(header + prefix, false);
     p.ids.insert(p.ids.end(), pre.begin(), pre.end());
     if ((int64_t) p.ids.size() + 1 + kCtxSlack > engine->max_context())
         throw RequestError("choose: the prompt (" + std::to_string(p.ids.size()) +

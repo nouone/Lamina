@@ -1,8 +1,9 @@
 // src/prefill/moe_mmq.cu - see include/lamina/prefill/moe_mmq.hpp.  llama.cpp's MMQ (ggml-cuda, MIT) is compiled
-// from the pinned llama.cpp checkout the build already takes ggml from; src/prefill/ggml_cuda_host.cu supplies the
-// few host symbols of ggml-cuda.cu it references.
+// from the pinned ggml the build already takes; src/prefill/ggml_cuda_host.cu supplies the few host symbols of
+// ggml-cuda.cu it references.
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/hadamard.hpp"
+#include "lamina/kernels/launch.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 
 #include "common.cuh"
@@ -21,8 +22,7 @@ namespace {
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "prefill mmq: %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        lamina::kernels::cuda_failed("prefill mmq: %s: %s", what, cudaGetErrorString(e));
     }
 }
 
@@ -32,12 +32,6 @@ int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 bool is_tq(int t) { return t >= GgmlType::TQP5 && t <= GgmlType::TQP7; }
 int64_t type_blck(int t) { return is_tq(t) ? 128 : (int64_t) ggml_blck_size((ggml_type) t); }
 size_t type_bytes(int t) { return is_tq(t) ? (size_t) (2 + 8 * (t - 142)) : ggml_type_size((ggml_type) t); }
-const char* type_str(int t) {
-    return t == GgmlType::TQP5   ? "tqp5"
-           : t == GgmlType::TQP6 ? "tqp6"
-           : t == GgmlType::TQP7 ? "tqp7"
-                                 : ggml_type_name((ggml_type) t);
-}
 
 // A warp's 128 values, four a lane, as H_128 (signs * x) (hadamard.hpp): hadamard_rotate's butterflies in its order
 __device__ __forceinline__ float4 rotate128(float4 v, const float* __restrict__ signs, int64_t i0, int64_t ne00,
@@ -110,6 +104,49 @@ __global__ void iota_kernel(int32_t* dst, int64_t n) {
     if (i < n) dst[i] = (int32_t) i;
 }
 
+// The launch's tiles where the host knows how many: expert e's rows [bounds[e], bounds[e+1]) in tiles of J from its
+// first row, every expert's after the one before's (one block: a scan of the tile counts, 256 experts at a time)
+__global__ void tile_compact_kernel(const int32_t* __restrict__ bounds, int n, int J,
+                                    ggml_cuda_mm_id_tile_spec* __restrict__ ts) {
+    __shared__ int scan[256];
+    int base = 0;
+    for (int e0 = 0; e0 < n; e0 += 256) {
+        const int e = e0 + (int) threadIdx.x;
+        const int lo = e < n ? bounds[e] : 0, hi = e < n ? bounds[e + 1] : 0;
+        const int cnt = (hi - lo + J - 1) / J;
+        scan[threadIdx.x] = cnt;
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {   // an inclusive scan
+            const int v = (int) threadIdx.x >= off ? scan[threadIdx.x - off] : 0;
+            __syncthreads();
+            scan[threadIdx.x] += v;
+            __syncthreads();
+        }
+        const int first = base + scan[threadIdx.x] - cnt;
+        for (int k = 0; k < cnt; ++k) ts[first + k] = {e, lo + k * J, min(lo + (k + 1) * J, hi), 0};
+        base += scan[255];
+        __syncthreads();
+    }
+}
+
+// The tiles of llama.cpp's MoE MMQ (mmid.cu's mm_ids_helper, MIT) from the experts' row bounds: expert e's rows
+// [bounds[e], bounds[e+1]) in tiles of J, each tile that holds a multiple of J at index col / J (rounded up), the one
+// after the last such (or an empty one) at ceil(total / J) + e.  An index no expert writes (rows past bounds[n]) stays
+// the empty tile the launch cleared.
+__global__ void tile_spec_kernel(const int32_t* __restrict__ bounds, int n, int J, int total,
+                                 ggml_cuda_mm_id_tile_spec* __restrict__ ts) {
+    const int e = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (e >= n) return;
+    const int lo = bounds[e], hi = bounds[e + 1];
+    int col_low = lo, col_high = lo + min(J, hi - lo);
+    while (col_high > (col_low + J - 1) / J * J) {
+        ts[(col_low + J - 1) / J] = {e, col_low, col_high, 0};
+        col_low = col_high;
+        col_high = min(col_high + J, hi);
+    }
+    ts[(total + J - 1) / J + e] = {e, col_low, col_high, 0};
+}
+
 unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
 // llama.cpp's quantize_mmq_q8_1 (quantize.cu, MIT) for FP16 rows: one channel, row i of the output from row ids[i]
@@ -138,13 +175,6 @@ __global__ void quantize_mmq_q8_1_f16(const half* __restrict__ x, const int32_t*
 #pragma unroll
     for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1)
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
-    float sum = 0.0f;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = xi.x + xi.y + xi.z + xi.w;
-#pragma unroll
-        for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1)
-            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
-    }
     const float d_inv = 127.0f / amax;
     char4 q;
     q.x = roundf(xi.x * d_inv);
@@ -152,6 +182,14 @@ __global__ void quantize_mmq_q8_1_f16(const half* __restrict__ x, const int32_t*
     q.z = roundf(xi.z * d_inv);
     q.w = roundf(xi.w * d_inv);
     const float d = 1.0f / d_inv;
+    float sum = 0.0f;   // the quantized values' sum, as upstream's
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+#pragma unroll
+        for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1)
+            sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
+        sum = d * float(sum_q);
+    }
     const int64_t ib = k_block * ne1 + blockIdx.x;
     ((char4*) y[ib].qs)[iqs / 4] = q;
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
@@ -213,13 +251,6 @@ __global__ void swiglu_quantize_mmq_q8_1(const float* __restrict__ gu, void* __r
 #pragma unroll
     for (int offset = vals_per_scale / 8; offset > 0; offset >>= 1)
         amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
-    float sum = 0.0f;
-    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
-        sum = xi.x + xi.y + xi.z + xi.w;
-#pragma unroll
-        for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1)
-            sum += __shfl_xor_sync(0xFFFFFFFF, sum, offset, WARP_SIZE);
-    }
     const float d_inv = 127.0f / amax;
     char4 q;
     q.x = roundf(xi.x * d_inv);
@@ -227,6 +258,14 @@ __global__ void swiglu_quantize_mmq_q8_1(const float* __restrict__ gu, void* __r
     q.z = roundf(xi.z * d_inv);
     q.w = roundf(xi.w * d_inv);
     const float d = 1.0f / d_inv;
+    float sum = 0.0f;   // the quantized values' sum, as upstream's
+    if (ds_layout != MMQ_Q8_1_DS_LAYOUT_D4) {
+        int sum_q = int(q.x) + int(q.y) + int(q.z) + int(q.w);
+#pragma unroll
+        for (int offset = vals_per_sum / 8; offset > 0; offset >>= 1)
+            sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
+        sum = d * float(sum_q);
+    }
     const int64_t ib = k_block * ne1 + blockIdx.x;
     ((char4*) y[ib].qs)[iqs / 4] = q;
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
@@ -281,19 +320,87 @@ bool native_fp4(int t) {
     return blackwell_mma_available(cc) && (t == GGML_TYPE_MXFP4 || t == GGML_TYPE_NVFP4) && fp4_code_loads();
 }
 
+namespace {
+// the activations' precision: 4-bit where the FP4 tensor cores take the type (llama.cpp's default), else q8_1
+ggml_prec prec_of(int t) { return native_fp4(t) ? GGML_PREC_Q4 : GGML_PREC_Q8; }
+
+// llama.cpp's tile width (mmq.cu's ggml_cuda_mmq_get_J_best, MIT): the fewest tiles over `ncols` that fit the card's
+// shared memory; 0 where none does
+int j_best(ggml_type t, int64_t ncols, bool fallback, ggml_prec prec) {
+    const int id = ggml_cuda_get_device();
+    const int cc = ggml_cuda_info().devices[id].cc;
+    const size_t smpbo = ggml_cuda_info().devices[id].smpbo;
+    int best = 0;
+    int64_t best_tiles = INT64_MAX;
+    for (int J = 8; J <= 128 && best_tiles > 1; J += 8) {
+        const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config(t, J, fallback, cc, prec);
+        if (c.type == GGML_TYPE_COUNT || mmq_get_nbytes_shared(c, cc) > smpbo) continue;
+        const int64_t tiles = (ncols + c.J - 1) / c.J;
+        if (tiles < best_tiles) {
+            best = J;
+            best_tiles = tiles;
+        }
+    }
+    return best;
+}
+
+template <ggml_type T>
+void run_case(ggml_backend_cuda_context& ctx, const mmq_args& a, ggml_prec prec, cudaStream_t s) {
+    if constexpr (T == GGML_TYPE_MXFP4 || T == GGML_TYPE_NVFP4) {
+        if (prec == GGML_PREC_Q4) {
+            mul_mat_q_case<T, GGML_PREC_Q4>(ctx, a, s);
+            return;
+        }
+    }
+    mul_mat_q_case<T, GGML_PREC_Q8>(ctx, a, s);
+}
+
+void run_type(ggml_backend_cuda_context& ctx, ggml_type t, const mmq_args& a, ggml_prec prec, cudaStream_t s) {
+    switch (t) {
+        case GGML_TYPE_Q2_0: run_case<GGML_TYPE_Q2_0>(ctx, a, prec, s); break;
+        case GGML_TYPE_IQ2_XXS: run_case<GGML_TYPE_IQ2_XXS>(ctx, a, prec, s); break;
+        case GGML_TYPE_IQ2_XS: run_case<GGML_TYPE_IQ2_XS>(ctx, a, prec, s); break;
+        case GGML_TYPE_IQ2_S: run_case<GGML_TYPE_IQ2_S>(ctx, a, prec, s); break;
+        case GGML_TYPE_IQ3_XXS: run_case<GGML_TYPE_IQ3_XXS>(ctx, a, prec, s); break;
+        case GGML_TYPE_IQ3_S: run_case<GGML_TYPE_IQ3_S>(ctx, a, prec, s); break;
+        case GGML_TYPE_IQ4_NL: run_case<GGML_TYPE_IQ4_NL>(ctx, a, prec, s); break;
+        case GGML_TYPE_IQ4_XS: run_case<GGML_TYPE_IQ4_XS>(ctx, a, prec, s); break;
+        case GGML_TYPE_Q8_0: run_case<GGML_TYPE_Q8_0>(ctx, a, prec, s); break;
+        case GGML_TYPE_IQ1_S: run_case<GGML_TYPE_IQ1_S>(ctx, a, prec, s); break;
+        case GGML_TYPE_Q3_K: run_case<GGML_TYPE_Q3_K>(ctx, a, prec, s); break;
+        case GGML_TYPE_Q4_K: run_case<GGML_TYPE_Q4_K>(ctx, a, prec, s); break;
+        case GGML_TYPE_Q5_K: run_case<GGML_TYPE_Q5_K>(ctx, a, prec, s); break;
+        case GGML_TYPE_Q6_K: run_case<GGML_TYPE_Q6_K>(ctx, a, prec, s); break;
+        case GGML_TYPE_Q5_0: run_case<GGML_TYPE_Q5_0>(ctx, a, prec, s); break;
+        case GGML_TYPE_Q5_1: run_case<GGML_TYPE_Q5_1>(ctx, a, prec, s); break;
+        case GGML_TYPE_MXFP4: run_case<GGML_TYPE_MXFP4>(ctx, a, prec, s); break;
+        case GGML_TYPE_NVFP4: run_case<GGML_TYPE_NVFP4>(ctx, a, prec, s); break;
+#if defined(LAMINA_MMQ_TQP)
+        case GGML_TYPE_TQP5: run_case<GGML_TYPE_TQP5>(ctx, a, prec, s); break;
+        case GGML_TYPE_TQP6: run_case<GGML_TYPE_TQP6>(ctx, a, prec, s); break;
+        case GGML_TYPE_TQP7: run_case<GGML_TYPE_TQP7>(ctx, a, prec, s); break;
+#endif
+        default: lamina::kernels::refuse("prefill mmq: type %d is not covered", (int) t);
+    }
+}
+}   // namespace
+
 bool fits(int t, int64_t w_rows) {
     if (!supported(t)) return false;
     if ((t == GGML_TYPE_MXFP4 || t == GGML_TYPE_NVFP4) && !fp4_code_loads()) return false;   // (no code for this GPU)
     // mul_mat_q_case's choice: the "fallback" configs when the rows are not a multiple of 128; then
     // mul_mat_q_switch_J's loop - a tile size whose config exists for this card and fits its shared memory
-    const bool fallback = w_rows % 128 != 0;
+    const bool fallback = ggml_cuda_mmq_needs_fallback(w_rows);
     const ggml_cuda_device_info& info = ggml_cuda_info();
     for (int id = 0; id < info.device_count; ++id) {
         const int cc = info.devices[id].cc;
         const size_t smpbo = info.devices[id].smpbo;
         bool any = false;
         for (int J = 8; J <= 128 && !any; J += 8) {
-            const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, fallback, cc);
+            // the activations' precision of that card (prec_of asks the current one)
+            const bool q4 = blackwell_mma_available(cc) && (t == GGML_TYPE_MXFP4 || t == GGML_TYPE_NVFP4);
+            const ggml_cuda_mmq_config c =
+                ggml_cuda_mmq_get_config((ggml_type) t, J, fallback, cc, q4 ? GGML_PREC_Q4 : GGML_PREC_Q8);
             any = c.type != GGML_TYPE_COUNT && mmq_get_nbytes_shared(c, cc) <= smpbo;
         }
         if (!any) {
@@ -303,7 +410,7 @@ bool fits(int t, int64_t w_rows) {
                 std::fprintf(stderr,
                              "lamina: prompt kernels: llama.cpp's MMQ has no tile for %s (%lld rows) on GPU %d "
                              "(cc %d, %zu bytes of shared memory per block): that product takes the non-MMQ path\n",
-                             type_str(t), (long long) w_rows, id, cc, smpbo);
+                             lamina::ggml_type_name((uint32_t) t), (long long) w_rows, id, cc, smpbo);
             }
             return false;
         }
@@ -324,15 +431,14 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     if (rows <= 0) return;
     if (native_fp4(t)) {   // llama.cpp's choice on the FP4 tensor cores: FP4 activations, a scale a row
         if (t == GGML_TYPE_NVFP4 && scale == nullptr) {
-            std::fprintf(stderr, "prefill mmq: NVFP4 rows on the FP4 tensor cores need quantize's row scales\n");
-            std::exit(1);
+            lamina::kernels::refuse("prefill mmq: NVFP4 rows on the FP4 tensor cores need quantize's row scales");
         }
         const bool aligned = (uintptr_t) x % 32 == 0 && (ld * 4) % 32 == 0;
-        quantize_mmq_fp4_cuda(x, ids, xq, scale, (ggml_type) t, aligned, cols, ld, rows * ld, rows * ld, pad512(cols),
-                              rows, 1, 1, (cudaStream_t) stream);
+        quantize_mmq_fp4_cuda(x, GGML_TYPE_F32, ids, xq, scale, (ggml_type) t, aligned, cols, ld, rows * ld, rows * ld,
+                              pad512(cols), rows, 1, 1, (cudaStream_t) stream);
     } else {
-        quantize_mmq_q8_1_cuda(x, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols), rows, 1, 1,
-                               (cudaStream_t) stream);
+        quantize_mmq_q8_1_cuda(x, GGML_TYPE_F32, ids, xq, (ggml_type) t, cols, ld, rows * ld, rows * ld, pad512(cols),
+                               rows, 1, 1, (cudaStream_t) stream);
     }
     ck(cudaGetLastError(), "quantize");
 }
@@ -341,8 +447,7 @@ void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_
                   void* stream, const float* signs) {
     if (rows <= 0) return;
     if (native_fp4(t)) {
-        std::fprintf(stderr, "prefill mmq: quantize_f16 writes q8_1, which type %d does not read on this card\n", t);
-        std::exit(1);
+        lamina::kernels::refuse("prefill mmq: quantize_f16 writes q8_1, which type %d does not read on this card", t);
     }
     const int64_t ne0 = pad512(cols);
     constexpr int B = CUDA_QUANTIZE_BLOCK_SIZE_MMQ;
@@ -358,7 +463,7 @@ void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_
         case MMQ_Q8_1_DS_LAYOUT_D4: LAMINA_QF16(MMQ_Q8_1_DS_LAYOUT_D4); break;
         case MMQ_Q8_1_DS_LAYOUT_DS4: LAMINA_QF16(MMQ_Q8_1_DS_LAYOUT_DS4); break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6: LAMINA_QF16(MMQ_Q8_1_DS_LAYOUT_D2S6); break;
-        default: std::fprintf(stderr, "prefill mmq: no q8_1 layout for type %d\n", t); std::exit(1);
+        default: lamina::kernels::refuse("prefill mmq: no q8_1 layout for type %d", t);
     }
 #undef LAMINA_QF16
     ck(cudaGetLastError(), "quantize_f16");
@@ -415,12 +520,14 @@ bool tab_takes(int t, int64_t w_rows, int64_t w_cols) {
 }
 
 size_t tab_overread(int t, int64_t w_cols) {
-    // the k loop's step (K_vram) for every tile width the launch may pick (fallback = false, the tab kernels' only)
+    // the k loop's step (K_vram) for every tile width the launch may pick (fallback = false, the tab kernels' only),
+    // at the activations' precision a launch takes on this card (the FP4 tensor cores step 512 values, q8_1 256)
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int64_t qk = type_blck(t), bpr = w_cols / qk;
+    const ggml_prec prec = prec_of(t);
     int64_t most = 0;
     for (int J = 8; J <= 128; J += 8) {
-        const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, false, cc);
+        const ggml_cuda_mmq_config c = ggml_cuda_mmq_get_config((ggml_type) t, J, false, cc, prec);
         if (c.type == GGML_TYPE_COUNT) continue;
         const int64_t bpi = c.K_vram / qk;
         most = std::max<int64_t>(most, (bpr + bpi - 1) / bpi * bpi - bpr);
@@ -442,8 +549,7 @@ __global__ void zero_after_kernel(const __grid_constant__ ZeroArgs za, int words
 void zero_after(uint8_t* const* at, int n, size_t bytes, void* stream) {
     if (n <= 0 || bytes == 0) return;
     if (n > kGatherGroupMax || bytes > 4096) {
-        std::fprintf(stderr, "prefill mmq: zero_after takes up to %d places of up to 4096 bytes\n", kGatherGroupMax);
-        std::exit(1);
+        lamina::kernels::refuse("prefill mmq: zero_after takes up to %d places of up to 4096 bytes", kGatherGroupMax);
     }
     ZeroArgs za{};
     for (int q = 0; q < n; ++q) za.at[q] = (uint32_t*) at[q];
@@ -454,23 +560,45 @@ void zero_after(uint8_t* const* at, int n, size_t bytes, void* stream) {
 
 void Context::run(const Product& p, void* stream) {
     if (p.n <= 0 || p.max_rows <= 0) return;
-    if (p.ids_rows < ids_table_rows(p.total_rows, p.max_rows)) {
-        std::fprintf(stderr,
-                     "prefill mmq: a row map of %lld entries, where its launch takes %lld (%lld rows, %lld an "
-                     "expert)\n",
-                     (long long) p.ids_rows, (long long) ids_table_rows(p.total_rows, p.max_rows),
-                     (long long) p.total_rows, (long long) p.max_rows);
-        std::exit(1);
+    if (p.ids_rows < ids_table_rows(p.total_rows)) {
+        lamina::kernels::refuse("prefill mmq: a row map of %lld entries, where its launch takes %lld (%lld rows)",
+                                (long long) p.ids_rows, (long long) ids_table_rows(p.total_rows),
+                                (long long) p.total_rows);
     }
     const ggml_type t = (ggml_type) p.type;
+    const ggml_prec prec = prec_of(p.type);
+    const int J = j_best(t, p.opt_rows > 0 ? std::min(p.opt_rows, p.max_rows) : p.max_rows,
+                         ggml_cuda_mmq_needs_fallback(p.w_rows), prec);
+    if (J <= 0) {
+        lamina::kernels::refuse("prefill mmq: no tile for %s on this card", lamina::ggml_type_name((uint32_t) t));
+    }
+    auto& ctx = *(ggml_backend_cuda_context*) ctx_;
+    const cudaStream_t s = (cudaStream_t) stream;
+    // the launch's tiles: with the bounds on the host, exactly the experts' tiles; else llama.cpp's (a tile an expert's
+    // J rows, the tiles that hold a multiple of J by that index, one more an expert), cleared first
+    int64_t ntj = (p.total_rows + J - 1) / J + p.n;
+    if (p.bounds_h) {
+        ntj = 0;
+        for (int e = 0; e < p.n; ++e) ntj += (p.bounds_h[e + 1] - p.bounds_h[e] + J - 1) / J;
+        if (ntj == 0) return;
+    }
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tiles(ctx.pool(), ntj);
+    if (p.bounds_h) {
+        tile_compact_kernel<<<1, 256, 0, s>>>(p.bounds, p.n, J, tiles.get());
+    } else {
+        ck(cudaMemsetAsync(tiles.get(), 0, (size_t) ntj * sizeof(ggml_cuda_mm_id_tile_spec), s), "tile specs");
+        tile_spec_kernel<<<(unsigned) ((p.n + 31) / 32), 32, 0, s>>>(p.bounds, p.n, J, (int) p.total_rows, tiles.get());
+    }
+    ck(cudaGetLastError(), "tile specs");
     const int64_t qk = type_blck(t), bpr = p.w_cols / qk;
+    // experts are the x channels and the tiles' own (one y channel: the rows of every expert, as llama.cpp's MoE)
     const mmq_args a = {(const char*) p.w,
                         t,
                         (const int*) p.xq,
                         p.ids,
-                        p.bounds,
+                        tiles.get(),
                         p.dst,
-                        t == GGML_TYPE_NVFP4 && native_fp4(p.type) ? p.scale : nullptr,
+                        t == GGML_TYPE_NVFP4 && prec == GGML_PREC_Q4 ? p.scale : nullptr,
                         p.w_cols,
                         p.w_rows,
                         p.total_rows,
@@ -478,7 +606,7 @@ void Context::run(const Product& p, void* stream) {
                         p.total_rows,
                         p.ld_dst,
                         p.n,
-                        p.n,
+                        1,
                         p.tab ? 0 : (int64_t) (p.expert_bytes / type_bytes(t)),
                         0,
                         0,
@@ -487,10 +615,8 @@ void Context::run(const Product& p, void* stream) {
                         0,
                         0,
                         0,
-                        p.max_rows,
-                        p.opt_rows > 0 ? std::min(p.opt_rows, p.max_rows) : p.max_rows};
-    auto& ctx = *(ggml_backend_cuda_context*) ctx_;
-    const cudaStream_t s = (cudaStream_t) stream;
+                        ntj,
+                        J};
     if (p.tab) {
 #if defined(LAMINA_MMQ_TAB)
         mmq_x_tab tab{};
@@ -500,36 +626,10 @@ void Context::run(const Product& p, void* stream) {
             return;
         }
 #endif
-        std::fprintf(stderr, "prefill mmq: no pointer-table MMQ for %s [%lld, %lld] (%d experts)\n", type_str(t),
-                     (long long) p.w_rows, (long long) p.w_cols, p.n);
-        std::exit(1);
+        lamina::kernels::refuse("prefill mmq: no pointer-table MMQ for %s [%lld, %lld] (%d experts)",
+                                lamina::ggml_type_name((uint32_t) t), (long long) p.w_rows, (long long) p.w_cols, p.n);
     }
-    switch (t) {
-        case GGML_TYPE_Q2_0: mul_mat_q_case<GGML_TYPE_Q2_0>(ctx, a, s); break;
-        case GGML_TYPE_IQ2_XXS: mul_mat_q_case<GGML_TYPE_IQ2_XXS>(ctx, a, s); break;
-        case GGML_TYPE_IQ2_XS: mul_mat_q_case<GGML_TYPE_IQ2_XS>(ctx, a, s); break;
-        case GGML_TYPE_IQ2_S: mul_mat_q_case<GGML_TYPE_IQ2_S>(ctx, a, s); break;
-        case GGML_TYPE_IQ3_XXS: mul_mat_q_case<GGML_TYPE_IQ3_XXS>(ctx, a, s); break;
-        case GGML_TYPE_IQ3_S: mul_mat_q_case<GGML_TYPE_IQ3_S>(ctx, a, s); break;
-        case GGML_TYPE_IQ4_NL: mul_mat_q_case<GGML_TYPE_IQ4_NL>(ctx, a, s); break;
-        case GGML_TYPE_IQ4_XS: mul_mat_q_case<GGML_TYPE_IQ4_XS>(ctx, a, s); break;
-        case GGML_TYPE_Q8_0: mul_mat_q_case<GGML_TYPE_Q8_0>(ctx, a, s); break;
-        case GGML_TYPE_IQ1_S: mul_mat_q_case<GGML_TYPE_IQ1_S>(ctx, a, s); break;
-        case GGML_TYPE_Q3_K: mul_mat_q_case<GGML_TYPE_Q3_K>(ctx, a, s); break;
-        case GGML_TYPE_Q4_K: mul_mat_q_case<GGML_TYPE_Q4_K>(ctx, a, s); break;
-        case GGML_TYPE_Q5_K: mul_mat_q_case<GGML_TYPE_Q5_K>(ctx, a, s); break;
-        case GGML_TYPE_Q6_K: mul_mat_q_case<GGML_TYPE_Q6_K>(ctx, a, s); break;
-        case GGML_TYPE_Q5_0: mul_mat_q_case<GGML_TYPE_Q5_0>(ctx, a, s); break;
-        case GGML_TYPE_Q5_1: mul_mat_q_case<GGML_TYPE_Q5_1>(ctx, a, s); break;
-        case GGML_TYPE_MXFP4: mul_mat_q_case<GGML_TYPE_MXFP4>(ctx, a, s); break;
-        case GGML_TYPE_NVFP4: mul_mat_q_case<GGML_TYPE_NVFP4>(ctx, a, s); break;
-#if defined(LAMINA_MMQ_TQP)
-        case GGML_TYPE_TQP5: mul_mat_q_case<GGML_TYPE_TQP5>(ctx, a, s); break;
-        case GGML_TYPE_TQP6: mul_mat_q_case<GGML_TYPE_TQP6>(ctx, a, s); break;
-        case GGML_TYPE_TQP7: mul_mat_q_case<GGML_TYPE_TQP7>(ctx, a, s); break;
-#endif
-        default: std::fprintf(stderr, "prefill mmq: type %d is not covered\n", (int) t); std::exit(1);
-    }
+    run_type(ctx, t, a, prec, s);
     ck(cudaGetLastError(), "mul_mat_q");
 }
 
@@ -538,37 +638,40 @@ void Context::run_dense(const void* w, int type, int64_t rows, int64_t cols, con
     if (T <= 0) return;
     const ggml_type t = (ggml_type) type;
     if (native_fp4(type)) {
-        std::fprintf(stderr, "prefill mmq: a dense product of a type the FP4 tensor cores take is not built\n");
-        std::exit(1);
+        lamina::kernels::refuse("prefill mmq: a dense product of a type the FP4 tensor cores take is not built");
+    }
+    const int J = j_best(t, T, ggml_cuda_mmq_needs_fallback(rows), GGML_PREC_Q8);
+    if (J <= 0) {
+        lamina::kernels::refuse("prefill mmq: no tile for %s on this card", lamina::ggml_type_name((uint32_t) t));
     }
     const int64_t bpr = cols / ggml_blck_size(t);
     const int64_t s12 = T * pad512(cols) * (int64_t) sizeof(block_q8_1) / (QK8_1 * (int64_t) sizeof(int));
-    const mmq_args a = {
-        (const char*) w, t,   (const int*) xq, nullptr, nullptr, dst, nullptr, cols, rows, T, bpr, T, ld_dst, 1, 1,
-        rows * bpr,      s12, T * ld_dst,      1,       1,       0,   0,       0,    T,    T};
-    auto& ctx = *(ggml_backend_cuda_context*) ctx_;
-    const cudaStream_t s = (cudaStream_t) stream;
-    switch (t) {
-        case GGML_TYPE_Q2_0: mul_mat_q_case<GGML_TYPE_Q2_0>(ctx, a, s); break;
-        case GGML_TYPE_IQ2_XXS: mul_mat_q_case<GGML_TYPE_IQ2_XXS>(ctx, a, s); break;
-        case GGML_TYPE_IQ2_XS: mul_mat_q_case<GGML_TYPE_IQ2_XS>(ctx, a, s); break;
-        case GGML_TYPE_IQ2_S: mul_mat_q_case<GGML_TYPE_IQ2_S>(ctx, a, s); break;
-        case GGML_TYPE_IQ3_XXS: mul_mat_q_case<GGML_TYPE_IQ3_XXS>(ctx, a, s); break;
-        case GGML_TYPE_IQ3_S: mul_mat_q_case<GGML_TYPE_IQ3_S>(ctx, a, s); break;
-        case GGML_TYPE_IQ4_NL: mul_mat_q_case<GGML_TYPE_IQ4_NL>(ctx, a, s); break;
-        case GGML_TYPE_IQ4_XS: mul_mat_q_case<GGML_TYPE_IQ4_XS>(ctx, a, s); break;
-        case GGML_TYPE_Q8_0: mul_mat_q_case<GGML_TYPE_Q8_0>(ctx, a, s); break;
-        case GGML_TYPE_IQ1_S: mul_mat_q_case<GGML_TYPE_IQ1_S>(ctx, a, s); break;
-        case GGML_TYPE_Q3_K: mul_mat_q_case<GGML_TYPE_Q3_K>(ctx, a, s); break;
-        case GGML_TYPE_Q4_K: mul_mat_q_case<GGML_TYPE_Q4_K>(ctx, a, s); break;
-        case GGML_TYPE_Q5_K: mul_mat_q_case<GGML_TYPE_Q5_K>(ctx, a, s); break;
-        case GGML_TYPE_Q6_K: mul_mat_q_case<GGML_TYPE_Q6_K>(ctx, a, s); break;
-        case GGML_TYPE_Q5_0: mul_mat_q_case<GGML_TYPE_Q5_0>(ctx, a, s); break;
-        case GGML_TYPE_Q5_1: mul_mat_q_case<GGML_TYPE_Q5_1>(ctx, a, s); break;
-        case GGML_TYPE_MXFP4: mul_mat_q_case<GGML_TYPE_MXFP4>(ctx, a, s); break;
-        case GGML_TYPE_NVFP4: mul_mat_q_case<GGML_TYPE_NVFP4>(ctx, a, s); break;
-        default: std::fprintf(stderr, "prefill mmq: type %d is not covered\n", (int) t); std::exit(1);
-    }
+    const mmq_args a = {(const char*) w,
+                        t,
+                        (const int*) xq,
+                        nullptr,
+                        nullptr,
+                        dst,
+                        nullptr,
+                        cols,
+                        rows,
+                        T,
+                        bpr,
+                        T,
+                        ld_dst,
+                        1,
+                        1,
+                        rows * bpr,
+                        s12,
+                        T * ld_dst,
+                        1,
+                        1,
+                        0,
+                        0,
+                        0,
+                        (T + J - 1) / J,
+                        J};
+    run_type(*(ggml_backend_cuda_context*) ctx_, t, a, GGML_PREC_Q8, (cudaStream_t) stream);
     ck(cudaGetLastError(), "mul_mat_q (dense)");
 }
 
@@ -622,29 +725,29 @@ void swiglu_quantize(const float* gu, void* xq, int t, int64_t rows, int64_t n_f
                      const float* signs) {
     if (rows <= 0) return;
     if (n_ff % 4 != 0 || native_fp4(t)) {
-        std::fprintf(stderr,
-                     "prefill mmq: swiglu_quantize needs a multiple of 4 values a row (%lld) and q8_1's type (%d)\n",
-                     (long long) n_ff, t);
-        std::exit(1);
+        lamina::kernels::refuse(
+            "prefill mmq: swiglu_quantize needs a multiple of 4 values a row (%lld) and q8_1's type (%d)",
+            (long long) n_ff, t);
     }
     const int64_t ne0 = pad512(n_ff);
     constexpr int B = CUDA_QUANTIZE_BLOCK_SIZE_MMQ;
     const dim3 grid((unsigned) rows, (unsigned) ((ne0 + 4 * B - 1) / (4 * B)));
     const cudaStream_t s = (cudaStream_t) stream;
     const float scale = 1.0f / sqrtf((float) lamina::kernels::cpu::kHadamardBlock);
+#define LAMINA_SWQ_AS(L, IL, ROT)                                                                                      \
+    swiglu_quantize_mmq_q8_1<L, IL, ROT><<<grid, B, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, signs, scale)
 #define LAMINA_SWQ(L)                                                                                                  \
-    (signs != nullptr                                                                                                  \
-         ? swiglu_quantize_mmq_q8_1<L, false, true><<<grid, B, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, signs, scale)    \
-     : interleaved                                                                                                     \
-         ? swiglu_quantize_mmq_q8_1<L, true, false><<<grid, B, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, nullptr, 1.0f)   \
-         : swiglu_quantize_mmq_q8_1<L, false, false><<<grid, B, 0, s>>>(gu, xq, n_ff, ne0, (int) rows, nullptr, 1.0f))
+    (signs != nullptr ? (interleaved ? LAMINA_SWQ_AS(L, true, true) : LAMINA_SWQ_AS(L, false, true))                   \
+     : interleaved    ? LAMINA_SWQ_AS(L, true, false)                                                                  \
+                      : LAMINA_SWQ_AS(L, false, false))
     switch (mmq_get_q8_1_ds_layout((ggml_type) t)) {
         case MMQ_Q8_1_DS_LAYOUT_D4: LAMINA_SWQ(MMQ_Q8_1_DS_LAYOUT_D4); break;
         case MMQ_Q8_1_DS_LAYOUT_DS4: LAMINA_SWQ(MMQ_Q8_1_DS_LAYOUT_DS4); break;
         case MMQ_Q8_1_DS_LAYOUT_D2S6: LAMINA_SWQ(MMQ_Q8_1_DS_LAYOUT_D2S6); break;
-        default: std::fprintf(stderr, "prefill mmq: no q8_1 layout for type %d\n", t); std::exit(1);
+        default: lamina::kernels::refuse("prefill mmq: no q8_1 layout for type %d", t);
     }
 #undef LAMINA_SWQ
+#undef LAMINA_SWQ_AS
     ck(cudaGetLastError(), "swiglu_quantize");
 }
 

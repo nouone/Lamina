@@ -1,14 +1,50 @@
 // src/core/safetensors.cpp - a safetensors file's header and tensors
 #include "lamina/core/safetensors.hpp"
-#include "lamina/kernels/bf16_bits.hpp"
+#include "lamina/artifact/dequant.hpp"
 
 #include <nlohmann/json.hpp>
 
-#include <cstring>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
+#include <string>
+#include <system_error>
 
 namespace lamina {
+
+namespace {
+
+/// A dtype's bytes a value, 0 for one of no whole byte or not known (its size then is not checked)
+uint64_t dtype_bytes(const std::string& d) {
+    static const struct {
+        const char* name;
+        uint64_t bytes;
+    } kinds[] = {{"BOOL", 1}, {"U8", 1},  {"I8", 1},  {"F8_E4M3", 1}, {"F8_E5M2", 1}, {"F8_E8M0", 1},
+                 {"I16", 2},  {"U16", 2}, {"F16", 2}, {"BF16", 2},    {"I32", 4},     {"U32", 4},
+                 {"F32", 4},  {"I64", 8}, {"U64", 8}, {"F64", 8}};
+    for (const auto& k : kinds)
+        if (d == k.name) return k.bytes;
+    return 0;
+}
+
+/// Why a tensor's header does not hold together within `room` bytes of data, "" when it does: its span inside them,
+/// its shape's bytes those of its span
+std::string span_problem(const SafeTensors::Tensor& e, uint64_t room) {
+    if (e.end < e.begin) return "its data ends before it begins";
+    if (e.end > room) return "its data lies past the file's end (a download cut short?)";
+    uint64_t count = 1;
+    for (const int64_t d : e.shape) {
+        if (d < 0) return "a negative dimension";
+        if (d != 0 && count > UINT64_MAX / (uint64_t) d) return "a shape past any size";
+        count *= (uint64_t) d;
+    }
+    const uint64_t width = dtype_bytes(e.dtype);
+    if (width != 0 && (count > UINT64_MAX / width || count * width != e.end - e.begin))
+        return "its shape's " + e.dtype + " values are not its " + std::to_string(e.end - e.begin) + " bytes";
+    return {};
+}
+
+}   // namespace
 
 bool SafeTensors::open(const std::string& path, std::string& err) {
     entries_.clear();
@@ -30,6 +66,10 @@ bool SafeTensors::open(const std::string& path, std::string& err) {
         err = path + ": its header is not a JSON object";
         return false;
     }
+    std::error_code ec;
+    const uint64_t size = std::filesystem::file_size(std::filesystem::path(path), ec);
+    data_ = 8 + n;
+    const uint64_t room = !ec && size > data_ ? size - data_ : 0;   // the data's bytes
     try {
         for (const auto& [name, t] : head.items()) {
             if (name == "__metadata__") continue;
@@ -38,17 +78,18 @@ bool SafeTensors::open(const std::string& path, std::string& err) {
             e.shape = t.at("shape").get<std::vector<int64_t>>();
             e.begin = t.at("data_offsets").at(0).get<uint64_t>();
             e.end = t.at("data_offsets").at(1).get<uint64_t>();
-            if (e.end < e.begin) {
-                err = path + ": " + name + "'s data ends before it begins";
+            if (const std::string why = span_problem(e, room); !why.empty()) {
+                err = path + ": " + name + ": " + why;
+                entries_.clear();
                 return false;
             }
             entries_.emplace(name, std::move(e));
         }
     } catch (const std::exception& e) {
         err = path + ": " + e.what();
+        entries_.clear();
         return false;
     }
-    data_ = 8 + n;
     return true;
 }
 
@@ -75,12 +116,7 @@ bool SafeTensors::read(const std::string& name, std::vector<float>& out, std::ve
     std::vector<uint8_t> raw;
     if (width == 0 || e->end - e->begin != count * width || !bytes(name, raw)) return false;
     out.resize((size_t) count);
-    if (width == 4) {
-        std::memcpy(out.data(), raw.data(), raw.size());
-    } else {
-        for (size_t i = 0; i < out.size(); ++i)
-            out[i] = lamina::kernels::f32_from_bf16((uint16_t) (raw[2 * i] | (raw[2 * i + 1] << 8)));
-    }
+    lamina::widen_floats(width == 4 ? GgmlType::F32 : GgmlType::BF16, raw.data(), out.size(), out.data());
     shape = e->shape;
     return true;
 }

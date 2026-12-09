@@ -19,14 +19,19 @@
 //      taken back or lending) and on several (the session that holds the conversation; a new one in the session
 //      that holds nothing, else the one with the smallest conversation, of equal ones the one used longest ago; a
 //      sibling's start copied from a session, also one that decodes; never a session that decodes; the same request
-//      again beside the first);
+//      again beside the first; the busy mask's last bit, and a cache of more sessions than its bits refused);
 //   7. the disk tier: files take neither RAM nor slots, the RAM's evictions and shed() take conversations in RAM
 //      only, one readmitted in a file keeps its use and is not counted gone, and make_disk_room() evicts the least
-//      recently used files within its limit, never a lender's, nothing for a file that would not fit even so.
+//      recently used files within its limit, never a lender's, nothing for a file that would not fit even so;
+//   8. copies an engine holds in part on its device (copy_in_ram): the budget counts their bytes, the RAM what they
+//      hold there (an eviction for the RAM's sake credited with that alone), and shed() takes the copies whole in
+//      RAM first.
 #include "lamina/core/conversation_cache.hpp"
+#include "lamina/core/prompt_cache.hpp"
 
 #include <cstdint>
 #include <cstdio>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -60,6 +65,18 @@ Seq conv(int64_t cells, std::vector<int64_t> pos) {
 }
 
 std::vector<int64_t> prompt(int64_t cells) { return std::vector<int64_t>((size_t) cells, 7); }
+
+/// A cache of `sessions` whose engine holds nothing (its sessions' count alone is checked)
+struct Bare final : lamina::core::SequenceCache {
+    explicit Bare(int sessions) : SequenceCache(1, kCkpt, 0, 0, 0, sessions) {}
+
+protected:
+    bool state_save(int64_t, void*, bool) override { return false; }
+    bool state_load(int64_t, const void*) override { return false; }
+    void state_zero() override {}
+    uint64_t kv_bytes(int64_t) const override { return 0; }
+    bool kv_copy(int64_t, int64_t, uint8_t*, bool) override { return false; }
+};
 
 }   // namespace
 
@@ -374,6 +391,25 @@ int main() {
         // a session's conversation against a parked one with the same start: the session's goes first
         st = choose_start(gap, 0, parked, sibling, {}, 0, false);
         check(st.kind == Start::kBorrowSession && st.from == 0, "of equal starts a session's lends before the park's");
+
+        // the busy mask's last bit: kMaxSessions sessions, the last one holding nothing
+        std::vector<Seq> many((size_t) lamina::core::kMaxSessions);
+        for (int s = 0; s + 1 < lamina::core::kMaxSessions; ++s) many[(size_t) s] = talk(1000 + s, (uint64_t) s + 1);
+        const int last = lamina::core::kMaxSessions - 1;
+        st = choose_start(many, 0, none, stranger, {}, 0, false);
+        check(st.kind == Start::kFresh && st.session == last, "the last of kMaxSessions sessions, empty: taken");
+        st = choose_start(many, 1ull << last, none, stranger, {}, 0, false);
+        check(st.kind == Start::kFresh && st.session == 0, "... and passed over while it decodes");
+        auto refused = [](int sessions) {
+            try {
+                const Bare c(sessions);
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            return false;
+        };
+        check(!refused(lamina::core::kMaxSessions) && refused(lamina::core::kMaxSessions + 1),
+              "a cache of as many sessions as its busy mask holds, not one more");
     }
     {                                                                                // 7. the disk tier
         auto filed = [](int64_t cells, std::vector<int64_t> pos, uint64_t bytes) {   // parked in a file of `bytes`
@@ -446,6 +482,38 @@ int main() {
         park.park(std::move(replacement));
         check(released == 1 && park.size() == 2 && park.bytes() == 22200,
               "a newer snapshot replaces a chat's old RAM allocation");
+    }
+    {   // 8. copies held in part on a device
+        std::vector<Seq> evicted;
+        // the least recently used first: 10,100 bytes, its copy on the device (its chain's 100 in RAM), then 20,100
+        // whole in RAM
+        auto lot = [](uint64_t budget) {
+            ConversationCache c(budget, 0, 0, kCkpt);
+            c.park(conv(1000, {1000}));
+            c.park(conv(2000, {2000}));
+            c.copy_in_ram = [](const Seq& s) { return s.kv_cells == 1000 ? uint64_t(0) : s.kv_bytes; };
+            return c;
+        };
+        const ConversationCache seen = lot(1u << 30);
+        check(seen.bytes() == 30200 && seen.ram() == 20200 && !seen.in_ram(seen.entries()[0]) &&
+                  seen.in_ram(seen.entries()[1]),
+              "8. the budget counts a copy's bytes, the RAM what it holds there");
+        ConversationCache tight = lot(1u << 30);
+        check(tight.make_room(15000, evicted, 6000) && evicted.size() == 2 && tight.size() == 0,
+              "one the spare RAM does not hold: the copy on the device gives its chain's RAM back alone, the next "
+              "goes too");
+        ConversationCache budget = lot(31000);
+        evicted.clear();
+        check(budget.make_room(5000, evicted) && evicted.size() == 1 && evicted[0].kv_cells == 1000,
+              "the budget counts it whole: its eviction makes the room");
+        ConversationCache shed = lot(1u << 30);
+        evicted.clear();
+        check(shed.shed(-5000, evicted) == 1 && evicted[0].kv_cells == 2000 && shed.size() == 1,
+              "shed() takes the copy whole in RAM first, which covers the deficit");
+        ConversationCache both = lot(1u << 30);
+        evicted.clear();
+        check(both.shed(-20150, evicted) == 2 && evicted[0].kv_cells == 2000 && evicted[1].kv_cells == 1000,
+              "then the others, each credited with what it holds in RAM");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

@@ -69,6 +69,19 @@ template <class V, class T> void own(std::vector<V> Owned::* list, T v) {
     std::lock_guard<std::mutex> lk(g_owned->mu);
     (g_owned->*list).push_back((V) v);
 }
+/// The running run's `list` (Owned::dev, Owned::pinned): its length (0 outside a run), and its entries past the
+/// first `from`, what was recorded since it was that long (the run's other threads record nothing meanwhile)
+inline size_t owned_count(std::vector<void*> Owned::* list) {
+    if (g_owned == nullptr) return 0;
+    std::lock_guard<std::mutex> lk(g_owned->mu);
+    return (g_owned->*list).size();
+}
+inline std::vector<void*> owned_since(std::vector<void*> Owned::* list, size_t from) {
+    if (g_owned == nullptr) return {};
+    std::lock_guard<std::mutex> lk(g_owned->mu);
+    const std::vector<void*>& l = g_owned->*list;
+    return {l.begin() + (std::ptrdiff_t) std::min(from, l.size()), l.end()};
+}
 /// `v` out of it again (the caller frees it now)
 template <class V, class T> void disown(std::vector<V> Owned::* list, T v) {
     if (g_owned == nullptr) return;
@@ -102,7 +115,8 @@ inline cudaError_t hfree(void* p) {
 
 // What the run cannot go on without (LAMINA_CK ends it where it is refused): `n` T's, 256 bytes at least, of device
 // memory, and of pinned host memory every GPU may copy from (portable); zeroed where the name says so (pages given back
-// and taken again are not).
+// and taken again are not), dzero's zeros landed when it returns (cudaMemset's default stream, which the engine's
+// non-blocking streams do not wait for).
 template <class T> T* dalloc(size_t n) {
     void* p = nullptr;
     LAMINA_CK(cudaMalloc(&p, std::max<size_t>(n * sizeof(T), 256)));
@@ -112,6 +126,7 @@ template <class T> T* dalloc(size_t n) {
 template <class T> T* dzero(size_t n) {
     T* p = dalloc<T>(n);
     LAMINA_CK(cudaMemset(p, 0, std::max<size_t>(n * sizeof(T), 256)));
+    LAMINA_CK(cudaStreamSynchronize(nullptr));
     return p;
 }
 template <class T> T* halloc(size_t n) {
@@ -165,9 +180,42 @@ inline cudaGraphExec_t graph_new(cudaGraph_t graph) {
 inline cudaGraphExec_t graph_end(cudaStream_t s) {
     cudaGraph_t graph = nullptr;
     LAMINA_CK(cudaStreamEndCapture(s, &graph));
-    const cudaGraphExec_t x = graph_new(graph);
-    LAMINA_CK(cudaGraphDestroy(graph));
-    return x;
+    struct Drop {   // the captured graph destroyed once instantiated, or past a refused instantiation's Fatal
+        cudaGraph_t g;
+        ~Drop() {
+            if (!cuda_faulted()) (void) cudaGraphDestroy(g);
+        }
+    } drop{graph};
+    return graph_new(graph);
+}
+/// The capture `s` holds open, if any, ended and its graph destroyed, the thread's error cleared: what a recording that
+/// throws leaves behind.  A thread capturing is refused the calls that free (cudaFree, cudaFreeHost) and sync, and the
+/// run's objects make them as they unwind (Inkling 2's engine its cards' memory), before the run's end destroys the
+/// stream.  (A lost context gets no call.)
+inline void capture_abandon(cudaStream_t s) {
+    if (cuda_faulted()) return;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) {
+        cudaGraph_t g = nullptr;
+        if (cudaStreamEndCapture(s, &g) == cudaSuccess && g != nullptr) (void) cudaGraphDestroy(g);
+    }
+    (void) cudaGetLastError();
+}
+/// A capture on `s` begun, thread-local: the calls a capture refuses (cudaMalloc, cudaFree, syncs) are refused to this
+/// thread alone.  (The global mode refuses them to every thread of the process: another thread's cudaMalloc fails, and
+/// the capture is invalidated with it.)
+inline void capture_begin(cudaStream_t s) { LAMINA_CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal)); }
+/// `record()`'s work on `s` captured (capture_begin) and instantiated (graph_end); an exception out of it ends the
+/// capture first (capture_abandon) and goes on
+template <class Record> cudaGraphExec_t graph_capture(cudaStream_t s, Record&& record) {
+    capture_begin(s);
+    try {
+        record();
+    } catch (...) {
+        capture_abandon(s);
+        throw;
+    }
+    return graph_end(s);
 }
 /// A graph the pointers it was captured on no longer hold for, freed now (or once a launch of it is through)
 inline void graph_drop(cudaGraphExec_t g) {

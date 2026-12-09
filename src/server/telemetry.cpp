@@ -6,6 +6,7 @@
 // IOCTL_DISK_PERFORMANCE on each PhysicalDriveN; on Linux /proc/stat, /proc/meminfo, /proc/diskstats (the whole disks
 // /sys/block lists) and the CPU topology in /sys. Python's arithmetic is kept where it shows in the figures: round()
 // (correctly rounded), sum() of floats (Python 3.12's compensated sum), time.time().
+#include "lamina/platform/nvml.hpp"
 #include "lamina/platform/units.hpp"
 
 #include "telemetry.hpp"
@@ -43,7 +44,6 @@
 #include <psapi.h>
 #include <winioctl.h>
 #else
-#include <dlfcn.h>
 #include <unistd.h>
 #endif
 
@@ -132,16 +132,6 @@ std::string utf8_of(std::wstring_view w) {
     return out;
 }
 
-/// os.path's full path (GetFullPathNameW)
-std::wstring full_path(const std::wstring& p) {
-    const DWORD n = GetFullPathNameW(p.c_str(), 0, nullptr, nullptr);
-    if (!n) return p;
-    std::wstring out(n, L'\0');
-    const DWORD got = GetFullPathNameW(p.c_str(), n, out.data(), nullptr);
-    if (!got || got >= n) return p;
-    out.resize(got);
-    return out;
-}
 #endif
 
 // ---------------------------------------------------------------------------------------------- NVML
@@ -151,7 +141,6 @@ struct NvmlUtilization {
 struct NvmlMemory {
     unsigned long long total, free, used;
 };
-using NvmlInitFn = int (*)();
 using NvmlHandleFn = int (*)(unsigned, void**);
 using NvmlNameFn = int (*)(void*, char*, unsigned);
 using NvmlUtilizationFn = int (*)(void*, NvmlUtilization*);
@@ -160,9 +149,7 @@ using NvmlUintFn = int (*)(void*, unsigned*);
 using NvmlUintOfFn = int (*)(void*, unsigned, unsigned*);   // of a sensor or a counter
 
 struct Nvml {
-    void* lib = nullptr;
-    bool ready = false;   // nvmlInit succeeded
-    NvmlInitFn init = nullptr;
+    bool ready = false;   // NVML initialized, the entry points read
     NvmlHandleFn handle = nullptr;
     NvmlNameFn name = nullptr;
     NvmlUtilizationFn utilization = nullptr;
@@ -171,31 +158,8 @@ struct Nvml {
     NvmlUintFn power = nullptr, power_limit = nullptr, pcie_gen = nullptr, pcie_gen_max = nullptr, pcie_width = nullptr;
 };
 
-void* nvml_open() {
-#ifdef _WIN32
-    // ctypes.CDLL's search for a bare name (the program's folder, System32 and AddDllDirectory's, not PATH), then the
-    // driver's NVSMI folder by its full path
-    if (HMODULE h = LoadLibraryExW(L"nvml.dll", nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)) return h;
-    std::wstring dir = env_w(L"ProgramFiles").value_or(L"C:\\Program Files");
-    if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
-    const std::wstring path = full_path(dir + L"NVIDIA Corporation\\NVSMI\\nvml.dll");
-    return LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
-#else
-    for (const char* n : {"libnvidia-ml.so.1", "libnvidia-ml.so"})
-        if (void* h = dlopen(n, RTLD_NOW | RTLD_LOCAL)) return h;
-    return nullptr;
-#endif
-}
-
-template <class F> F nvml_fn(void* lib, const char* name, const char* fallback = nullptr) {
-#ifdef _WIN32
-    auto find = [lib](const char* n) { return reinterpret_cast<void*>(GetProcAddress(static_cast<HMODULE>(lib), n)); };
-#else
-    auto find = [lib](const char* n) { return dlsym(lib, n); };
-#endif
-    void* p = find(name);
-    if (!p && fallback) p = find(fallback);
-    return reinterpret_cast<F>(p);
+template <class F> F nvml_fn(const char* name, const char* fallback = nullptr) {
+    return reinterpret_cast<F>(platform::nvml_symbol(name, fallback));
 }
 
 std::mutex& nvml_mu() {
@@ -208,30 +172,23 @@ Nvml& nvml_state() {
     return n;
 }
 
-/// NVML loaded and initialized. Each Python reader loads the library and calls nvmlInit: a failure is tried again by
-/// the next reader; once it succeeds NVML stays initialized for the life of the process.
+/// NVML initialized (platform::nvml_ready: a failure is tried again by the next reader) and its entry points read
 const Nvml& nvml() {
     std::lock_guard<std::mutex> lk(nvml_mu());
     Nvml& n = nvml_state();
-    if (n.ready) return n;
-    if (!n.lib) {
-        n.lib = nvml_open();
-        if (n.lib) {
-            n.init = nvml_fn<NvmlInitFn>(n.lib, "nvmlInit_v2", "nvmlInit");
-            n.handle = nvml_fn<NvmlHandleFn>(n.lib, "nvmlDeviceGetHandleByIndex_v2", "nvmlDeviceGetHandleByIndex");
-            n.name = nvml_fn<NvmlNameFn>(n.lib, "nvmlDeviceGetName");
-            n.utilization = nvml_fn<NvmlUtilizationFn>(n.lib, "nvmlDeviceGetUtilizationRates");
-            n.memory = nvml_fn<NvmlMemoryFn>(n.lib, "nvmlDeviceGetMemoryInfo");
-            n.temperature = nvml_fn<NvmlUintOfFn>(n.lib, "nvmlDeviceGetTemperature");
-            n.power = nvml_fn<NvmlUintFn>(n.lib, "nvmlDeviceGetPowerUsage");
-            n.power_limit = nvml_fn<NvmlUintFn>(n.lib, "nvmlDeviceGetEnforcedPowerLimit");
-            n.pcie_gen = nvml_fn<NvmlUintFn>(n.lib, "nvmlDeviceGetCurrPcieLinkGeneration");
-            n.pcie_gen_max = nvml_fn<NvmlUintFn>(n.lib, "nvmlDeviceGetMaxPcieLinkGeneration");
-            n.pcie_width = nvml_fn<NvmlUintFn>(n.lib, "nvmlDeviceGetCurrPcieLinkWidth");
-            n.pcie_throughput = nvml_fn<NvmlUintOfFn>(n.lib, "nvmlDeviceGetPcieThroughput");
-        }
-    }
-    n.ready = n.lib && n.init && n.init() == 0;
+    if (n.ready || !platform::nvml_ready()) return n;
+    n.handle = nvml_fn<NvmlHandleFn>("nvmlDeviceGetHandleByIndex_v2", "nvmlDeviceGetHandleByIndex");
+    n.name = nvml_fn<NvmlNameFn>("nvmlDeviceGetName");
+    n.utilization = nvml_fn<NvmlUtilizationFn>("nvmlDeviceGetUtilizationRates");
+    n.memory = nvml_fn<NvmlMemoryFn>("nvmlDeviceGetMemoryInfo");
+    n.temperature = nvml_fn<NvmlUintOfFn>("nvmlDeviceGetTemperature");
+    n.power = nvml_fn<NvmlUintFn>("nvmlDeviceGetPowerUsage");
+    n.power_limit = nvml_fn<NvmlUintFn>("nvmlDeviceGetEnforcedPowerLimit");
+    n.pcie_gen = nvml_fn<NvmlUintFn>("nvmlDeviceGetCurrPcieLinkGeneration");
+    n.pcie_gen_max = nvml_fn<NvmlUintFn>("nvmlDeviceGetMaxPcieLinkGeneration");
+    n.pcie_width = nvml_fn<NvmlUintFn>("nvmlDeviceGetCurrPcieLinkWidth");
+    n.pcie_throughput = nvml_fn<NvmlUintOfFn>("nvmlDeviceGetPcieThroughput");
+    n.ready = true;
     return n;
 }
 

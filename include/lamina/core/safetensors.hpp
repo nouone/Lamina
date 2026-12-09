@@ -18,6 +18,8 @@ public:
         std::vector<int64_t> shape;   // outermost first
         uint64_t begin = 0, end = 0;
     };
+    /// The header read; false with `err` for a file whose header does not hold together: a tensor whose data lies
+    /// past the file's end (a cut download) or whose shape is not its span's bytes (where its dtype's size is known)
     bool open(const std::string& path, std::string& err);
     const Tensor* find(const std::string& name) const;
     const std::map<std::string, Tensor>& tensors() const { return entries_; }

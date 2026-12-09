@@ -1,8 +1,10 @@
 // src/program/main.cpp - the `lamina-engine` binary: the engine on the command line, --serve on stdin and stdout.
+#include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/program/engine.hpp"
 
 #include <cstdio>
+#include <exception>
 #include <string_view>
 
 int main(int argc, char** argv) {
@@ -20,5 +22,10 @@ int main(int argc, char** argv) {
             return 0;
         }
     }
-    return lamina::program::run(argc, argv);
+    try {
+        return lamina::program::run(argc, argv);
+    } catch (const std::exception& e) {   // an error the engine threw (a kernel's among them), said here
+        std::fprintf(stderr, "lamina-engine: %s\n", e.what());
+        return lamina::core::failed_call_code();
+    }
 }

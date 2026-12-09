@@ -44,8 +44,11 @@ struct DraftPassStep {
     float w0, w1;   ///< its spread: exp(w0 + w1 log T)
 };
 
+/// A table's chain steps: a later step takes its last's
+inline constexpr int kDraftPassSteps = 3;
+
 /// Chain steps 1-3; a later step takes the third's.
-inline constexpr DraftPassStep kDraftPass[3] = {
+inline constexpr DraftPassStep kDraftPass[kDraftPassSteps] = {
     {0.3594f, 0.7245f, -1.2214f, 1.4505f, 0.4971f, 0.3190f, 0.1695f, -0.4200f},
     {0.1142f, 0.7233f, -1.0117f, 1.7660f, 0.5228f, 0.4303f, 0.4723f, -0.4992f},
     {0.0171f, 0.7109f, -0.8102f, 1.9189f, 0.5340f, 0.5118f, 0.6039f, -0.5236f},
@@ -62,7 +65,7 @@ LAMINA_DRAFT_PASS_HD inline float sigmoid(float x) { return 1.0f / (1.0f + expf(
 /// spread.
 LAMINA_DRAFT_PASS_HD inline void terms(const DraftPassStep* table, int step, float q, float temperature, float& same,
                                        float& edge, float& spread) {
-    const DraftPassStep& k = table[step < 0 ? 0 : step > 2 ? 2 : step];
+    const DraftPassStep& k = table[step < 0 ? 0 : step >= kDraftPassSteps ? kDraftPassSteps - 1 : step];
     // (below the fitted temperatures the interval's edge runs away from every number, as it should: toward 0 the
     // chance is the same token's alone)
     const float it = 1.0f / clamp(temperature, 0.05f, 2.0f);
@@ -87,18 +90,23 @@ inline float draft_pass_chance(int step, float q, float u, float temperature) {
     return draft_pass_chance(kDraftPass, step, q, u, temperature);
 }
 
-/// The floor `min_p` (a probability under the draft layer) as a chance: what a draft of that probability has under
-/// an average number, the mean of draft_pass_chance over u.  0 keeps every draft, above 1 none.
-inline float draft_pass_floor(int step, float min_p, float temperature) {
+/// The floor `min_p` (a probability under the draft layer whose constants are `table`) as a chance: what a draft of
+/// that probability has under an average number, the mean of draft_pass_chance over u.  0 keeps every draft, above 1
+/// none.
+inline float draft_pass_floor(const DraftPassStep* table, int step, float min_p, float temperature) {
     if (!(min_p > 0.0f)) return 0.0f;
     if (min_p > 1.0f) return 2.0f;
     float same, edge, spread;
-    draft_pass_detail::terms(kDraftPass, step, min_p, temperature, same, edge, spread);
+    draft_pass_detail::terms(table, step, min_p, temperature, same, edge, spread);
     constexpr int kPoints = 64;   // the midpoint rule over u: the integrand is smooth and bounded
     float sum = 0.0f;
     for (int i = 0; i < kPoints; ++i)
         sum += draft_pass_detail::sigmoid((edge - draft_pass_detail::logit(((float) i + 0.5f) / kPoints)) / spread);
     return same * sum / kPoints;
+}
+/// ... the distilled draft layer's (kDraftPass)
+inline float draft_pass_floor(int step, float min_p, float temperature) {
+    return draft_pass_floor(kDraftPass, step, min_p, temperature);
 }
 
 }   // namespace lamina::core

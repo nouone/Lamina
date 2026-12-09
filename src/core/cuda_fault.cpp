@@ -1,5 +1,7 @@
 #include "lamina/core/cuda_fault.hpp"
 
+#include "lamina/core/cuda_host.hpp"
+
 #include <cuda.h>
 #include <cuda_runtime.h>
 
@@ -18,19 +20,8 @@ std::atomic<void (*)(const std::string&)> g_hook{nullptr};
 /// cuDevicePrimaryCtxGetState through the runtime's entry points (no driver library linked), or null
 decltype(&cuDevicePrimaryCtxGetState) primary_state() {
     static const auto fn = []() -> decltype(&cuDevicePrimaryCtxGetState) {
-        cudaDriverEntryPointQueryResult q{};
-        void* p = nullptr;
-#if CUDART_VERSION >= 12050
-        const cudaError_t e =
-            cudaGetDriverEntryPointByVersion("cuDevicePrimaryCtxGetState", &p, 12000, cudaEnableDefault, &q);
-#else   // the versioned query arrived in CUDA 12.5
-        const cudaError_t e = cudaGetDriverEntryPoint("cuDevicePrimaryCtxGetState", &p, cudaEnableDefault, &q);
-#endif
-        if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
-            (void) cudaGetLastError();
-            return nullptr;
-        }
-        return (decltype(&cuDevicePrimaryCtxGetState)) p;
+        decltype(&cuDevicePrimaryCtxGetState) f = nullptr;
+        return driver_entry("cuDevicePrimaryCtxGetState", f) ? f : nullptr;
     }();
     return fn;
 }
@@ -38,8 +29,9 @@ decltype(&cuDevicePrimaryCtxGetState) primary_state() {
 }   // namespace
 
 std::string cuda_fault_probe() {
-    int cur = -1, n = 0;
-    if (cudaGetDevice(&cur) != cudaSuccess) cur = -1;
+    const OnDevice keep(-1);   // (a thread with no context current keeps the last GPU probed: no context made)
+    const int cur = keep.prev;
+    int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess) n = 0;
     const auto state = primary_state();
     std::string found;
@@ -57,7 +49,6 @@ std::string cuda_fault_probe() {
         if (e != cudaSuccess && e != cudaErrorMemoryAllocation)
             found = "GPU " + std::to_string(d) + ": " + cudaGetErrorString(e);
     }
-    if (cur >= 0) (void) cudaSetDevice(cur);
     return found;
 }
 

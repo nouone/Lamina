@@ -4,6 +4,7 @@
 #include "inkling2_engine.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/core/prompt_cache.hpp"
 
 #include <algorithm>
 
@@ -210,10 +211,7 @@ using CacheOpts = lamina::core::CacheOptions;   // (tail_role unused here: this 
 /// The engine's state behind the cache's policy
 struct Cache final : lamina::core::SequenceCache {
     Engine& E;
-    Cache(Engine& e, const CacheOpts& o)
-        : SequenceCache(o.chain, e.state_bytes(), (uint64_t) std::max<int64_t>(0, o.park_mib) << 20,
-                        (size_t) std::max<int64_t>(0, o.park_slots), o.min_tokens),
-          E(e) {}
+    Cache(Engine& e, const CacheOpts& o) : SequenceCache(o, e.state_bytes()), E(e) {}
     ~Cache() override { E.snap_wait(); }   // (no copy still on its way to a buffer the cache frees)
 
 protected:
@@ -259,6 +257,7 @@ protected:
         E.parked_settle(host);   // (a parked copy's cells still in its lot or on the cell cards)
         return true;
     }
+    uint64_t kv_in_ram(const uint8_t* host, uint64_t bytes) const override { return E.parked_in_ram(host, bytes); }
 };
 
 /// lamina's engine protocol, one request at a time: GEN <max_new> [key=value ...] <ids> -> RESUME (the tokens the
@@ -272,7 +271,6 @@ struct Serve {
     std::unique_ptr<Cache> cache;       // null: off
     std::vector<int32_t> live;          // the tokens the state holds
     std::vector<int32_t> prev_prompt;   // the last request's prompt: where the next one leaves it
-    bool poisoned = false;              // non-finite logits: whatever the cache holds may be bad
 
     Drafts& dr;
 
@@ -289,19 +287,9 @@ struct Serve {
         // (a conversation that comes back finds its memory in Engine::kv_copy: its own lot's, or the live lot's as it
         // is written - mapped here it would be the lot's the live sequence is in before the return)
         cache->ensure_kv = [this](int64_t cells) { return cells <= E.ctx; };
-        uint64_t ram_now = 0;
-        const bool ram_known = cache->reserve_ram(copt.ram_reserve_mib, &ram_now);
-        std::fprintf(stderr,
-                     "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation, %lld MiB "
-                     "for the conversations requests replace (%.1f KiB a token)%s%s\n",
-                     copt.chain, (double) cache->ckpt_bytes() / kMiB, (long long) copt.park_mib,
-                     (double) E.kv_bytes(1) / 1024.0,
-                     copt.park_slots > 0 ? (", at most " + std::to_string(copt.park_slots) + " of them").c_str() : "",
-                     ram_known ? (", above a RAM reserve of " + std::to_string(copt.ram_reserve_mib) + " MiB (" +
-                                  std::to_string(ram_now >> 20) + " MiB available now)")
-                                     .c_str()
-                               : "");
-        cache->open_disk(copt.spill_dir, copt.spill_mib);   // the disk tier below the park
+        char per_token[64];
+        std::snprintf(per_token, sizeof per_token, " (%.1f KiB a token)", (double) E.kv_bytes(1) / 1024.0);
+        cache->open(copt, "", per_token);
     }
 
     // The server's image encoder runs in this process and, where the server has it borrow (its "vision" section's
@@ -362,7 +350,7 @@ struct Serve {
     /// The CACHE line (the server's Conversation cache card): at READY, then after each request before its DONE.
     void print_cache() {
         if (!cache) return;
-        serve_print("%s\n", cache->cache_line(1).c_str());
+        serve_print("%s\n", cache->cache_line().c_str());
     }
 
     /// A GEN or GENI request through its steps (request()): what it asked (the ids, the sampler, the pictures' rows),
@@ -392,7 +380,7 @@ struct Serve {
             ~Pictures() { e.img = nullptr; }
         } pictures{E};
         E.img = geni ? &r.ir : nullptr;
-        in->stop.store(false);
+        in->start_request();
         // (cells on cards, a split's card, the first card's own lock: their clocks, where locked for a request, until
         // it ends - a cell card that holds none sleeps meanwhile: card_lock)
         if (E.lo > 0 || E.sat || E.main_locked) E.clocks.hold();
@@ -412,6 +400,7 @@ struct Serve {
         const Geometry& g = E.m->g;
         std::string bad = lamina::program::parse_gen(line.c_str() + (geni ? 5 : 4), geni, r.rq);
         if (bad.empty()) bad = lamina::program::gen_fits(r.rq, g.n_vocab, E.ctx);
+        if (bad.empty()) (void) E.sampling(r.rq.smp, bad);   // the request's chain (decode's)
         if (!bad.empty()) {
             serve_print("ERR %s\n", bad.c_str());
             return false;
@@ -443,11 +432,7 @@ struct Serve {
             const auto tb = Clock::now();
             E.snap_wait();   // (the last request's checkpoints are in their
                              // buffers before the cache moves or frees any)
-            if (poisoned) {
-                cache->clear();
-                poisoned = false;
-            }
-            ++E.req_n;   // (a parked conversation's age: what it gives way to)
+            ++E.req_n;       // (a parked conversation's age: what it gives way to)
             const int64_t held = cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), {}, 0, 0, nullptr,
                                               r.rq.conversation_hash);
             r.reuse = (size_t) std::max<int64_t>(0, held);
@@ -583,7 +568,7 @@ struct Serve {
             print_cache();
             lamina::program::print_done({0, ids.size(), r.prompt_ms, 0.0,
                                          fed == -1 ? proto::kFinishCancel : proto::kFinishLength, 0, 0, r.reuse, 0, 0,
-                                         (long long) r.done});
+                                         (long long) r.done, 0});
             if (cache) cache->spare();
             E.relax();
             return false;
@@ -598,13 +583,16 @@ struct Serve {
     /// The answer's tokens (T lines) in windows of a token and its drafts, to its finish
     void decode(Request& r) {
         const long long max_new = r.rq.max_new;
-        lamina::program::Sampling& smp = r.rq.smp;
         const std::vector<int32_t>& ids = r.rq.ids;
-        E.sampling(smp);
         dr.begin();
         std::vector<int32_t> hist;   // the penalties' history: the prompt's text (not a picture's cells)
         for (const int32_t t : ids)
             if (t >= 0) hist.push_back(t);
+        if (!r.rq.score.empty()) {   // score=: the ids' log-probabilities from the logits the read left (row 0)
+            std::vector<float> row;
+            E.host_logits(0, row);
+            lamina::program::print_logprobs(r.rq.score, row.data(), (int64_t) row.size());
+        }
         const auto d0 = Clock::now();
         const char* const why = run_windows(
             E, dr, live, hist, max_new,
@@ -626,8 +614,7 @@ struct Serve {
         if (std::strcmp(r.finish, proto::kFinishNonfinite) == 0) {   // the state holds the non-finite rows: not
                                                                      // continued
             live.clear();
-            poisoned = cache != nullptr;   // (nor is anything the cache holds: forgotten at the next request)
-            if (cache) cache->set(0, static_cast<const int32_t*>(nullptr), 0);
+            if (cache) cache->poison(0);   // (nor is anything else the cache holds: forgotten at the next request)
             std::fprintf(stderr,
                          "lamina serve: non-finite logits: the request ends, and the next one reads its prompt from "
                          "the start\n");
@@ -646,7 +633,7 @@ struct Serve {
         }
         print_cache();
         lamina::program::print_done({r.produced, ids.size(), r.prompt_ms, r.decode_ms, r.finish, dr.kept, dr.offered,
-                                     r.reuse, 0, 0, (long long) r.fresh});
+                                     r.reuse, 0, 0, (long long) r.fresh, 0});
         lamina::program::print_request_line(ids.size(), r.reuse, r.prompt_ms, r.produced, r.decode_ms, r.finish,
                                             dr.summary() + E.ram_summary() + "; MiB of VRAM free: " + E.vram_free());
         if (cache) {
@@ -666,7 +653,7 @@ struct Serve {
         in = &input;
         for (;;) {
             std::string line;
-            if (!in->next(line)) return 0;
+            if (!in->next(line, [this] { return cache && cache->write_ahead(); })) return 0;
             if (line.empty()) continue;
             if (proto::has_fields(line, proto::kGen)) {
                 request(line, false);
@@ -1124,7 +1111,10 @@ int generate(Engine& E, Drafts& dr, const Model& m, Args& o) {
             E.host_logits(0, lg);
         }
     } else {   // as a request's: the sampler's tokens (greedy unless --temperature), windows of a token and its drafts
-        E.sampling(o.gen_smp);
+        if (std::string e; !E.sampling(o.gen_smp, e)) {
+            std::fprintf(stderr, "lamina: %s\n", e.c_str());
+            return 1;
+        }
         dr.begin();
         std::vector<int32_t> seq = prompt, hist;   // (the penalties' history: the prompt's text, not a picture's cells)
         for (const int32_t t : prompt)

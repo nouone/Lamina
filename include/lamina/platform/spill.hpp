@@ -55,7 +55,8 @@ public:
     SpillDir& operator=(const SpillDir&) = delete;
 
     /// Makes `root`, removes the folders of ended processes there (`*cleaned`: how many) and takes a folder of
-    /// this process's own.
+    /// this process's own, all under the root's lock (its `.start-lock`): two starts on one root never remove each
+    /// other's folder.
     bool open(const std::string& root, std::string& err, int* cleaned = nullptr);
     /// Gives the lock back and removes the folder with what it holds.
     void close();

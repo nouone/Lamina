@@ -1,19 +1,21 @@
 // src/kernels/cuda/verify_kernels.cu - see include/lamina/kernels/verify_kernels.hpp.
 //
-// The per-token arithmetic of every kernel here is transcribed from its single-token original (fused_gdn.cu,
-// elementwise.cu) with the same operation order, so a verify window reproduces plain decode bit for bit.
+// A GDN kernel's arithmetic for a token does not depend on the window's length, so a window's tokens are bitwise each
+// token's alone; the recurrence keeps fused_gdn.cu's operation order (bitwise fused_gdn_seq's).
 #include "hit_plan.cuh"
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/gdn_norm.cuh"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "q8_1_il.cuh"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 
 namespace lamina::kernels {
 namespace {
@@ -26,8 +28,7 @@ constexpr int RPG = S / RG;
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
-        std::exit(1);
+        cuda_failed("%s: %s", what, cudaGetErrorString(e));
     }
 }
 
@@ -115,7 +116,7 @@ gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa
 }
 
 // The recurrence of a head's 32 state columns a block (blockIdx.y), each column's (column, row group) threads and state
-// rows as in fused_gdn_step_norm, so its arithmetic is unchanged; 4x the blocks of one 512-thread block a head.  OUT:
+// rows as in fused_gdn_seq, so its arithmetic is unchanged; 4x the blocks of one 512-thread block a head.  OUT:
 // the unnormalized output (o times rsqrt(S)) of tokens t_out_begin.. into y, normalized by gdn_out_norm_kernel; else
 // the state only (the commit's replay).
 constexpr int GS_COLS = 32;
@@ -180,17 +181,21 @@ gdn_step_split_kernel(float* __restrict__ state, const float* __restrict__ hbuf,
 }
 
 // y = o * rsqrt(mean(o^2) + eps) * gamma * sigmoid(z) per head and output token, the squares summed by the same warps
-// (columns 32 w .. 32 w + 31, the same butterfly) in the same order as fused_gdn_step_norm
+// (columns 32 w .. 32 w + 31, the same butterfly) in the same order as fused_gdn_seq; with q8.q also y's q8_1
+// blocks, each a warp's columns (output token c's in column c)
 __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, float* __restrict__ y, int h_v, int T,
-                                                         const int32_t* __restrict__ n_keep, int t_out_begin) {
+                                                         const int32_t* __restrict__ n_keep, int t_out_begin,
+                                                         Q81Out q8) {
     __shared__ float wsum[S / 32];
     const int head = blockIdx.x, t = t_out_begin + (int) blockIdx.y, col = threadIdx.x;
     if (t >= (n_keep ? *n_keep : T)) return;
     const int value_dim = S * h_v;
     const float oc = y[(size_t) t * value_dim + head * S + col];
-    y[(size_t) t * value_dim + head * S + col] = gdn_gated_norm<false>(oc, block128_sum(oc * oc, wsum), eps, gamma[col],
-                                                                       z[(size_t) t * value_dim + head * S + col]);
+    const float v = gdn_gated_norm<false>(oc, block128_sum(oc * oc, wsum), eps, gamma[col],
+                                          z[(size_t) t * value_dim + head * S + col]);
+    y[(size_t) t * value_dim + head * S + col] = v;
+    if (q8.q != nullptr) q8_1_out_lanes(q8, t - t_out_begin, head * (S / kQ8Values) + col / 32, v, col & 31);
 }
 
 __global__ void broadcast_streams_kernel(const float* __restrict__ x, float* __restrict__ R, int64_t n, int hc) {
@@ -242,8 +247,8 @@ __global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, un
 
 __global__ void hit_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                 int n_expert, const unsigned long long* __restrict__ slot_ptr,
-                                int32_t* __restrict__ plan, int cap, int ptr_off) {
-    hit_plan_block(ids, n, k, res, n_expert, slot_ptr, plan, cap, ptr_off);
+                                int32_t* __restrict__ plan, int cap) {
+    hit_plan_block(ids, n, k, res, n_expert, slot_ptr, plan, cap);
 }
 
 __global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
@@ -309,8 +314,7 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
                  void* stream) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) {
-        std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n");
-        std::exit(1);
+        refuse("fetch_blobs: blob size must be a multiple of 16");
     }
     fetch_blobs_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>(src, n, (uint4*) dst, (long long) (blob_bytes / 16));
     check("fetch_blobs");
@@ -338,13 +342,11 @@ void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_e
 }
 
 void verify_hit_plan(const int32_t* ids, int n, int k, const int32_t* res, int n_expert,
-                     const unsigned long long* slot_ptr, int32_t* plan, int64_t cap, int64_t ptr_off, void* stream) {
-    if (n < 1 || n > kHitPlanMax || n > cap || k < 1 || (ptr_off & 1) != 0) {
-        std::fprintf(stderr, "verify_hit_plan: invalid arguments\n");
-        std::exit(1);
+                     const unsigned long long* slot_ptr, int32_t* plan, int64_t cap, void* stream) {
+    if (n < 1 || n > kHitPlanMax || n > cap || k < 1) {
+        refuse("verify_hit_plan: invalid arguments");
     }
-    hit_plan_kernel<<<1, kHitPlanMax, 0, (cudaStream_t) stream>>>(ids, n, k, res, n_expert, slot_ptr, plan, (int) cap,
-                                                                  (int) ptr_off);
+    hit_plan_kernel<<<1, kHitPlanMax, 0, (cudaStream_t) stream>>>(ids, n, k, res, n_expert, slot_ptr, plan, (int) cap);
     check("verify_hit_plan");
 }
 
@@ -382,8 +384,7 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
         gather_rows_kernel<<<48 * 8, 256, 0, (cudaStream_t) stream>>>((const uint32_t*) src, row_bytes / 4, ids, n,
                                                                       (uint32_t*) dst);
     else {
-        std::fprintf(stderr, "gather_rows: row size must be a multiple of 4\n");
-        std::exit(1);
+        refuse("gather_rows: row size must be a multiple of 4");
     }
     check("gather_rows");
 }
@@ -602,8 +603,7 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
                        int qk_heads, float eps, int n_tok, void* stream, int t_begin, bool commit) {
     if (!history || !qkv || !conv_w || !h || channels % S != 0 || n_tok < 1 || n_tok > kMaxGridYZ ||
         (commit && (n_tok != 1 || t_begin != 0))) {
-        std::fprintf(stderr, "gdn_conv_l2_multi: invalid arguments\n");
-        std::exit(1);
+        refuse("gdn_conv_l2_multi: invalid arguments");
     }
     gdn_conv_l2_multi_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
         const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
@@ -619,8 +619,7 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
                   float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
     if (n_embd % 8 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
-        std::fprintf(stderr, "gdn_ab_multi: invalid arguments\n");
-        std::exit(1);
+        refuse("gdn_ab_multi: invalid arguments");
     }
     gdn_ab_multi_kernel<<<(unsigned) ((2 * h_v + (kAbRows - 1)) / kAbRows), kAbRows * 32, 0, (cudaStream_t) stream>>>(
         x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
@@ -629,25 +628,30 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin) {
+                         const int32_t* n_keep, void* stream, int t_out_begin, void* y_q8_1, void* y_il) {
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > kVerifyMaxT || t_out_begin < 0) {
-        std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
-        std::exit(1);
+        refuse("gdn_step_norm_multi: invalid arguments");
     }
     gdn_step_split_kernel<true><<<dim3((unsigned) h_v, S / GS_COLS), dim3(GS_COLS, RG), 0, (cudaStream_t) stream>>>(
         state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
-    if (n_tok > t_out_begin)
+    if (n_tok > t_out_begin) {
+        Q81Out q8;
+        try {
+            q8 = native_q8_1_out(y_q8_1, y_il, S * h_v, n_tok - t_out_begin);
+        } catch (const std::exception& e) {
+            refuse("gdn_step_norm_multi: %s", e.what());
+        }
         gdn_out_norm_kernel<<<dim3((unsigned) h_v, (unsigned) (n_tok - t_out_begin)), S, 0, (cudaStream_t) stream>>>(
-            z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin);
+            z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, q8);
+    }
     check("gdn_step_norm_multi");
 }
 
 void gdn_step_commit(float* state, const float* h, int conv_channels, const float* gate, const float* beta, int h_k,
                      int h_v, int n_tok, const int32_t* n_keep, void* stream) {
     if (!state || !h || !gate || !beta || !n_keep || h_k <= 0 || h_v % h_k || n_tok < 1 || n_tok > kVerifyMaxT) {
-        std::fprintf(stderr, "gdn_step_commit: invalid arguments\n");
-        std::exit(1);
+        refuse("gdn_step_commit: invalid arguments");
     }
     gdn_step_split_kernel<false><<<dim3((unsigned) h_v, S / GS_COLS), dim3(GS_COLS, RG), 0, (cudaStream_t) stream>>>(
         state, h, conv_channels, gate, beta, nullptr, h_k, h_v, n_tok, n_keep, 0);

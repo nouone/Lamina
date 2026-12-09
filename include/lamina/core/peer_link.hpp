@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,10 +18,16 @@ namespace lamina::core {
 /// 3090 on a chipset's lanes beside an RTX 3090 and an RTX 5070 Ti on the CPU's).
 enum class PeerAccess { none, first, second, both };
 
-/// One of --p2p's rules: the cards `a` and `b` (as find_gpu reads a card, or "*": any) and the mode - "auto", "off",
-/// "both", or a card of the pair: its context alone is given the other's memory, so it makes every copy between them.
+/// A --p2p rule's mode: auto (the check of the pair's copies decides), off, both cards' contexts given the other's
+/// memory, or a card of the pair alone (`PeerRule::card`), which then makes every copy between them.
+enum class PeerMode { automatic, off, both, card };
+
+/// One of --p2p's rules: the cards `a` and `b` (as find_gpu reads a card, or "*": any) and the mode, a card's as
+/// written.
 struct PeerRule {
-    std::string a, b, mode;
+    std::string a, b;
+    PeerMode mode = PeerMode::automatic;
+    std::string card;
 };
 
 /// --p2p's text: "auto" (no rule), "off" (every pair off), or rules "A+B=MODE" comma-separated, the first that names a
@@ -33,6 +40,9 @@ bool parse_peer_rules(const std::string& text, std::vector<PeerRule>& rules, std
 struct PeerCheck {
     bool done = false;   ///< the check ran (else `why`)
     std::string why;
+    /// a failure that says nothing of the pair - no room on a card for the check, a card not found: not kept for the
+    /// boot, the next start's check runs again
+    bool retry = false;
     bool offered[4] = {true, false, false, false};
     bool right[4] = {};
     double t[4][2][2] = {};
@@ -71,32 +81,57 @@ inline int peer_pick(const double t[4][2][2], const bool usable[4], const bool m
     return pick;
 }
 
+/// A pair's setting as setup decides it, from its rule's `mode` (in a card's mode `card`: 1 the pair's first card, 2
+/// its second), whether CUDA offers the cards peer access either way, and their check (null where none ran) for the
+/// directions `made`.  Without the offer or a check, or where the rule asks for a setting the cards cannot use, the
+/// copies go through host memory (pick 0).
+struct PeerDecision {
+    enum class Why { off, no_access, unchecked, automatic, rule, refused };
+    Why why = Why::off;
+    int pick = 0;         ///< the setting applied (PeerAccess's order; 0: the driver's staging)
+    int shown = 0;        ///< the setting a line times: the pick, else auto's fastest usable, or the one refused
+    bool wrong = false;   ///< a setting the cards offer copied wrong (an IOMMU translating their copies)
+};
+PeerDecision decide_peer(PeerMode mode, int card, bool offered, const PeerCheck* check, const bool made[2]);
+
 /// A check's line as the probe prints it and the cache keeps it: "I J SETTING OFFERED RIGHT T00 T01 T10 T11" (the
 /// cards' places, the setting's fields; times in seconds, t[direction][size]); parse_check_line adds a line's setting
 /// to `c` (false for a line it cannot read)
 std::string check_line(int i, int j, const PeerCheck& c, int setting);
 bool parse_check_line(const std::string& line, int& i, int& j, PeerCheck& c);
 
-/// The process's peer access.  CUDA's is a context's, so every path's copies between two cards go the same way: the
-/// program reads --p2p (configure) before the engine starts; a path checks its cards early (check) and names the
-/// crossings it makes (setup), each pair's setting decided once - a rule's, else auto's from the pair's check - and
-/// applied; the paths then ask which card makes a pair's copies (maker) and whose kernels reach the other's memory
-/// (reaches).
+/// A failed check's word, in the check process's lines and the boot's cache of checks
+inline constexpr const char* kPeerFail = "fail";
+/// The check process's last line
+inline constexpr const char* kProbeDone = "done";
+/// The check process's lines for the check `c` of the pair at places (i, j) on its command line: a setting's each
+/// ("peer " and check_line's), or its failure ("fail I J WHY", kept for the boot; "retry I J WHY", the next start's
+/// check runs again)
+std::vector<std::string> probe_lines(int i, int j, const PeerCheck& c);
+/// A check process's line read into the check `pair(i, j)` gives for the cards at places (i, j) on its command line
+/// (null: none such): false for a line of no pair
+bool read_probe_line(const std::string& line, const std::function<PeerCheck*(int, int)>& pair);
+
+/// The process's peer access.  CUDA's is a context's, so every path's copies between two cards go the same way: each
+/// engine start gives its line's --p2p to configure (auto where the line has none); a path checks its cards early
+/// (check) and names the crossings it makes (setup), each pair's setting decided once - a rule's, else auto's from the
+/// pair's check - and applied; the paths then ask which card makes a pair's copies (maker) and whose kernels reach the
+/// other's memory (reaches).
 class PeerLinks {
 public:
     static PeerLinks& get();
-    /// --p2p's rules (parse_peer_rules); false with `err`
+    /// --p2p's rules (parse_peer_rules) for the engine starting now, the pairs an earlier one set up forgotten (the
+    /// checks kept: the boot's); false with `err`
     bool configure(const std::string& text, std::string& err);
     /// The checks of every two of `devices` (CUDA ordinals) that offer peer access, best before the engine fills their
     /// memory: this boot's cache (LAMINA_PEER_CACHE: its file, or 0: none), else a child process for those it lacks
     /// (PROGRAM --peer-probe), else, in a program that answers no --peer-probe, this process.  Pairs whose rule is
-    /// off are left out.  setup checks what it lacks.
-    void check(const std::vector<int>& devices);
+    /// off are left out; a pair whose last check found no room (PeerCheck::retry) is checked again.  setup checks
+    /// what it lacks.
+    void check(const std::vector<int>& devices) { check(devices, true); }
     /// The crossings a path makes (from, to): each pair's setting decided and applied, a line on stderr each; `what`
     /// names them in a notice where the cards have no peer access or their check failed.
     void setup(const std::vector<std::pair<int, int>>& crossings, const std::string& what);
-    /// the pair's setting (first: the card of the lower bus id's context); none for a pair setup has not set
-    PeerAccess access(int a, int b) const;
     /// the card whose context makes a copy from `from` to `to`; -1 where the driver stages it
     int maker(int from, int to) const;
     /// whether kernels on `x` may read and write `y`'s memory (x's context was given it)
@@ -109,10 +144,14 @@ private:
     PeerLinks() = default;
     struct State;
     State& state() const;
+    /// check's: with `again` the pairs whose check is to run again too (an engine's start; setup's own check takes
+    /// this start's results as they are)
+    void check(const std::vector<int>& devices, bool again);
 };
 
-/// The check's process: `PROGRAM --peer-probe BUS BUS [...]`, which lamina and lamina-engine answer before anything
-/// else: every two of the cards checked, check_line's lines, then "done"; 0 (1: unreadable arguments).
+/// The check's process: `PROGRAM --peer-probe A B [A B ...]`, each two bus ids a pair, which lamina and lamina-engine
+/// answer before anything else: those pairs checked, check_line's lines (a pair's I and J its places on the line),
+/// then "done"; 0 (1: unreadable arguments).
 int peer_probe_main(int argc, char** argv);
 /// That this program answers --peer-probe (its main calls peer_probe_main first): the checks run in a child process.
 void peer_probe_answered(bool yes);

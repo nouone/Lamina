@@ -1,37 +1,39 @@
 // tests/kernels/cpu/pool_test.cpp - the expert pool's test.
 //
 // The pool's correctness claims are small and specific, so they are checked directly rather than through a
-// timing number:
+// timing number.  The jobs are native layers' (synthetic experts that ggml's quantizers made, through
+// `run_split_multi_native` and `run_fused_native`), every output bitwise against the same kernels run serially:
 //
-//   1. THE SAME ANSWER AS SERIAL.  Every job's output must be bit-identical to running that expert serially.
-//      Each worker owns its own `ExpertScratch`, and the jobs share one read-only activation, so there is no
-//      legitimate source of difference - "close enough" here would be hiding a data race.
-//   2. EVERY JOB RUNS EXACTLY ONCE.  Claiming is `head.fetch_add`, and an off-by-one in the bound is the
-//      classic pool bug: it either drops a job or runs one twice.  Checked with a sentinel-filled output
-//      buffer, so a dropped job is visible as an untouched slot rather than as a slightly wrong number.
-//   3. REPEATED BATCHES.  A pool that works once and hangs or corrupts on the second `run()` is the failure
-//      mode the park protocol exists to prevent, so `run()` is called many times in a row.
-//   4. A BATCH BIGGER AND SMALLER THAN THE WORKER COUNT, because `n < workers` leaves most workers claiming
-//      nothing and `n > workers` is the real case (10 experts, 5 workers).
-//   5. (--stress, synthetic experts, no file) SLEEPING AND LATE WORKERS.  Idle workers sleep after `kIdleSpin`;
-//      a phase opened while they sleep is often finished by the host alone before they wake, and a worker that
-//      wakes then must not join it: the host may already be writing the next phase.  500 batches a mode (--iters N:
-//      more), with idle gaps either side of `kIdleSpin` and one-expert batches after the long ones, every output
-//      bitwise against a serial run of the same kernels.
-//   6. (--placement, no file) WHERE THE THREADS GO.  place_threads on CPUs this PC lacks: one kind of core, a hybrid
+//   1. THE SAME ANSWER AS SERIAL.  Every token's output must be bit-identical to running that expert serially.
+//      A task is a range of rows the kernels compute independently, each expert's intermediate has its own buffer
+//      and the activations are shared read-only, so there is no legitimate source of difference - "close enough"
+//      here would be hiding a data race.
+//   2. EVERY TASK RUNS EXACTLY ONCE.  Claiming is `head.fetch_add`, and an off-by-one in the bound is the
+//      classic pool bug: it either drops a task or runs one twice.  Checked with sentinel-filled outputs, so a
+//      dropped range of rows is visible as untouched values rather than as a slightly wrong number.
+//   3. REPEATED BATCHES.  A pool that works once and hangs or corrupts on the second phase is the failure
+//      mode the park protocol exists to prevent, so a layer is run many times in a row.
+//   4. LAYERS SMALLER AND BIGGER THAN THE WORKER COUNT, because the tasks are cut by the threads and the experts
+//      (one expert, the threads give or take one), and past `kMaxSplitMulti`, which runs in batches of it.
+//   Q2_0 KERNELS' ROWS.  A Q2_0 layer as wide as native_fmt takes, its jobs carrying the Q2_0 kernels' activations
+//      (expert_source's, for a Q2_0 pack): each token's output the same in an eight-token job as in a job of its
+//      own, every value written - a token's rows never land in another's.
+//   5. (--stress) SLEEPING AND LATE WORKERS.  Idle workers sleep after `kIdleSpin`; a phase opened while they
+//      sleep is often finished by the host alone before they wake, and a worker that wakes then must not join it:
+//      the host may already be writing the next phase.  500 batches a format (--iters N: more), with idle gaps
+//      either side of `kIdleSpin` and one-expert batches after the long ones.
+//   6. (--placement) WHERE THE THREADS GO.  place_threads on CPUs this PC lacks: one kind of core, a hybrid
 //      Intel CPU (P-cores with SMT first, E-cores after), Arm's little cores before its big ones, and the first core
 //      spared; the host on a core of the fastest class, every other core a worker's, none twice.
+#include "ggml.h"
 #include "lamina/kernels/cpu/expert.hpp"
+#include "lamina/kernels/cpu/expert_layout.hpp"
+#include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/platform/cpu_arch.hpp"
-#include "test_blobs.hpp"
-#if defined(LAMINA_NATIVE_EXPERTS)
-#include "ggml.h"
-#endif
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,18 +47,21 @@ namespace cpu = lamina::kernels::cpu;
 
 namespace {
 
-#if LAMINA_X86
-using cpu::test::read_blob;
-using cpu::test::synth_blob;
-#endif
-
 double now_ms() {
     using namespace std::chrono;
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
-// ---- 5: --stress
+double median(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+
+/// No real output equals it, so a value never written stays visible.
 const float kSentinel = -1.2345e33f;
+/// The most tokens a job of these tests routes to one expert, and the tokens they draw from.
+constexpr int kMaxTokens = 4, kTokens = 8;
 
 std::vector<float> gauss_vec(std::mt19937& rng, size_t n, float sd) {
     std::normal_distribution<float> g(0.0f, sd);
@@ -65,11 +70,291 @@ std::vector<float> gauss_vec(std::mt19937& rng, size_t n, float sd) {
     return v;
 }
 
-double median(std::vector<double> v) {
-    if (v.empty()) return 0.0;
-    std::sort(v.begin(), v.end());
-    return v[v.size() / 2];
+/// A native layer's synthetic experts and the activations of `kTokens` random tokens in its formats; for a Q2_0
+/// gate/up on the Q2_0 kernels, also in theirs (`q2acts`).
+struct Layer {
+    cpu::NativeFmt f;
+    std::vector<std::vector<uint8_t>> blobs, acts;
+    std::vector<cpu::ActQ> q2acts;
+};
+
+/// `n_blobs` experts `n_ff` wide of ggml's quantizers on random weights (valid blocks), one thread each: the i-quant
+/// ones are slow.
+bool make_layer(ggml_type gu, ggml_type dn, int n_blobs, std::mt19937& rng, Layer& L, std::string& err,
+                int n_ff = cpu::FF) {
+    if (!cpu::native_fmt((int) gu, (int) dn, cpu::H, n_ff, L.f, err)) return false;
+    L.blobs.assign((size_t) n_blobs, std::vector<uint8_t>(L.f.bytes));
+    std::vector<std::thread> th;
+    for (int b = 0; b < n_blobs; ++b)
+        th.emplace_back([&L, gu, dn, b, n_ff, seed = rng()] {
+            std::mt19937 r(seed);
+            uint8_t* p = L.blobs[(size_t) b].data();
+            ggml_quantize_chunk(gu, gauss_vec(r, (size_t) n_ff * cpu::H, 0.02f).data(), p, 0, n_ff, cpu::H, nullptr);
+            ggml_quantize_chunk(gu, gauss_vec(r, (size_t) n_ff * cpu::H, 0.02f).data(), p + L.f.up_off, 0, n_ff, cpu::H,
+                                nullptr);
+            ggml_quantize_chunk(dn, gauss_vec(r, (size_t) cpu::H * n_ff, 0.02f).data(), p + L.f.down_off, 0, cpu::H,
+                                n_ff, nullptr);
+        });
+    for (auto& t : th) t.join();
+    L.acts.assign((size_t) kTokens, std::vector<uint8_t>(cpu::kNativeActBytes));
+    const bool q2 = cpu::q2_native_kernels((int) gu, cpu::H);
+    L.q2acts.resize(q2 ? (size_t) kTokens : 0);
+    for (size_t t = 0; t < L.acts.size(); ++t) {
+        const std::vector<float> x = gauss_vec(rng, cpu::H, 1.0f);
+        cpu::native_quant_act(L.f, x.data(), L.acts[t].data());
+        if (q2) cpu::act_quant_any(x.data(), cpu::H, L.q2acts[t]);
+    }
+    return true;
 }
+
+/// A job's outputs: `kMaxTokens` rows of H floats each.
+constexpr size_t kJobFloats = (size_t) kMaxTokens * cpu::H;
+
+/// Job `j`: expert `b`'s blob for `nt` distinct tokens in random order, its outputs at `out` set to the sentinel.  It
+/// carries the layer's native activations alone, as the qwen35 path's and Hy4-flash's jobs do (MissJobs).
+void set_job(cpu::ExpertJobMulti& j, const Layer& L, int b, int nt, std::mt19937& rng, float* out) {
+    j = cpu::ExpertJobMulti{};
+    j.blob = L.blobs[(size_t) b].data();
+    j.nt = nt;
+    int tok[kTokens];
+    std::iota(tok, tok + kTokens, 0);
+    std::shuffle(tok, tok + kTokens, rng);
+    for (int t = 0; t < nt; ++t) {
+        j.nact[t] = L.acts[(size_t) tok[t]].data();
+        j.out[t] = out + (size_t) t * cpu::H;
+    }
+    std::fill(out, out + kJobFloats, kSentinel);
+}
+
+void clear_outputs(const cpu::ExpertJobMulti* jobs, int n) {
+    for (int e = 0; e < n; ++e)
+        for (int t = 0; t < jobs[e].nt; ++t) std::fill(jobs[e].out[t], jobs[e].out[t] + cpu::H, kSentinel);
+}
+
+/// Job `j`'s outputs as the pool computes them (pool.cpp: native_gu_part, native_quant_part, native_down_part), on
+/// this thread with every row at once, into `ref` (`kJobFloats`).  The gate/up rows are ggml-cpu's: the jobs carry
+/// no Q2_0 activations for the Q2_0 kernels.
+void serial_expert(const cpu::NativeFmt& f, const cpu::ExpertJobMulti& j, float* ref) {
+    std::vector<float> ff((size_t) j.nt * (size_t) f.n_ff);
+    std::vector<uint8_t> hq((size_t) j.nt * cpu::kNativeHBytes);
+    std::vector<cpu::ActQ> a2((size_t) j.nt);
+    float* ffp[cpu::MAXT];
+    float* rp[cpu::MAXT];
+    const void* hqp[cpu::MAXT];
+    const cpu::ActQ* a2p[cpu::MAXT];
+    for (int t = 0; t < j.nt; ++t) {
+        ffp[t] = ff.data() + (size_t) t * (size_t) f.n_ff;
+        rp[t] = ref + (size_t) t * cpu::H;
+        hqp[t] = hq.data() + (size_t) t * cpu::kNativeHBytes;
+        a2p[t] = &a2[(size_t) t];
+    }
+    cpu::native_gu_rows(f, j.blob, j.nact, j.nt, ffp, 0, (int) f.n_ff);
+    const bool q2 = cpu::q2_native_kernels(f.d_type, f.n_ff);
+    for (int t = 0; t < j.nt; ++t)
+        if (q2) cpu::act_quant_any(ffp[t], (int) f.n_ff, a2[(size_t) t]);
+        else cpu::native_quant_h(f, ffp[t], hq.data() + (size_t) t * cpu::kNativeHBytes);
+    if (q2) cpu::q2_rows_any(j.blob + f.down_off, f.d_row, (int) (f.n_ff / cpu::QK), a2p, j.nt, rp, 0, (int) f.n_embd);
+    else cpu::native_down_rows(f, j.blob, hqp, j.nt, rp, 0, (int) f.n_embd);
+}
+
+void serial_refs(const cpu::NativeFmt& f, const cpu::ExpertJobMulti* jobs, int n, std::vector<float>& refs) {
+    refs.resize((size_t) n * kJobFloats);
+    for (int e = 0; e < n; ++e) serial_expert(f, jobs[e], refs.data() + (size_t) e * kJobFloats);
+}
+
+/// Token outputs against the serial ones: those that differ by a bit, and of them those with a value never written.
+struct Tally {
+    long long outputs = 0, differ = 0, untouched = 0;
+};
+
+void compare(const cpu::ExpertJobMulti* jobs, int n, const std::vector<float>& refs, Tally& t) {
+    for (int e = 0; e < n; ++e)
+        for (int k = 0; k < jobs[e].nt; ++k) {
+            const float* o = jobs[e].out[k];
+            const float* r = refs.data() + (size_t) e * kJobFloats + (size_t) k * cpu::H;
+            ++t.outputs;
+            if (std::memcmp(o, r, sizeof(float) * cpu::H) == 0) continue;
+            ++t.differ;
+            t.untouched += std::find(o, o + cpu::H, kSentinel) != o + cpu::H;
+        }
+}
+
+void run_layer(cpu::ExpertPool& pool, const cpu::NativeFmt& f, cpu::ExpertJobMulti* jobs, int n, bool fused) {
+    if (fused) pool.run_fused_native(f, jobs, n);
+    else pool.run_split_multi_native(f, jobs, n);
+}
+
+const char* run_name(bool fused) { return fused ? "run_fused_native" : "run_split_multi_native"; }
+
+// ---- 1-4: one layer, its repeats, its sizes; and its time
+
+/// The selftest's layers, a token's ten routed experts each: an i-quant gate/up with Q2_0 down rows, a pair of the
+/// IQ model files (the pool's Q2_0 down branch where the CPU runs the Q2_0 kernels, ggml-cpu's dot elsewhere); and a
+/// Q2_0 gate/up, which the pool takes to ggml-cpu's dot here: the jobs carry no Q2_0 activations.
+const struct {
+    ggml_type gu, dn;
+} kSelfLayers[] = {{GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_0}, {GGML_TYPE_Q2_0, GGML_TYPE_Q2_0}};
+constexpr int kLayerExperts = 10;
+constexpr int kRepeats = 200, kTimed = 20;
+/// A median this many times the best: the machine was busy with something else.
+constexpr double kContended = 1.5;
+
+int report(const char* what, const Tally& t, const char* note) {
+    std::printf("  %-44s %s (%lld of %lld outputs differ, %lld with values never written%s)\n", what,
+                t.differ ? "*** NO ***" : "yes", t.differ, t.outputs, t.untouched, note);
+    return t.differ ? 1 : 0;
+}
+
+/// The layer's time, best of `kTimed` (a best-of measures the pool; a mean over a contended machine measures the
+/// contention), with the spread so a contended run is visible rather than read as a regression.
+void time_layer(cpu::ExpertPool& pool, const Layer& L, cpu::ExpertJobMulti* jobs, bool fused) {
+    std::vector<double> t;
+    for (int r = 0; r < kTimed; ++r) {
+        const double t0 = now_ms();
+        run_layer(pool, L.f, jobs, kLayerExperts, fused);
+        t.push_back(now_ms() - t0);
+    }
+    const double best = *std::min_element(t.begin(), t.end()), med = median(t);
+    const double gbs = (double) kLayerExperts * (double) L.f.bytes / (best * 1e-3) / 1e9;
+    std::printf("  %-44s %7.3f ms (%.1f GB/s), median %.3f ms\n", run_name(fused), best, gbs, med);
+    if (med > kContended * best)
+        std::printf("  *** the spread is over %.1fx: this machine was CONTENDED and the median is not a\n"
+                    "      property of the pool.  Re-run on a quiet machine before quoting it. ***\n",
+                    kContended);
+}
+
+int selftest_layer(cpu::ExpertPool& pool, const Layer& L, std::mt19937& rng, bool fused) {
+    const int max_jobs = cpu::ExpertPool::kMaxSplitMulti + 1;
+    std::vector<cpu::ExpertJobMulti> jobs((size_t) max_jobs);
+    std::vector<float> out((size_t) max_jobs * kJobFloats), refs;
+    auto setup = [&](int n) {
+        for (int e = 0; e < n; ++e)
+            set_job(jobs[(size_t) e], L, e % kLayerExperts, 1 + e % kMaxTokens, rng,
+                    out.data() + (size_t) e * kJobFloats);
+        serial_refs(L.f, jobs.data(), n, refs);
+    };
+    std::printf("\n  %s\n", run_name(fused));
+    int bad = 0;
+    // 1 + 2
+    setup(kLayerExperts);
+    run_layer(pool, L.f, jobs.data(), kLayerExperts, fused);
+    Tally once;
+    compare(jobs.data(), kLayerExperts, refs, once);
+    bad += report("identical to the serial run", once, "");
+    // 3
+    Tally rep;
+    for (int r = 0; r < kRepeats; ++r) {
+        clear_outputs(jobs.data(), kLayerExperts);
+        run_layer(pool, L.f, jobs.data(), kLayerExperts, fused);
+        compare(jobs.data(), kLayerExperts, refs, rep);
+    }
+    bad += report("repeated layers stay identical", rep, ("; " + std::to_string(kRepeats) + " in a row").c_str());
+    // 4
+    const int w = pool.workers();
+    std::vector<int> sizes = {1, 2, w - 1, w, w + 1, kLayerExperts, cpu::ExpertPool::kMaxSplitMulti, max_jobs};
+    std::sort(sizes.begin(), sizes.end());
+    sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+    Tally sz;
+    std::string list;
+    for (const int n : sizes) {
+        if (n < 1) continue;
+        setup(n);
+        run_layer(pool, L.f, jobs.data(), n, fused);
+        compare(jobs.data(), n, refs, sz);
+        list += (list.empty() ? "; " : ", ") + std::to_string(n);
+    }
+    bad += report("layers of other sizes", sz, (list + " experts").c_str());
+    return bad;
+}
+
+/// The Q2_0 kernels' gate/up rows (see the top): a layer as wide as native_fmt takes, its one expert for every token
+/// in one job, then for each token in a job of its own, through both runs.
+int q2_kernel_rows(cpu::ExpertPool& pool, std::mt19937& rng) {
+    std::printf("\n  Q2_0 / Q2_0 %d wide, the jobs carrying the Q2_0 kernels' activations\n", cpu::kNativeFF);
+    if (!cpu::q2_native_kernels(GGML_TYPE_Q2_0, cpu::H)) {
+        std::printf("  %-44s skipped: this CPU runs ggml-cpu's Q2_0 dot\n", "each token as alone");
+        return 0;
+    }
+    Layer L;
+    std::string err;
+    if (!make_layer(GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, 1, rng, L, err, cpu::kNativeFF)) {
+        std::printf("  the layer: %s\n", err.c_str());
+        return 1;
+    }
+    constexpr int kNt = cpu::MAXT;
+    static_assert(kNt <= kTokens, "the layer's tokens");
+    int bad = 0;
+    for (const bool fused : {false, true}) {
+        std::vector<float> grouped((size_t) kNt * cpu::H, kSentinel), alone((size_t) kNt * cpu::H, kSentinel);
+        cpu::ExpertJobMulti jobs[kNt];
+        jobs[0].blob = L.blobs[0].data();
+        jobs[0].nt = kNt;
+        for (int t = 0; t < kNt; ++t) {
+            jobs[0].act[t] = &L.q2acts[(size_t) t];
+            jobs[0].nact[t] = L.acts[(size_t) t].data();
+            jobs[0].out[t] = grouped.data() + (size_t) t * cpu::H;
+        }
+        run_layer(pool, L.f, jobs, 1, fused);
+        for (int t = 0; t < kNt; ++t) {
+            jobs[t] = cpu::ExpertJobMulti{};
+            jobs[t].blob = L.blobs[0].data();
+            jobs[t].nt = 1;
+            jobs[t].act[0] = &L.q2acts[(size_t) t];
+            jobs[t].nact[0] = L.acts[(size_t) t].data();
+            jobs[t].out[0] = alone.data() + (size_t) t * cpu::H;
+        }
+        run_layer(pool, L.f, jobs, kNt, fused);
+        Tally same;
+        for (int t = 0; t < kNt; ++t) {
+            const float* g = grouped.data() + (size_t) t * cpu::H;
+            const float* a = alone.data() + (size_t) t * cpu::H;
+            ++same.outputs;
+            const bool untouched =
+                std::find(g, g + cpu::H, kSentinel) != g + cpu::H || std::find(a, a + cpu::H, kSentinel) != a + cpu::H;
+            if (std::memcmp(g, a, sizeof(float) * cpu::H) == 0 && !untouched) continue;
+            ++same.differ;
+            same.untouched += untouched;
+        }
+        bad += report((std::string(run_name(fused)) + ": each token as alone").c_str(), same, "");
+    }
+    return bad;
+}
+
+int selftest() {
+    std::mt19937 rng(99);
+    cpu::ExpertPool pool;
+    std::printf("  %-44s %d + the host thread\n", "workers", pool.workers());
+    int bad = 0;
+    std::vector<Layer> layers(std::size(kSelfLayers));
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const auto& sl = kSelfLayers[i];
+        std::string err;
+        std::printf("\n  %s / %s, %d experts, 1-%d tokens each\n", ggml_type_name(sl.gu), ggml_type_name(sl.dn),
+                    kLayerExperts, kMaxTokens);
+        if (!make_layer(sl.gu, sl.dn, kLayerExperts, rng, layers[i], err)) {
+            std::printf("  the layer: %s\n", err.c_str());
+            ++bad;
+            continue;
+        }
+        for (const bool fused : {false, true}) bad += selftest_layer(pool, layers[i], rng, fused);
+    }
+    bad += q2_kernel_rows(pool, rng);
+
+    // the first layer's time
+    const Layer& L = layers[0];
+    if (L.blobs.empty()) return bad;
+    std::vector<cpu::ExpertJobMulti> jobs((size_t) kLayerExperts);
+    std::vector<float> out((size_t) kLayerExperts * kJobFloats);
+    for (int e = 0; e < kLayerExperts; ++e)
+        set_job(jobs[(size_t) e], L, e, 1 + e % kMaxTokens, rng, out.data() + (size_t) e * kJobFloats);
+    std::printf("\n  one %s / %s layer, best of %d:\n", ggml_type_name(kSelfLayers[0].gu),
+                ggml_type_name(kSelfLayers[0].dn), kTimed);
+    for (const bool fused : {false, true}) time_layer(pool, L, jobs.data(), fused);
+    std::printf("\npool: %d failures\n", bad);
+    return bad;
+}
+
+// ---- 5: --stress
 
 /// The pause before a batch: mostly none (generation's layers come back to back), sometimes up to 2 ms, and one
 /// in 40 longer than `kIdleSpin`, so every worker is asleep when the batch is published.  True for a long one.
@@ -87,187 +372,80 @@ bool gap(std::mt19937& rng) {
 }
 
 struct StressStats {
-    long long batches = 0, outputs = 0, differ = 0;
+    Tally t;
+    long long batches = 0;
     int long_gaps = 0;
     std::vector<double> ms_spinning, ms_after_sleep;   // one-expert batches
 };
 
 void stress_report(const char* what, const StressStats& s, uint32_t sleeps) {
-    std::printf("  %-34s %s (%lld of %lld outputs differ, %lld batches; %d long gaps, %u worker sleeps)\n", what,
-                s.differ ? "*** NO ***" : "identical to serial", s.differ, s.outputs, s.batches, s.long_gaps, sleeps);
-    std::printf("  %-34s %.3f ms while the workers wait awake, %.3f ms right after they slept (median)\n",
+    std::printf("  %-38s %s (%lld of %lld outputs differ, %lld batches; %d long gaps, %u worker sleeps)\n", what,
+                s.t.differ ? "*** NO ***" : "identical to serial", s.t.differ, s.t.outputs, s.batches, s.long_gaps,
+                sleeps);
+    std::printf("  %-38s %.3f ms while the workers wait awake, %.3f ms right after they slept (median)\n",
                 "  a one-expert batch", median(s.ms_spinning), median(s.ms_after_sleep));
 }
 
-#if LAMINA_X86
-/// `run()`: whole Q2_0 experts.  Random codes with finite scales: the protocol is under test, not the kernel.
-StressStats stress_run(cpu::ExpertPool& pool, std::mt19937& rng, int iters) {
-    const int NB = 4, NA = 4, MAXJ = 16;
-    std::vector<std::vector<uint8_t>> blobs((size_t) NB, std::vector<uint8_t>(cpu::BLOB));
-    for (auto& b : blobs) {
-        for (auto& v : b) v = (uint8_t) rng();
-        for (size_t o = cpu::O_GU_SCALES; o + 2 <= cpu::BLOB; o += 2) {
-            const uint16_t h = (uint16_t) (0x2000 | (rng() & 0x3FF));   // fp16 in [2^-7, 2^-6)
-            std::memcpy(b.data() + o, &h, 2);
-        }
-    }
-    std::vector<cpu::ActQ> acts((size_t) NA);
-    for (auto& a : acts) cpu::act_quant_q8_1(gauss_vec(rng, cpu::H, 1.0f).data(), cpu::H, a);
-    std::vector<cpu::ExpertJob> jobs((size_t) MAXJ);
-    std::vector<float> out((size_t) MAXJ * cpu::H), ref(cpu::H);
-    cpu::ExpertScratch ws;
-    StressStats s;
-    for (int it = 0; it < iters; ++it) {
-        const bool slept = gap(rng);
-        s.long_gaps += slept;
-        const bool tiny = slept ? rng() % 2 == 0 : rng() % 20 == 0;
-        const int n = tiny ? 1 : 1 + (int) (rng() % MAXJ);
-        for (int j = 0; j < n; ++j) {
-            jobs[(size_t) j].blob = blobs[rng() % NB].data();
-            jobs[(size_t) j].act = &acts[rng() % NA];
-            jobs[(size_t) j].out = out.data() + (size_t) j * cpu::H;
-            std::fill(jobs[(size_t) j].out, jobs[(size_t) j].out + cpu::H, kSentinel);
-        }
-        const double t0 = now_ms();
-        pool.run(jobs.data(), n);
-        const double ms = now_ms() - t0;
-        if (tiny) (slept ? s.ms_after_sleep : s.ms_spinning).push_back(ms);
-        for (int j = 0; j < n; ++j) {
-            cpu::s2_expert_vnni_q(jobs[(size_t) j].blob, *jobs[(size_t) j].act, ref.data(), ws);
-            s.differ += std::memcmp(ref.data(), jobs[(size_t) j].out, sizeof(float) * cpu::H) != 0;
-        }
-        s.outputs += n;
-        ++s.batches;
-    }
-    return s;
-}
-#endif
+/// The distinct experts a stress format's batches draw from.
+constexpr int kStressBlobs = 4;
 
-#if defined(LAMINA_NATIVE_EXPERTS)
-/// `run_split_multi_native` (or `run_fused_native`: both halves in one phase): one layer's experts in GGUF formats,
-/// split by rows, several tokens per expert.
-StressStats stress_native(cpu::ExpertPool& pool, std::mt19937& rng, int iters, ggml_type gu, ggml_type dn, bool fused,
-                          std::string& err) {
+/// One layer's experts in GGUF formats, split by rows, several tokens per expert: random batches of up to
+/// `kMaxBatch` experts after random gaps.
+StressStats stress_native(cpu::ExpertPool& pool, std::mt19937& rng, int iters, const Layer& L, bool fused) {
+    constexpr int kMaxBatch = 12;
     StressStats s;
-    cpu::NativeFmt f;
-    if (!cpu::native_fmt((int) gu, (int) dn, cpu::H, cpu::FF, f, err)) return s;
-    const int NB = 4, NA = 8, MAXE = 12, MAXNT = 4;
-    // ggml's quantizers on random weights (valid blocks), one thread per expert: the i-quant ones are slow
-    std::vector<std::vector<uint8_t>> blobs((size_t) NB, std::vector<uint8_t>(f.bytes));
-    {
-        std::vector<std::thread> th;
-        for (int b = 0; b < NB; ++b)
-            th.emplace_back([&f, &blobs, gu, dn, b, seed = rng()] {
-                std::mt19937 r(seed);
-                uint8_t* p = blobs[(size_t) b].data();
-                ggml_quantize_chunk(gu, gauss_vec(r, (size_t) cpu::FF * cpu::H, 0.02f).data(), p, 0, cpu::FF, cpu::H,
-                                    nullptr);
-                ggml_quantize_chunk(gu, gauss_vec(r, (size_t) cpu::FF * cpu::H, 0.02f).data(), p + f.up_off, 0, cpu::FF,
-                                    cpu::H, nullptr);
-                ggml_quantize_chunk(dn, gauss_vec(r, (size_t) cpu::H * cpu::FF, 0.02f).data(), p + f.down_off, 0,
-                                    cpu::H, cpu::FF, nullptr);
-            });
-        for (auto& t : th) t.join();
-    }
-    std::vector<std::vector<uint8_t>> acts((size_t) NA, std::vector<uint8_t>(cpu::kNativeActBytes));
-    for (auto& a : acts) cpu::native_quant_act(f, gauss_vec(rng, cpu::H, 1.0f).data(), a.data());
-    std::vector<cpu::ExpertJobMulti> jobs((size_t) MAXE);
-    std::vector<float> out((size_t) MAXE * MAXNT * cpu::H), ref((size_t) MAXNT * cpu::H);
-    std::vector<float> ff((size_t) MAXNT * cpu::FF);
-    std::vector<uint8_t> hq((size_t) MAXNT * cpu::kNativeHBytes);
+    std::vector<cpu::ExpertJobMulti> jobs((size_t) kMaxBatch);
+    std::vector<float> out((size_t) kMaxBatch * kJobFloats), refs;
     for (int it = 0; it < iters; ++it) {
         const bool slept = gap(rng);
         s.long_gaps += slept;
         const bool tiny = slept ? rng() % 2 == 0 : rng() % 20 == 0;
-        const int n = tiny ? 1 : 1 + (int) (rng() % MAXE);
-        for (int e = 0; e < n; ++e) {
-            cpu::ExpertJobMulti& j = jobs[(size_t) e];
-            j = cpu::ExpertJobMulti{};
-            j.blob = blobs[rng() % NB].data();
-            j.nt = tiny ? 1 : 1 + (int) (rng() % MAXNT);
-            int tok[NA];
-            std::iota(tok, tok + NA, 0);
-            std::shuffle(tok, tok + NA, rng);
-            for (int t = 0; t < j.nt; ++t) {
-                j.nact[t] = acts[(size_t) tok[t]].data();
-                j.out[t] = out.data() + ((size_t) e * MAXNT + (size_t) t) * cpu::H;
-                std::fill(j.out[t], j.out[t] + cpu::H, kSentinel);
-            }
-        }
+        const int n = tiny ? 1 : 1 + (int) (rng() % kMaxBatch);
+        for (int e = 0; e < n; ++e)
+            set_job(jobs[(size_t) e], L, (int) (rng() % L.blobs.size()), tiny ? 1 : 1 + (int) (rng() % kMaxTokens), rng,
+                    out.data() + (size_t) e * kJobFloats);
         const double t0 = now_ms();
-        if (fused) pool.run_fused_native(f, jobs.data(), n);
-        else pool.run_split_multi_native(f, jobs.data(), n);
+        run_layer(pool, L.f, jobs.data(), n, fused);
         const double ms = now_ms() - t0;
         if (tiny) (slept ? s.ms_after_sleep : s.ms_spinning).push_back(ms);
-        // the same kernels and token groups on this thread, every row at once
-        for (int e = 0; e < n; ++e) {
-            const cpu::ExpertJobMulti& j = jobs[(size_t) e];
-            float* ffp[cpu::MAXT];
-            float* rp[cpu::MAXT];
-            const void* hqp[cpu::MAXT];
-            for (int t = 0; t < j.nt; ++t) {
-                ffp[t] = ff.data() + (size_t) t * cpu::FF;
-                rp[t] = ref.data() + (size_t) t * cpu::H;
-                hqp[t] = hq.data() + (size_t) t * cpu::kNativeHBytes;
-            }
-            cpu::native_gu_rows(f, j.blob, j.nact, j.nt, ffp, 0, cpu::FF);
-            for (int t = 0; t < j.nt; ++t) cpu::native_quant_h(f, ffp[t], hq.data() + (size_t) t * cpu::kNativeHBytes);
-            cpu::native_down_rows(f, j.blob, hqp, j.nt, rp, 0, cpu::H);
-            for (int t = 0; t < j.nt; ++t) s.differ += std::memcmp(rp[t], j.out[t], sizeof(float) * cpu::H) != 0;
-            s.outputs += j.nt;
-        }
+        serial_refs(L.f, jobs.data(), n, refs);
+        compare(jobs.data(), n, refs, s.t);
         ++s.batches;
     }
     return s;
 }
-#endif
 
 int stress(int iters) {
     std::mt19937 rng(20260927);
     cpu::ExpertPool pool;
-    std::printf("  %-34s %d + the host thread; parked they %s, and sleep after %lld ms without work\n", "workers",
+    std::printf("  %-38s %d + the host thread; parked they %s, and sleep after %lld ms without work\n", "workers",
                 pool.workers(),
                 *pool.park_wait() ? (std::string("spin, then wait in ") + pool.park_wait()).c_str() : "spin",
                 (long long) cpu::ExpertPool::kIdleSpin.count());
-    int bad = 0;
-#if LAMINA_X86
-    if (cpu::cpu_features().usable()) {
-        const uint32_t z0 = pool.sleeps();
-        const StressStats s = stress_run(pool, rng, iters);
-        stress_report("run(), whole Q2_0 experts", s, pool.sleeps() - z0);
-        bad += s.differ != 0 || s.long_gaps == 0 || pool.sleeps() == z0;
-    } else {
-        std::printf("  run(): SKIPPED, the CPU lacks %s\n", cpu::cpu_features().reason());
-    }
-#else
-    std::printf("  run(): SKIPPED, the Q2_0 pack's kernel is x86-64 only\n");
-#endif
-#if defined(LAMINA_NATIVE_EXPERTS)
     const struct {
         ggml_type gu, dn;
-        bool fused;
         const char* name;
     } fmts[] = {
-        {GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, false, "native rows, Q4_K / Q5_1"},             // ggml-cpu's dot products
-        {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, false, "native rows, IQ3_XXS / IQ4_NL"},   // + the AVX-512 i-quant kernel
-        {GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, true, "fused native phase, Q4_K / Q5_1"},
-        {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, true, "fused native phase, IQ3_XXS / IQ4_NL"},
+        {GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, "Q4_K / Q5_1"},             // ggml-cpu's dot products
+        {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, "IQ3_XXS / IQ4_NL"},   // + the AVX-512 i-quant kernel
     };
+    int bad = 0;
     for (const auto& ft : fmts) {
+        Layer L;
         std::string err;
-        const uint32_t z0 = pool.sleeps();
-        const StressStats s = stress_native(pool, rng, iters, ft.gu, ft.dn, ft.fused, err);
-        if (!err.empty()) {
+        if (!make_layer(ft.gu, ft.dn, kStressBlobs, rng, L, err)) {
             std::printf("  %s: %s\n", ft.name, err.c_str());
             ++bad;
             continue;
         }
-        stress_report(ft.name, s, pool.sleeps() - z0);
-        bad += s.differ != 0 || s.long_gaps == 0 || pool.sleeps() == z0;
+        for (const bool fused : {false, true}) {
+            const uint32_t z0 = pool.sleeps();
+            const StressStats s = stress_native(pool, rng, iters, L, fused);
+            const std::string what = std::string(fused ? "fused native phase, " : "native rows, ") + ft.name;
+            stress_report(what.c_str(), s, pool.sleeps() - z0);
+            bad += s.t.differ != 0 || s.long_gaps == 0 || pool.sleeps() == z0;
+        }
     }
-#else
-    std::printf("  native rows: SKIPPED, built without LAMINA_NATIVE_EXPERTS\n");
-#endif
     std::printf("\npool stress: %d failures\n", bad);
     return bad ? 1 : 0;
 }
@@ -322,194 +500,23 @@ int placement() {
 }   // namespace
 
 int main(int argc, char** argv) {
-    bool selftest = false;
+    bool ok_line = false;
     int stress_iters = 0;
-    const char* path = "pack/full/experts.bin";
-    long long layer = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--selftest") selftest = true;
+        if (a == "--selftest") ok_line = true;
         else if (a == "--stress") stress_iters = 500;
         else if (a == "--placement") return placement();
         else if (a == "--iters" && i + 1 < argc) stress_iters = std::atoi(argv[++i]);
-        else if (a == "--file" && i + 1 < argc) path = argv[++i];
-        else if (a == "--layer" && i + 1 < argc) layer = std::atoll(argv[++i]);
         else {
-            std::fprintf(stderr, "usage: pool_test [--selftest] [--file P] [--layer N]\n"
-                                 "       pool_test --stress [--iters N]   (synthetic experts, no file)\n"
+            std::fprintf(stderr, "usage: pool_test [--selftest]\n"
+                                 "       pool_test --stress [--iters N]\n"
                                  "       pool_test --placement            (the threads' places on other CPUs)\n");
             return 2;
         }
     }
     if (stress_iters > 0) return stress(stress_iters);
-#if !LAMINA_X86
-    (void) selftest;
-    (void) path;
-    (void) layer;
-    std::printf("  the Q2_0 pack's kernel is x86-64 only: pool test SKIPPED, not passed.\n");
-    std::printf("\npool: 0 failures, 1 SKIPPED\n");
+    if (selftest() != 0) return 1;
+    if (ok_line) std::printf("pool_test OK\n");
     return 0;
-#else
-
-    const cpu::CpuFeatures feat = cpu::cpu_features();
-    if (!feat.usable()) {
-        std::printf("  CPU lacks %s - the VNNI path cannot run here; pool test SKIPPED, not passed.\n", feat.reason());
-        std::printf("\npool: 0 failures, 1 SKIPPED\n");
-        return 0;
-    }
-
-    int bad = 0;
-
-    // ---- ten experts off one layer, which is exactly what a token uses
-    const int NEXP = 10;
-    std::vector<std::vector<uint8_t>> blobs((size_t) NEXP);
-    bool real = true;   // (the pack is upstream's setup's: without it, synthetic experts - the pool is under test)
-    for (int e = 0; e < NEXP && real; ++e) real = read_blob(path, layer * 512 + e, blobs[(size_t) e]);
-    if (!real) {
-        for (int e = 0; e < NEXP; ++e) synth_blob(layer * 512 + e, blobs[(size_t) e]);
-        std::printf("  %s is not here: synthetic experts (random codes, finite scales)\n", path);
-    }
-
-    std::mt19937 rng(99);
-    std::normal_distribution<float> gauss(0.0f, 1.0f);
-    std::vector<float> x(cpu::H);
-    for (auto& v : x) v = gauss(rng);
-
-    cpu::ActQ act;
-    cpu::act_quant_q8_1(x.data(), cpu::H, act);
-
-    // ---- serial reference
-    std::vector<float> ref((size_t) NEXP * cpu::H);
-    {
-        cpu::ExpertScratch ws;
-        for (int e = 0; e < NEXP; ++e)
-            cpu::s2_expert_vnni_q(blobs[(size_t) e].data(), act, ref.data() + (size_t) e * cpu::H, ws);
-    }
-
-    // ---- the pool
-    const std::vector<int> cores = cpu::CorePlacement(false).workers();
-    const int hw = (int) std::thread::hardware_concurrency();
-    std::printf("  %-44s %d logical, %d physical (not the last, the host's)\n", "cores the pool will use", hw,
-                (int) cores.size());
-
-    cpu::ExpertPool pool;
-    std::printf("  %-44s %d\n", "workers", pool.workers());
-
-    std::vector<cpu::ExpertJob> jobs((size_t) NEXP);
-    std::vector<float> got((size_t) NEXP * cpu::H);
-    std::vector<float> weights((size_t) NEXP);
-    for (int e = 0; e < NEXP; ++e) weights[(size_t) e] = 0.1f * (float) (e + 1);
-
-    // ---- 1 + 2: same answer as serial, and every job exactly once.
-    // The output buffer starts at a sentinel no real result can equal, so a job that never runs shows up as
-    // an untouched slot instead of as a plausible number.
-    const float SENTINEL = -1.2345e33f;
-    for (int e = 0; e < NEXP; ++e) {
-        jobs[(size_t) e].blob = blobs[(size_t) e].data();
-        jobs[(size_t) e].act = &act;
-        jobs[(size_t) e].out = got.data() + (size_t) e * cpu::H;
-        jobs[(size_t) e].weight = weights[(size_t) e];
-        jobs[(size_t) e].slot = e;
-        std::fill(jobs[(size_t) e].out, jobs[(size_t) e].out + cpu::H, SENTINEL);
-    }
-    pool.run(jobs.data(), NEXP);
-
-    long long not_run = 0, diff = 0;
-    float worst = 0.f;
-    for (int e = 0; e < NEXP; ++e)
-        for (int i = 0; i < cpu::H; ++i) {
-            const float a = ref[(size_t) e * cpu::H + i], b = got[(size_t) e * cpu::H + i];
-            if (b == SENTINEL) {
-                ++not_run;
-                continue;
-            }
-            if (std::memcmp(&a, &b, 4) != 0) ++diff;
-            worst = std::fmax(worst, std::fabs(a - b));
-        }
-    std::printf("  %-44s %s (%lld of %d outputs untouched)\n", "every job ran exactly once",
-                not_run ? "*** NO ***" : "yes", not_run, NEXP * cpu::H);
-    if (not_run) ++bad;
-    // BIT-IDENTICAL, not "close".  Each worker has a private scratch and the activation is shared read-only,
-    // so any difference at all is a race or a scratch collision - and a tolerance would hide exactly that.
-    std::printf("  %-44s %s (%lld of %d differ, worst |d| %.3e)\n", "identical to the serial run",
-                diff ? "*** NO ***" : "yes", diff, NEXP * cpu::H, (double) worst);
-    if (diff) ++bad;
-
-    // ---- 3: repeated batches.  A park protocol that works once and corrupts on the second call is the
-    //        exact failure this loop is here to catch.
-    {
-        int repeats_bad = 0;
-        for (int r = 0; r < 200; ++r) {
-            for (int e = 0; e < NEXP; ++e) std::fill(jobs[(size_t) e].out, jobs[(size_t) e].out + cpu::H, SENTINEL);
-            pool.run(jobs.data(), NEXP);
-            for (int e = 0; e < NEXP && !repeats_bad; ++e)
-                for (int i = 0; i < cpu::H; ++i)
-                    if (std::memcmp(&ref[(size_t) e * cpu::H + i], &got[(size_t) e * cpu::H + i], 4) != 0) {
-                        ++repeats_bad;
-                        break;
-                    }
-        }
-        std::printf("  %-44s %s (200 consecutive batches)\n", "repeated batches stay correct",
-                    repeats_bad ? "*** NO ***" : "yes");
-        if (repeats_bad) ++bad;
-    }
-
-    // ---- 4: batch sizes either side of the worker count
-    {
-        int size_bad = 0;
-        for (int n :
-             {1, 2, pool.workers() - 1 > 0 ? pool.workers() - 1 : 1, pool.workers(), pool.workers() + 1, NEXP}) {
-            if (n < 1 || n > NEXP) continue;
-            for (int e = 0; e < n; ++e) std::fill(jobs[(size_t) e].out, jobs[(size_t) e].out + cpu::H, SENTINEL);
-            pool.run(jobs.data(), n);
-            for (int e = 0; e < n && !size_bad; ++e)
-                for (int i = 0; i < cpu::H; ++i)
-                    if (std::memcmp(&ref[(size_t) e * cpu::H + i], &got[(size_t) e * cpu::H + i], 4) != 0) {
-                        ++size_bad;
-                        break;
-                    }
-        }
-        std::printf("  %-44s %s (1, w-1, w, w+1, 10)\n", "batch sizes around the worker count",
-                    size_bad ? "*** NO ***" : "yes");
-        if (size_bad) ++bad;
-    }
-
-    // ---- and the number that matters for the ledger: c for one layer, 10 experts over 48 layers.
-    //
-    // BEST OF N, not a mean.  The first version divided a 10-run total by 10 and reported 6.604 ms per layer -
-    // 2.1 GB/s against L9's measured 42.55 - purely because a CUDA build was running on the same 6-core
-    // machine at the time.  A mean over a contended machine measures the contention; a best-of measures the
-    // instrument, and every other timing tool in this project already takes the best.  The spread is printed
-    // so a contended run is visible rather than being read as a regression.
-    {
-        const int REPS = 20;
-        std::vector<double> t((size_t) REPS, 0.0);
-        for (int r = 0; r < REPS; ++r) {
-            const double t0 = now_ms();
-            pool.run(jobs.data(), NEXP);
-            t[(size_t) r] = now_ms() - t0;
-        }
-        std::vector<double> sorted = t;
-        std::sort(sorted.begin(), sorted.end());
-        const double best = sorted.front(), median = sorted[sorted.size() / 2], worst = sorted.back();
-        const double gbs = (double) NEXP * cpu::BLOB / (best * 1e-3) / 1e9;
-        std::printf("\n  %-44s %7.3f ms   (%.1f GB/s)\n", "10 experts, one layer (best of 20)", best, gbs);
-        std::printf("  %-44s %7.3f / %7.3f ms   (spread %.2fx)\n", "median / worst", median, worst,
-                    median / (best > 0 ? best : 1));
-        std::printf("  %-44s %7.3f ms   -> %.1f tok/s for the full 48 layers\n", "extrapolated to 48 layers", best * 48,
-                    1000.0 / (best * 48));
-        std::printf("  L9 measured 42.55 GB/s on 6 cores; this pool uses %d workers (core 0 is left to the\n",
-                    pool.workers());
-        std::printf("  host loop), so %.1f GB/s x 6/%d = %.1f GB/s is the per-core comparison.\n", gbs, pool.workers(),
-                    gbs * 6.0 / pool.workers());
-        if (median / (best > 0 ? best : 1) > 1.5)
-            std::printf("  *** the spread is over 1.5x: this machine was CONTENDED and the median is not a\n"
-                        "      property of the pool.  Re-run on a quiet machine before quoting it. ***\n");
-    }
-
-    std::printf("\npool: %d failures\n", bad);
-    if (bad) return 1;
-    if (selftest) std::printf("pool_test OK\n");
-    return 0;
-#endif
 }

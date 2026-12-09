@@ -14,6 +14,7 @@
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/verify.hpp"
+#include "lamina/program/head_sampler.hpp"
 #include "lamina/program/prompt_plan.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/spec/suffix_drafter.hpp"
@@ -81,7 +82,8 @@ private:
         const char* finish = proto::kFinishLength;
         Clock::time_point d0{};   // the decode's start
         int64_t draft_offered = 0, draft_accepted = 0;
-        int64_t hits0 = 0, look0 = 0;   // the expert-cache hits of the decode, of all routed rows: the counts before
+        // the routed entries of the decode a GPU's VRAM held, all of them, and those read over PCIe: the counts before
+        int64_t hits0 = 0, look0 = 0, pcie0 = 0;
     };
     /// The expert tiers' counters over a request, as a TIERS line before its DONE (whose positional fields are
     /// upstream's protocol): the moves of every GPU's adaptive tier, the GPU tiers' work and prefetch (the first
@@ -113,6 +115,8 @@ private:
     bool next_line(std::string& out);   ///< the next request's line, the arena's swaps and the profile's save first
     void pp_line(int64_t done);
     void tr(const char* what, long long a = -1, long long b = -1);
+    /// Every tier's queued moves sent, landed and admitted: no copy may still land in a slot the prompt path borrows
+    void land_moves();
     void lead_tick(double all);   ///< `all`: the share of the part read
     TierCounters tier_counters();
     bool enc_unlend(std::string& why);
@@ -196,8 +200,9 @@ private:
     Clock::time_point lead_t0{};
     /// the penalty-history buffer: one row per window row (`penalty_rows`), allocated once for the widest window
     lamina::core::DeviceBuffer hist_buf;
-    std::vector<int32_t> hist_stage;
+    lamina::core::Mapped<int32_t> hist_rows;   // the windows' penalty rows, written here (Verifier::set_history)
     int32_t* d_hist = nullptr;
+    lamina::program::BiasRow bias_row;   // a request's logit_bias, the row the verifier's sampling adds
     int64_t rounds = 0;
     const int W = o.max_window();   // the widest window: the draft layer's, or prompt lookup's
     /// prompt lookup: the text so far, kept across requests (a conversation's next request shares its prefix)
@@ -216,7 +221,6 @@ private:
     std::vector<float> img_rows;
     std::vector<const float*> row_ptr;
     std::vector<lamina::core::ImgKey> req_imgs;
-    bool poisoned = false;   // the last request ended on non-finite logits: the next one reads its prompt anew
     TierCounters req_tiers{};
     /// The server's image encoder, which runs in this process, holds no VRAM of its own between pictures where the
     /// server has it borrow (its "vision" section's "lend"): for a new picture it asks for a GPU's last cache

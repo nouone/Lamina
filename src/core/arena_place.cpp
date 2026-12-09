@@ -14,6 +14,7 @@
 
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/pool.hpp"
+#include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/units.hpp"
 
 #include <algorithm>
@@ -52,7 +53,10 @@ public:
                 uint64_t seen = 0;
                 for (;;) {
                     const uint64_t g = go_.load(std::memory_order_acquire);
-                    if (g == seen) continue;
+                    if (g == seen) {
+                        lamina::platform::cpu_relax();
+                        continue;
+                    }
                     seen = g;
                     if (quit_.load()) return;
                     (*task_)(t);
@@ -72,7 +76,7 @@ public:
         done_.store(0, std::memory_order_relaxed);
         go_.fetch_add(1, std::memory_order_acq_rel);
         task(0);
-        while (done_.load(std::memory_order_acquire) < n_ - 1) {}
+        while (done_.load(std::memory_order_acquire) < n_ - 1) lamina::platform::cpu_relax();
     }
 
 private:
@@ -183,6 +187,90 @@ std::vector<std::pair<size_t, size_t>> ArenaExpertSource::plan_swaps(const std::
     return swaps;
 }
 
+// the places: the mapped blocks' blobs, each block's first and the (layer, expert) in each; how many (0: none)
+size_t ArenaExpertSource::index_places() {
+    const int64_t L = (int64_t) layer_base_.size(), E = n_expert_;
+    if (idx_.empty()) {   // each blob at its expert index
+        idx_.resize((size_t) (L * E));
+        for (int64_t i = 0; i < L * E; ++i) idx_[(size_t) i] = (int32_t) (i % E);
+    }
+    if (blk_.empty()) {
+        blk_.resize((size_t) (L * E));
+        for (int64_t i = 0; i < L * E; ++i) blk_[(size_t) i] = (int32_t) (i / E);
+    }
+    place_off_.assign((size_t) L + 1, 0);
+    auto placed = [&](int64_t i) { return idx_[(size_t) i] >= 0 && layer_mapped(blk_[(size_t) i]); };
+    for (int64_t i = 0; i < L * E; ++i)
+        if (placed(i)) ++place_off_[(size_t) blk_[(size_t) i] + 1];
+    for (int64_t b = 0; b < L; ++b) place_off_[(size_t) b + 1] += place_off_[(size_t) b];
+    const size_t n = (size_t) place_off_[(size_t) L];
+    if (n == 0) {
+        place_off_.clear();
+        return 0;
+    }
+    place_occ_.assign(n, -1);
+    for (int64_t i = 0; i < L * E; ++i)
+        if (placed(i)) place_occ_[(size_t) (place_off_[(size_t) blk_[(size_t) i]] + idx_[(size_t) i])] = (int32_t) i;
+    return n;
+}
+
+// the places whose experts are on no GPU (the slow ones alone with `slow_only`)
+int64_t ArenaExpertSource::cpu_places(const std::vector<uint8_t>& on_gpu, bool slow_only) const {
+    int64_t k = 0;
+    for (size_t q = 0; q < place_occ_.size(); ++q)
+        k += (!slow_only || place_slow_[q]) && on_gpu[(size_t) place_occ_[q]] == 0;
+    return k;
+}
+
+void ArenaExpertSource::swap_places(size_t q1, size_t q2, uint8_t* tmp) {
+    swap_blobs(place_addr(q1), place_addr(q2), (size_t) lay_->blob_bytes(place_block(q1)), tmp);
+}
+
+// the swaps at once, every core taking the next one through a buffer of its own; the bytes moved
+uint64_t ArenaExpertSource::swap_now(const std::vector<std::pair<size_t, size_t>>& swaps) {
+    Crew crew;
+    std::atomic<size_t> next{0};
+    std::vector<std::vector<uint8_t>> tmp((size_t) crew.size(), std::vector<uint8_t>(lay_->max_blob));
+    crew.run([&](int t) {
+        for (size_t k; (k = next++) < swaps.size();)
+            swap_places(swaps[k].first, swaps[k].second, tmp[(size_t) t].data());
+    });
+    uint64_t moved = 0;
+    for (const auto& [q1, q2] : swaps) {
+        note_swap(q1, q2);
+        moved += 2 * lay_->blob_bytes(place_block(q1));
+    }
+    return moved;
+}
+
+// LAMINA_LOAD_VERIFY: the two blobs of a swap made (in `buf`, room for the largest) read again from the model and
+// compared; false with the reason
+bool ArenaExpertSource::swap_verified(size_t q1, size_t q2, uint8_t* buf, std::string& why) {
+    for (const int32_t i : {place_occ_[q1], place_occ_[q2]}) {
+        const int64_t l = i / n_expert_, e = i % n_expert_;
+        if (!read_file_blob(l, e, buf, why)) return false;
+        if (std::memcmp(buf, blob(l, e), (size_t) lay_->blob_bytes(l)) != 0) {
+            why =
+                "layer " + std::to_string(l) + " expert " + std::to_string(e) + " differs from the model after a move";
+            return false;
+        }
+    }
+    return true;
+}
+
+// LAMINA_LOAD_VERIFY: every blob place() moved checked, the outcome added to `line`
+bool ArenaExpertSource::verify_swaps(const std::vector<std::pair<size_t, size_t>>& swaps, std::string& line) {
+    std::vector<uint8_t> buf(lay_->max_blob);
+    std::string why;
+    for (const auto& [q1, q2] : swaps)
+        if (!swap_verified(q1, q2, buf.data(), why)) {
+            line += "; LAMINA_LOAD_VERIFY: " + why;
+            return false;
+        }
+    line += "; LAMINA_LOAD_VERIFY: " + std::to_string(2 * swaps.size()) + " moved blobs equal to the model's";
+    return true;
+}
+
 bool ArenaExpertSource::place(const std::vector<int32_t>& rank, const std::vector<uint8_t>& on_gpu, std::string& line) {
     const auto& lay = *lay_;
     const int64_t L = (int64_t) layer_base_.size(), E = n_expert_;
@@ -193,82 +281,34 @@ bool ArenaExpertSource::place(const std::vector<int32_t>& rank, const std::vecto
     // LAMINA_ARENA_PLACE_DRY=1 (the A/B arm): times and reports, moves nothing, now or between requests
     const char* dry_env = std::getenv("LAMINA_ARENA_PLACE_DRY");
     place_dry_ = dry_env != nullptr && std::atoi(dry_env) != 0;
-    if (idx_.empty()) {   // each blob at its expert index
-        idx_.resize((size_t) (L * E));
-        for (int64_t i = 0; i < L * E; ++i) idx_[(size_t) i] = (int32_t) (i % E);
-    }
-    if (blk_.empty()) {
-        blk_.resize((size_t) (L * E));
-        for (int64_t i = 0; i < L * E; ++i) blk_[(size_t) i] = (int32_t) (i / E);
-    }
-    // the places: the mapped blocks' blobs, each block's first and the (layer, expert) in each
-    place_off_.assign((size_t) L + 1, 0);
-    for (int64_t i = 0; i < L * E; ++i)
-        if (idx_[(size_t) i] >= 0 && layer_mapped(blk_[(size_t) i])) ++place_off_[(size_t) blk_[(size_t) i] + 1];
-    for (int64_t b = 0; b < L; ++b) place_off_[(size_t) b + 1] += place_off_[(size_t) b];
-    const size_t n = (size_t) place_off_[(size_t) L];
+    const size_t n = index_places();
     if (n == 0) {
-        place_off_.clear();
         line = "--arena-place: no pinned, mapped blocks";
         return true;
     }
-    place_occ_.assign(n, -1);
-    for (int64_t i = 0; i < L * E; ++i)
-        if (idx_[(size_t) i] >= 0 && layer_mapped(blk_[(size_t) i]))
-            place_occ_[(size_t) (place_off_[(size_t) blk_[(size_t) i]] + idx_[(size_t) i])] = (int32_t) i;
 
     // ---- each place's read rate: every place once, then the slow ones again (the best of two)
     const auto t0 = Clock::now();
     const PlaceRates rates = time_places(
         n, [&](size_t q) -> const uint8_t* { return place_addr(q); },
         [&](size_t q) { return (uint64_t) lay.blob_bytes(place_block(q)); });
-    const std::vector<float>& gbs = rates.gbs;
-    const float cut = rates.cut;
     place_slow_.assign(n, 0);
     std::vector<float> slow_gbs;
     uint64_t slow_bytes = 0;
-    for (size_t q = 0; q < n; ++q) {
-        place_slow_[q] = gbs[q] < cut;
-        if (place_slow_[q]) {
-            slow_gbs.push_back(gbs[q]);
+    for (size_t q = 0; q < n; ++q)
+        if (rates.gbs[q] < rates.cut) {
+            place_slow_[q] = 1;
+            slow_gbs.push_back(rates.gbs[q]);
             slow_bytes += lay.blob_bytes(place_block(q));
         }
-    }
     std::sort(slow_gbs.begin(), slow_gbs.end());
     const double t_time = std::chrono::duration<double>(Clock::now() - t0).count();
-    auto cpu_in_slow = [&] {
-        int64_t k = 0;
-        for (size_t q = 0; q < n; ++q) k += place_slow_[q] && on_gpu[(size_t) place_occ_[q]] == 0;
-        return k;
-    };
-    int64_t cpu_n = 0;
-    for (size_t q = 0; q < n; ++q) cpu_n += on_gpu[(size_t) place_occ_[q]] == 0;
-    const int64_t cpu_slow = cpu_in_slow();
+    const int64_t cpu_n = cpu_places(on_gpu, false), cpu_slow = cpu_places(on_gpu, true);
     const std::vector<std::pair<size_t, size_t>> swaps = plan_swaps(rank, on_gpu);
 
-    // ---- the swaps, through a buffer per thread
+    // ---- the swaps
     const auto t1 = Clock::now();
-    uint64_t moved = 0;
-    Crew crew;
-    const int T = crew.size();
-    if (!place_dry_) {
-        std::atomic<size_t> next{0};
-        std::vector<std::vector<uint8_t>> tmp((size_t) T, std::vector<uint8_t>(lay.max_blob));
-        crew.run([&](int t) {
-            for (size_t k; (k = next++) < swaps.size();) {
-                uint8_t* p1 = place_addr(swaps[k].first);
-                uint8_t* p2 = place_addr(swaps[k].second);
-                const size_t bb = (size_t) lay.blob_bytes(place_block(swaps[k].first));
-                std::memcpy(tmp[(size_t) t].data(), p1, bb);
-                std::memcpy(p1, p2, bb);
-                std::memcpy(p2, tmp[(size_t) t].data(), bb);
-            }
-        });
-        for (const auto& [q1, q2] : swaps) {
-            note_swap(q1, q2);
-            moved += 2 * lay.blob_bytes(place_block(q1));
-        }
-    }
+    const uint64_t moved = place_dry_ ? 0 : swap_now(swaps);
     char buf[512];
     int len = std::snprintf(buf, sizeof buf,
                             "--arena-place: %zu places timed in %.1f s on %d cores, the fast ones ~%.1f "
@@ -280,32 +320,11 @@ bool ArenaExpertSource::place(const std::vector<int32_t>& rank, const std::vecto
                              (double) slow_bytes / kGiB, (double) slow_gbs[slow_gbs.size() / 2]);
     std::snprintf(buf + len, sizeof buf - (size_t) len,
                   "; of the %lld experts on no GPU, %lld were in them, %lld are; %zu pairs %s (%.2f GiB in %.1f s)",
-                  (long long) cpu_n, (long long) cpu_slow, (long long) cpu_in_slow(), swaps.size(),
+                  (long long) cpu_n, (long long) cpu_slow, (long long) cpu_places(on_gpu, true), swaps.size(),
                   place_dry_ ? "to swap (LAMINA_ARENA_PLACE_DRY: none moved)" : "swapped", (double) moved / kGiB,
                   std::chrono::duration<double>(Clock::now() - t1).count());
     line = buf;
-    // LAMINA_LOAD_VERIFY=1: every moved blob read again from the model and compared (a test)
-    if (const char* v = std::getenv("LAMINA_LOAD_VERIFY"); v != nullptr && std::atoi(v) != 0 && !place_dry_) {
-        std::vector<uint8_t> want(lay.max_blob);
-        std::string err;
-        int64_t checked = 0;
-        for (const auto& [q1, q2] : swaps)
-            for (const int32_t i : {place_occ_[q1], place_occ_[q2]}) {
-                const int64_t l = i / E, e = i % E;
-                if (!read_file_blob(l, e, want.data(), err)) {
-                    line += "; LAMINA_LOAD_VERIFY: " + err;
-                    return true;
-                }
-                if (std::memcmp(want.data(), blob(l, e), (size_t) lay.blob_bytes(l)) != 0) {
-                    line += "; LAMINA_LOAD_VERIFY: layer " + std::to_string(l) + " expert " + std::to_string(e) +
-                            " differs from the model after the move";
-                    return false;
-                }
-                ++checked;
-            }
-        line += "; LAMINA_LOAD_VERIFY: " + std::to_string(checked) + " moved blobs equal to the model's";
-    }
-    return true;
+    return place_dry_ || !load_verify() || verify_swaps(swaps, line);
 }
 
 size_t ArenaExpertSource::replan(const std::vector<int32_t>& rank, const std::vector<uint8_t>& on_gpu) {
@@ -317,33 +336,15 @@ size_t ArenaExpertSource::replan(const std::vector<int32_t>& rank, const std::ve
 }
 
 size_t ArenaExpertSource::replace_some(size_t max) {
-    const auto& lay = *lay_;
-    if (swap_buf_.size() < lay.max_blob) swap_buf_.resize(lay.max_blob);
-    // LAMINA_LOAD_VERIFY=1: both moved blobs read again from the model and compared (a test)
-    static const bool verify = [] {
-        const char* v = std::getenv("LAMINA_LOAD_VERIFY");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
+    if (swap_buf_.size() < lay_->max_blob) swap_buf_.resize(lay_->max_blob);
     for (size_t k = 0; k < max && pending_at_ < pending_.size(); ++k) {
         const auto [q1, q2] = pending_[pending_at_++];
-        uint8_t* p1 = place_addr(q1);
-        uint8_t* p2 = place_addr(q2);
-        const size_t bb = (size_t) lay.blob_bytes(place_block(q1));
-        std::memcpy(swap_buf_.data(), p1, bb);
-        std::memcpy(p1, p2, bb);
-        std::memcpy(p2, swap_buf_.data(), bb);
+        swap_places(q1, q2, swap_buf_.data());
         note_swap(q1, q2);
-        for (const int32_t i : {place_occ_[q1], place_occ_[q2]}) {
-            if (!verify) break;
-            const int64_t l = i / n_expert_, e = i % n_expert_;
-            std::string err;
-            if (!read_file_blob(l, e, swap_buf_.data(), err) || std::memcmp(swap_buf_.data(), blob(l, e), bb) != 0) {
-                std::fprintf(stderr,
-                             "ArenaExpertSource: LAMINA_LOAD_VERIFY: layer %lld expert %lld differs from the "
-                             "model after a swap between requests %s\n",
-                             (long long) l, (long long) e, err.c_str());
-                std::abort();
-            }
+        std::string why;
+        if (load_verify() && !swap_verified(q1, q2, swap_buf_.data(), why)) {
+            std::fprintf(stderr, "ArenaExpertSource: LAMINA_LOAD_VERIFY: %s (a swap between requests)\n", why.c_str());
+            std::abort();
         }
     }
     return pending_.size() - pending_at_;

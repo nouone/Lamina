@@ -7,7 +7,9 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lamina::core {
@@ -56,17 +58,53 @@ bool gpu_shares_memory(int device);
 /// calls the driver, in submission order whatever its stream: what is queued behind a long queue waits for all of it.
 bool gpu_wddm(int device);
 
+/// A PCI bus id's domain, bus and device: "[domain:]bus:device[.function]" in hexadecimal, as CUDA ("0000:10:00.0") and
+/// nvidia-smi ("00000000:10:00.0") write it or a user shortens it ("10:00.0"); nullopt for another text.
+struct PciBus {
+    uint64_t domain = 0, bus = 0, device = 0;
+    bool operator==(const PciBus&) const = default;
+};
+std::optional<PciBus> parse_pci_bus(std::string_view id);
+
+/// A card's number as a spec gives it: decimal digits alone, at most int's largest; nullopt for another text (a longer
+/// number too, which no card has).
+std::optional<int> card_number(std::string_view spec);
+
+/// A card as find_cards sees it: its number (CUDA's ordinal, or nvidia-smi's index), name, PCI bus id and UUID.
+struct CardName {
+    int number = -1;
+    std::string name, bus_id, uuid;
+};
+
+/// The cards `spec` (trimmed) names by find_gpu's rules, their places in `cards`; the engine's find_gpu and lamina's
+/// (src/server/config.cpp, nvidia-smi's numbers) word what they find.
+std::vector<size_t> find_cards(const std::vector<CardName>& cards, std::string_view spec);
+
 /// The ordinal `spec` names: an ordinal ("2"), a UUID or a prefix of it that only one card has ("GPU-f26e9ba6"), a PCI
 /// bus id ("10:00.0", "0000:10:00.0", nvidia-smi's "00000000:10:00.0"), or a name or a part of one that only one card
 /// has ("RTX 3090", case-insensitive; a whole name wins over a part of another; a number no ordinal is, as a word of
 /// one: "3090", not "7").  -1
 /// with `why` when none or several match (then each one's ordinal, name and UUID).  lamina's find_gpu
-/// (src/server/config.cpp) reads names the same way.
+/// (src/server/config.cpp) reads names the same way (find_cards).
 int find_gpu(const std::vector<GpuInfo>& gpus, const std::string& spec, std::string& why);
 
-/// The main GPU where none is named, as lamina -m picks one (src/server/config.cpp pick_main_gpu): of the cards of
-/// compute capability 8.0 or newer, those not in the desktop's use (gpu_in_desktop_use) first, then the most VRAM,
-/// then the lower ordinal; -1 where none is.  No CUDA context is made.
+/// A card as pick_main_card sees it: its number, compute capability (x 10; 0 where its list does not say, kept),
+/// whether the desktop uses it, its memory (in one unit for every card), and whether the caller lets it run the model.
+struct MainCard {
+    int number = -1;
+    int cc = 0;
+    bool display = false;
+    int64_t memory = 0;
+    bool allowed = true;
+};
+
+/// The main GPU's rule, the engine's (pick_main_gpu) and lamina's (src/server/config.cpp, nvidia-smi's list): of the
+/// allowed cards of compute capability 8.0 or newer, those the desktop does not use first, then the most memory, then
+/// the lower number; its place in `cards`, -1 where none is.
+int pick_main_card(const std::vector<MainCard>& cards);
+
+/// The main GPU where none is named, by pick_main_card's rule (the desktop's use: gpu_in_desktop_use); its ordinal, -1
+/// where none is.  No CUDA context is made.
 int pick_main_gpu(const std::vector<GpuInfo>& gpus);
 
 /// A GPU another part of this process keeps memory on (lamina's image encoder runs in the server's process,
@@ -74,7 +112,9 @@ int pick_main_gpu(const std::vector<GpuInfo>& gpus);
 /// none.
 void gpu_keep(int device, bool keep);
 /// The context a query made on `device`, a GPU the engine then leaves out, goes with all it holds
-/// (cudaDeviceReset), unless the card is kept (gpu_keep): then nothing is done.  `device` is current after it.
+/// (cudaDeviceReset), unless the card is kept (gpu_keep): then nothing is done.  A keep asked while the reset runs
+/// waits for it, so the keeper's context is made after it.  After a reset `device` is current without a context: the
+/// caller makes its own card current before its next CUDA call (which would make one on `device` again).
 void gpu_reset_unused(int device);
 
 /// What another part of this process will borrow of `device` between requests (lamina's image encoder, where
@@ -94,8 +134,11 @@ struct GpuProbe {
     bool display = true;
     bool display_known = false;
 };
-/// The devices' probes: their links woken together (copies until each link is at its full PCIe generation, 0.4-0.5 s
-/// here), then each one's copies timed alone; `main_device` current after.
+/// The devices' probes: their links woken together (copies until each link is at its full PCIe generation, up to 0.6
+/// s here), then each one's copies timed alone (0.22 s for three cards); a rate measured on a link NVML saw at its full
+/// generation kept for the boot (boot_cache.hpp: gpu-links.txt, by bus id and UUID; LAMINA_LINK_CACHE names another
+/// file, 0 none), and a later start's card read from there instead.  The desktop's use read each time.  `main_device`
+/// current after.
 std::vector<GpuProbe> probe_gpus(const std::vector<int>& devices, int main_device);
 
 /// GPUs' clocks locked while the engine generates (--second-gpu-clocks): under a tier's short shares the driver lowers
@@ -130,10 +173,12 @@ public:
     /// Whether `device` runs at its locked clocks: its lock was set kAtSpeedSeconds ago or longer.  True as well for
     /// a device without a lock of its own and when the locks were refused (the driver's clocks, as without them).
     bool at_speed(int device) const;
-    /// A lock is at speed 0.55 s after NVML returns (an RTX 3090, 100 ms samples).
+    /// A lock is at speed 0.55 s after NVML returns (an RTX 3090's power, 100 ms samples).  A measured constant:
+    /// NVML's own clock readings, under Windows at least, move in steps of about a second (that card's read its lock
+    /// 1.0-2.0 s after it was set), too coarse to wait on.
     static constexpr double kAtSpeedSeconds = 0.6;
     /// The locks of the object that held some, released on the calling thread: for an exit that runs no destructor
-    /// (std::exit runs it by itself; std::_Exit does not).
+    /// (std::exit runs it by itself; std::_Exit does not).  After a lock its thread is setting; none is set after it.
     static void release_now();
 
 private:
@@ -147,6 +192,7 @@ private:
     void start();
     bool set(bool lock);
     bool set_one(const Gpu& g, bool lock);
+    bool set_from_thread(const Gpu& g, bool lock);
     static bool nvml_lock(const Gpu& g, bool lock, std::string* why);
     std::vector<Gpu> gpus_;
     State* st_ = nullptr;

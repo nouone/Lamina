@@ -75,6 +75,8 @@ inline constexpr int64_t kTrainedContext = 262144;
 /// The shape the kernels are compiled for first (Flash-Next's).  A kernel that fixes a dimension at compile time
 /// asserts it against the shape it is instantiated for (kCompiledShapes).
 inline constexpr ModelGeometry kCompiledGeometry{};
+/// The RMS norms' epsilon the kernels are compiled for (read_geometry refuses a file of another)
+inline constexpr float kRmsEps = (float) kCompiledGeometry.rms_eps;
 
 /// Qwen4-35B-A3B: Flash-Next's layers at a smaller width (40 layers, 256 experts, a token's 8, a hidden width of 2048,
 /// the PLE table's rows of 128 values), its MTP block inside the file (blk.40)
@@ -101,6 +103,9 @@ inline constexpr ModelGeometry qwen4_a3b_geometry() {
 inline constexpr ModelGeometry kCompiledShapes[] = {kCompiledGeometry, qwen4_a3b_geometry()};
 inline constexpr int kShapeCount = (int) (sizeof kCompiledShapes / sizeof kCompiledShapes[0]);
 inline constexpr int kShapeFlashNext = 0, kShapeQwen4A3B = 1;
+/// Each compiled shape's model, for messages
+inline constexpr const char* kShapeTitles[] = {"Qwen3.8-Flash-Next", "Qwen4-35B-A3B"};
+static_assert(sizeof kShapeTitles / sizeof kShapeTitles[0] == kShapeCount, "a title for each compiled shape");
 
 /// The compiled shape whose kernel dimensions `g` has (the widths, the heads, the experts a token takes; not the layer
 /// count, the routed experts' count or the vocabulary), or -1
@@ -119,6 +124,18 @@ inline constexpr int compiled_shape(const ModelGeometry& g) {
     return -1;
 }
 
+/// The compiled shape whose gated delta net `g`'s is (its key and value heads, their width, the conv's channels), or
+/// -1: a model of another family with that GDN reads its prompts through that shape's chunkwise recurrence
+inline constexpr int gdn_shape(const ModelGeometry& g) {
+    for (int s = 0; s < kShapeCount; ++s) {
+        const ModelGeometry& c = kCompiledShapes[s];
+        if (g.ssm_k_heads == c.ssm_k_heads && g.ssm_v_heads == c.ssm_v_heads && g.ssm_state_size == c.ssm_state_size &&
+            g.ssm_conv_channels == c.ssm_conv_channels)
+            return s;
+    }
+    return -1;
+}
+
 /// The compiled shape by its hidden width alone (the kernels' wrappers that are handed a width): -1 for none
 inline constexpr int shape_of_width(int64_t n_embd) {
     for (int s = 0; s < kShapeCount; ++s)
@@ -126,8 +143,10 @@ inline constexpr int shape_of_width(int64_t n_embd) {
     return -1;
 }
 
-/// f(std::integral_constant<int, S>{}) for shape S: a run-time index to a template's instance
+/// f(std::integral_constant<int, S>{}) for shape S: a run-time index to a template's instance.  `shape` is one of
+/// kCompiledShapes' (its callers refused a geometry compiled_shape or shape_of_width gives -1 for).
 template <class F> inline void with_shape(int shape, F&& f) {
+    static_assert(kShapeCount == 2, "with_shape: a case for each compiled shape");
     switch (shape) {
         case kShapeQwen4A3B: f(std::integral_constant<int, kShapeQwen4A3B>{}); break;
         default: f(std::integral_constant<int, kShapeFlashNext>{}); break;

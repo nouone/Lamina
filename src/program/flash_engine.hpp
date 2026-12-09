@@ -62,12 +62,36 @@ public:
     };
     struct SessionFree {   // what session_init takes outside sbuf, after everything below that uses it
         lamina::core::SessionState& s;
-        const lamina::core::ModelGeometry& g;
-        ~SessionFree() { lamina::core::session_free(s, g); }
+        ~SessionFree() { lamina::core::session_free(s); }
     };
     /// --dump-routing's file, closed at every return (lamina's process starts the engine again after an unload)
     struct FileClose {
         void operator()(std::FILE* f) const { std::fclose(f); }
+    };
+    /// A cache's profile fill at the start (queue_fill): its copies from the arena on a stream of its GPU
+    struct Fill {
+        int device = -1;
+        lamina::core::ExpertCache* cache = nullptr;
+        lamina::core::Stream stream;
+        lamina::core::ExpertCache::SlotFill first, last;   // read back once landed
+        uint64_t bytes = 0;
+        std::string who;   // its GPU, for the log
+    };
+    /// The fills in flight: landed once every GPU's is queued (land_fills), else waited for at the engine's end, before
+    /// the caches they fill and the arena they read go
+    struct Fills {
+        std::vector<Fill> v;
+        Clock::time_point t0{};   // the first one queued
+        Fills() = default;
+        Fills(const Fills&) = delete;
+        Fills& operator=(const Fills&) = delete;
+        ~Fills() { wait(); }
+        void wait() {
+            for (Fill& f : v) {
+                const lamina::core::OnDevice on(f.device);
+                (void) cudaStreamSynchronize(f.stream);
+            }
+        }
     };
     /// A GPU tier: its cache, its residency and its adaptive tier
     struct TierSlot {
@@ -134,6 +158,8 @@ public:
     lamina::core::ExpertCache xcache;
     std::vector<std::pair<int32_t, int32_t>> profile;
     int64_t prefilled = 0;
+    std::vector<lamina::core::ExpertCache::SlotFill> main_fill;   // the arena's experts of the profile fill, queued
+                                                                  // with the tiers' (make_tiers)
     Drive drive;
     std::unique_ptr<std::FILE, FileClose> routing;
     std::vector<int64_t> produced;
@@ -160,7 +186,7 @@ public:
     int64_t stay1 = 0;
     int64_t stay2 = 0;   // the slots below which the GPUs' experts stay there
     std::vector<int32_t> profile_rank;
-    std::string adapt_err;
+    Fills fills_in_flight;   // the profile's (last: waited for before any cache or the arena goes)
 
     bool ram_fits(uint64_t arena_bytes);
     bool load_experts();
@@ -169,6 +195,15 @@ public:
                          std::string& e);
     bool verify_from_model(lamina::core::ExpertCache& cache, int32_t slot, int64_t layer, int64_t expert,
                            std::string& e);
+    /// `list` of `cache` (on `device`) queued on a stream of their own (fills_in_flight); false with the reason,
+    /// nothing of them then in flight
+    bool queue_fill(lamina::core::ExpertCache& cache, int device,
+                    const std::vector<lamina::core::ExpertCache::SlotFill>& list, const std::string& who,
+                    std::string& e);
+    /// Every fill queued waited for and its first and last slots read back and compared; false with the reason
+    bool land_fills(std::string& e);
+    /// `cache`'s fill in flight waited for and dropped (the cache about to go)
+    void forget_fill(const lamina::core::ExpertCache& cache);
     void start_ple_ram();
     uint64_t worst_loan(bool off);
     uint64_t worst_loan(bool off, int64_t chunk);
@@ -176,6 +211,8 @@ public:
     PromptPath::Inputs prompt_inputs();
     bool make_verifier(lamina::core::Verifier& ver, bool use_mtp);
     void hook_verifier(lamina::core::Verifier& ver);
+    /// --pcie-frac in the drive's unit (core::kPcieShareOne a layer's misses)
+    int pcie_share() const;
 
 private:
     int select_gpus();   ///< the GPUs: the main one, the tiers named (their contexts made beside the loads), the stack
@@ -200,7 +237,7 @@ private:
 /// LAMINA_TRACE's VRAM marks (the start's and the modes')
 void mem_mark(const char* where);
 /// Says once a GPU's CUDA stack limit was grown by a kernel's frame (the modes ask after each request)
-void check_stack_limit(int dev, int main_dev);
+void check_stack_limit(int dev);
 /// --prefill-profile: a stage's GPU ms per section since `before` (null: since the start)
 void print_sections(const char* stage, const lamina::prefill::PrefillStats& now,
                     const lamina::prefill::PrefillStats* before);

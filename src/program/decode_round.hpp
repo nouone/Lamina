@@ -46,6 +46,8 @@ public:
     DecodeRound(lamina::core::Verifier& ver, lamina::core::MtpDrafter& mtp, Drive& drive,
                 lamina::spec::SuffixDrafter& lookup, int64_t& rounds, const Options& o,
                 const std::vector<int64_t>& eos_ids, int64_t max_context, int adapt_every, bool use_mtp);
+    /// Joins the tiers' update a window's tail started (Drive::start_adapt), on every way out of a step: an exception
+    /// after the tail too, which unwinds the engine whose tiers the update reads
     ~DecodeRound();
     DecodeRound(const DecodeRound&) = delete;
     DecodeRound& operator=(const DecodeRound&) = delete;

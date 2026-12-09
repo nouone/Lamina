@@ -7,6 +7,8 @@
 // use it, for the first GPU's cache and for a second GPU's.
 #pragma once
 
+#include "lamina/core/adaptive_policy.hpp"
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
 
@@ -20,6 +22,10 @@
 
 namespace lamina::core {
 
+/// Whether a blob a tier may copy - an expert in RAM - lies in pageable memory (AdaptiveTier::guarded).  An expert only
+/// in VRAM is none: it never moves (a pinned layer's expert 0 among them, which is no test of its layer).
+bool pageable_blobs(const ExpertSource& src, int64_t n_layers, int64_t n_expert);
+
 class AdaptiveTier {
 public:
     AdaptiveTier() = default;
@@ -29,16 +35,17 @@ public:
 
     /// `host_res` is the residency table (n_layers x n_expert, slot or kNotResident) the dispatch reads (the verify
     /// windows take a snapshot of it; a device copy of it is its owner's to refresh); up to `max_moves` experts move
-    /// per call.  `device`: the cache's GPU (its stream and copies), `main_device` current again afterwards.
+    /// per call.  `device`: the cache's GPU (its stream and copies); the device current before a call is current again
+    /// after it.
     /// `deterministic_adapt` settles the prior epoch, submits the next one as a full batch, and orders equal gains
     /// by tuple; false preserves the asynchronous gain-only policy.
     bool init(ExpertCache& cache, ExpertSource& src, std::vector<int32_t>& host_res, int64_t n_layers, int64_t n_expert,
-              int max_moves, std::string& err, int device = -1, int main_device = 0, bool deterministic_adapt = false);
+              int max_moves, std::string& err, int device = -1, bool deterministic_adapt = false);
     bool on() const { return res_ != nullptr; }
-    /// The source has layers in pageable memory: their copies go through a pinned staging ring, at most kMaxFlying
-    /// batches fly, and the mid-window pump waits for the second GPU's rows (`Verifier::set_rows_in`).  A copy from a
-    /// pageable source makes cudaMemcpyBatchAsync block the host thread that launches the second GPU's graphs, while
-    /// the main GPU spins on that GPU's flag.
+    /// The source has blobs in pageable memory (pageable_blobs): their copies go through a pinned staging ring, at most
+    /// kMaxFlying batches fly, and the mid-window pump waits for the second GPU's rows (`Verifier::set_rows_in`).  A
+    /// copy from a pageable source makes cudaMemcpyBatchAsync block the host thread that launches the second GPU's
+    /// graphs, while the main GPU spins on that GPU's flag.
     bool guarded() const { return guard_; }
     /// An empty slot sized for `layer`'s experts.
     void add_free(int64_t layer, int32_t slot) { free_[(size_t) layer].push_back(slot); }
@@ -69,7 +76,6 @@ public:
     /// Its GPU sleeps (--second-gpu-sleep-us): an update queues no move while it does, and the tiers before it count
     /// its experts in full, the CPU's as they are for that time.  Between updates.
     void set_asleep(bool on) { asleep_ = on; }
-    bool asleep() const { return asleep_; }
 
     /// Ranks and queues this call's moves, then decays `usage` (n_layers x n_expert) unless `decay` is false (a tier
     /// ranked before another on the same counts).  The queued moves whose residents are still in place give way to
@@ -93,6 +99,9 @@ public:
     /// Unpaced: the copies still wait for `ev` (the work that may read their slots), as paced ones do.
     void set_after(cudaEvent_t ev) { after_ = ev; }
     bool pump(uint64_t budget, uint64_t& sent, std::string& err);
+    /// Every queued move sent now, as far as one pump goes (a guarded one stops at its flight cap): unpaced, staged
+    /// first.
+    bool pump_all(std::string& err);
 
     /// Moves into slots outside its free lists (the prompt path's lent slots, given back): (layer, expert, slot)
     /// each, sent at once in batches of about `batch` bytes; each is admitted by apply_pending once its batch lands.
@@ -101,7 +110,7 @@ public:
     /// A running average of the copies' measured rate (bytes per ms), 0 until the first timed ones have landed.
     double copy_rate() const { return rate_; }
     /// Admits the moves whose copies have landed into `host_res`; `wait` sends the queued ones and
-    /// blocks until they have landed.
+    /// blocks until they have landed (until those sent have, when a copy fails: the next update reports it).
     void apply_pending(bool wait);
 
     int64_t swaps = 0, fills = 0;   ///< experts moved into an occupied / an empty slot
@@ -118,7 +127,7 @@ private:
     std::vector<int32_t>* res_ = nullptr;
     int64_t n_layers_ = 0, n_expert_ = 0;
     int max_moves_ = 0;
-    int dev_ = -1, main_ = 0;
+    int dev_ = -1;
     bool paced_ = false;
     cudaEvent_t after_ = nullptr;
     std::vector<const AdaptiveTier*> uppers_, lowers_;
@@ -126,10 +135,12 @@ private:
     bool asleep_ = false;
     bool deterministic_ = false;
     int64_t frozen_ = 0;
-    std::vector<uint8_t> blocked_;             // per (layer, expert): not a candidate, rebuilt each call
-    std::vector<uint8_t> upper_has_;           // per (layer, expert), rebuilt each call
-    std::vector<uint8_t> lower_has_;           // per (layer, expert), rebuilt each call
-    std::vector<std::vector<int32_t>> free_;   // per layer
+    std::vector<uint8_t> blocked_;                         // per (layer, expert): not a candidate, rebuilt each call
+    std::vector<uint8_t> upper_has_;                       // per (layer, expert), rebuilt each call
+    std::vector<uint8_t> lower_has_;                       // per (layer, expert), rebuilt each call
+    std::vector<std::vector<int32_t>> free_;               // per layer
+    std::vector<std::pair<float, int32_t>> cand_, vict_;   // a layer's candidates and residents by use (rank_layer)
+    std::vector<AdaptiveMoveOrder> moves_;                 // this update's moves, ranked
     // The queued moves in order and their (residency index, slot) once landed: [0, admitted_) admitted, up to sent_
     // sent (and off_ bytes of the next), up to staged_ with their residents evicted.
     std::vector<Move> queued_;
@@ -140,17 +151,17 @@ private:
     size_t landed_ = 0;
     float decay_ = 0.7f;
     uint64_t off_ = 0;
-    cudaEvent_t t0_ = nullptr, t1_ = nullptr;   // around the last timed copies, whose `timed_` bytes have not landed
+    Event t0_, t1_;   // around the last timed copies, whose `timed_` bytes have not landed
     uint64_t timed_ = 0;
     double rate_ = 0;
     std::string failed_;   // a copy apply_pending could not submit
-    cudaStream_t stream_ = nullptr;
+    Stream stream_;
     // the batches in flight, oldest first: a ring of events, each with the moves sent when it was recorded
     static constexpr int kBatches = 64;
-    // bounds outstanding copy batches so the enqueue can never
-    // block the host thread that launches the second GPU's graphs
+    // a guarded tier's batches in flight at most: an enqueue never blocks the host thread that launches the second
+    // GPU's graphs
     static constexpr size_t kMaxFlying = 2;
-    cudaEvent_t evs_[kBatches] = {};
+    Event evs_[kBatches];
     size_t batch_sent_[kBatches] = {};
     int first_ = 0, flying_ = 0;
     // a call's copies, sent as one batch (copy_blobs)
@@ -161,17 +172,33 @@ private:
     // sources are always pinned.  A block is held by the batch whose copy reads it and returns to the free list when
     // that batch retires.
     bool guard_ = false;
-    uint8_t* stage_arena_ = nullptr;
+    HostAlloc stage_arena_;
     static constexpr size_t kStageBlock = 8u << 20;
     static constexpr size_t kStageBlocks = 8;
     std::vector<size_t> stage_free_, stage_used_;
     std::vector<std::vector<size_t>> batch_stage_;   // per ring slot: the blocks its batch reads
-    bool stage_blocked_ = false;                     // copy() could not stage: the pump stops early
-    size_t staged_now_ = 0;                          // slices staged into the batch being built
+    static constexpr const char* kSyncFailed = "adaptive tier: refill synchronization failed";
+    static constexpr const char* kCopyFailed = "adaptive tier: a refill copy failed";
+    // adapt's steps
+    bool latched(std::string& err) const;   // a copy failure an update latched, into `err`
+    void drop_unstaged();
+    void forget_admitted();
+    void mark_others();
+    void rank(const std::vector<float>& usage);
+    void rank_layer(int64_t l, const std::vector<float>& usage);
+    void queue();
+    bool submit_now(std::string& err);
+    void make_staging();
     uint64_t bytes_of(const Move& m) const;
     void evict(const Move& m);
-    bool copy(const Move& m, uint64_t off, uint64_t n, std::string& err);
+    // what copy() did with a slice: queued; blocked, no staging block free (the pump stops; blocks come back as
+    // batches retire); failed (err)
+    enum class Copied { queued, blocked, failed };
+    Copied copy(const Move& m, uint64_t off, uint64_t n, std::string& err);
+    bool room_to_send();
+    bool begin_batch(bool worth, bool& timed, std::string& err);
     bool send(std::string& err);
+    bool send_rest(std::string& err);
     bool time_begin(bool worth);
     bool end_batch(bool timed, uint64_t bytes, std::string& err);
     void retire();

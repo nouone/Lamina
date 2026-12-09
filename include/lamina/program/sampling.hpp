@@ -1,5 +1,5 @@
-// include/lamina/program/sampling.hpp - a request's sampling keys (GEN ... temperature= top_p= ...) as the engine paths
-// read them, the seed its draws start from, the device sampler's chain they make (lamina/kernels/sampler.hpp:
+// include/lamina/program/sampling.hpp - a request's sampling keys (GEN ... temperature= top_p= bias= ...) as the engine
+// paths read them, the seed its draws start from, the device sampler's chain they make (lamina/kernels/sampler.hpp:
 // llama.cpp's order), and the id lists of the paths' command lines and requests.  The paths sample their head's rows
 // on the GPU (head_sampler.hpp; Flash-Next's verifier after its graph).
 #pragma once
@@ -9,11 +9,14 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace lamina::program {
@@ -40,10 +43,36 @@ inline unsigned long long draw_seed(unsigned long long seed) {
 /// The penalties' window at most: the history a row's pick counts (the device holds that many tokens a row)
 constexpr int kPenaltyWindow = 4096;
 
+/// A token's logit_bias: added to its logit before the penalties and filters; -inf bans it
+using TokenBias = std::pair<int32_t, float>;
+
+/// The bias key's value, "<id>:<bias>,...": ids decimal in [0, 2^31), biases finite or -inf.  False (out cleared) for
+/// anything else, an empty list among it.
+inline bool parse_bias(const char* s, std::vector<TokenBias>& out) {
+    out.clear();
+    for (;;) {   // an entry, then the end or a comma and the next one
+        const char* colon = std::strchr(s, ':');
+        int32_t id = 0;
+        const std::from_chars_result r = colon != nullptr ? std::from_chars(s, colon, id) : std::from_chars_result{};
+        char* e = nullptr;
+        const float b = colon != nullptr ? std::strtof(colon + 1, &e) : 0.f;
+        if (colon == nullptr || r.ec != std::errc{} || r.ptr != colon || id < 0 || e == colon + 1 ||
+            (*e != ',' && *e != '\0') || std::isnan(b) || b == std::numeric_limits<float>::infinity()) {
+            out.clear();
+            return false;
+        }
+        out.emplace_back(id, b);
+        if (*e == '\0') return true;
+        s = e + 1;
+    }
+}
+
 struct Sampling {
     float temperature = 0.f, top_p = 1.f, min_p = 0.f, repeat = 1.f, freq = 0.f, present = 0.f;
     int top_k = 20, last_n = 0;
     unsigned long long seed = 0;   // 0: none given (draw_seed: the clock's)
+    std::vector<TokenBias> bias;   // logit_bias (bias=), the request's tokens in its order
+    bool bias_bad = false;         // a bias= value parse_bias refused
     /// a request's key=value: true when it is one of the sampler's
     bool set(const std::string& key, const char* v) {
         if (key == "temperature") temperature = std::strtof(v, nullptr);
@@ -55,15 +84,34 @@ struct Sampling {
         else if (key == "penalty_freq") freq = std::strtof(v, nullptr);
         else if (key == "penalty_present") present = std::strtof(v, nullptr);
         else if (key == "seed") seed = std::strtoull(v, nullptr, 10);
+        else if (key == "bias") bias_bad = !parse_bias(v, bias);
         else return false;
         return true;
     }
 };
 
+/// A request's bias against a vocabulary of n_vocab: "" or what is wrong with it - a value parse_bias refused, a token
+/// outside the vocabulary or given twice, every token banned
+inline std::string bias_problem(const Sampling& q, int64_t n_vocab) {
+    if (q.bias_bad) return "bad request: logit_bias";
+    std::vector<int32_t> ids;
+    int64_t bans = 0;
+    for (const TokenBias& b : q.bias) {
+        if (b.first >= n_vocab) return "a logit_bias token is outside the vocabulary";
+        ids.push_back(b.first);
+        bans += b.second == -std::numeric_limits<float>::infinity();
+    }
+    std::sort(ids.begin(), ids.end());
+    if (std::adjacent_find(ids.begin(), ids.end()) != ids.end()) return "a logit_bias token is given twice";
+    if (bans > 0 && bans == n_vocab) return "logit_bias bans every token";
+    return "";
+}
+
 /// A request's keys as the device sampler's chain, every path's one rule: greedy at a temperature of 0 or below; top_k
 /// as given (the chain keeps 1 to 64 candidates: 0 or more than 64 keep 64); min_p within 0 .. 1; the penalties counted
 /// over the last penalty_last_n tokens (kPenaltyWindow at most) where one of them is set and the window is above 0
-/// (llama.cpp's sampler takes a window below 1 as none); the seed draw_seed's.
+/// (llama.cpp's sampler takes a window below 1 as none); the seed draw_seed's.  The bias is the path's to add: a device
+/// row (head_sampler.hpp's BiasRow) in logit_bias.
 inline lamina::kernels::SamplerParams sampler_params(const Sampling& q) {
     lamina::kernels::SamplerParams p;
     p.greedy = q.temperature <= 0.f;

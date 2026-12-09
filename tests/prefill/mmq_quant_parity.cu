@@ -1,12 +1,14 @@
 // mmq_quant_parity - the prompt experts' q8_1 inputs, each in one kernel, byte for byte the pair it replaces:
 //   mmq::quantize_f16 with row ids (the routed rows from the FP16 input) against gather_rows16_f32 + mmq::quantize,
 //   mmq::swiglu_quantize (H) against mmq::swiglu + mmq::quantize (gate/up rows split and interleaved),
-//   and both with a Hadamard rotation in them (`signs`) against hadamard_rows between the pair,
+//   and both with a Hadamard rotation in them (`signs`; H's from either gate/up layout) against hadamard_rows between
+//   the pair,
 // for every q8_1 layout MMQ reads (D4: Q8_0 IQ4_NL Q2_0 IQ3_S, DS4: Q5_1 Q4_K, D2S6: Q2_K), on rows routed as the
 // prompt path routes them (10 of 512 experts a token, grouped by expert), with an all-zero token and row counts that
 // are multiples of nothing.  --bench: both forms at a batch of 8192 rows (the engine's), ms and the rows' bytes moved.
 // And the engine's own q8_1 rows (quantize_q8_1_rows, the GPU experts' activations) against ggml's
-// quantize_row_q8_1_cuda, built as llama.cpp builds it (fast math): the same blocks, scales, sums and codes.
+// quantize_row_q8_1_cuda, built as llama.cpp builds it (fast math): the same blocks byte for byte, but a sum ggml
+// rounds to inf, which the engine keeps finite.
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/prefill/kernels.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
@@ -17,7 +19,6 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -27,9 +28,8 @@
 #include <vector>
 
 // ggml-cuda's quantize.cuh (its common.cuh's internals stay out of this file)
-void quantize_row_q8_1_cuda(const float* x, const int32_t* ids, void* vy, ggml_type type_src0, int64_t ne00,
-                            int64_t s01, int64_t s02, int64_t s03, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
-                            cudaStream_t stream);
+void quantize_row_q8_1_cuda(const void* x, ggml_type type_src1, void* vy, int64_t ne00, int64_t s01, int64_t s02,
+                            int64_t s03, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
 namespace {
 namespace mmq = lamina::prefill::mmq;
@@ -185,26 +185,27 @@ void rotated_case(int64_t T, std::mt19937& rng, cudaStream_t s) {
                        std::to_string(qb) + " bytes differ");
 
     std::normal_distribution<float> gate(0.0f, 4.0f), up(0.0f, 2.0f);
-    std::vector<float> gu((size_t) (rows * 2 * FF));
-    for (int64_t r = 0; r < rows; ++r)
-        for (int64_t k = 0; k < FF; ++k) {
-            gu[(size_t) (r * 2 * FF + k)] = gate(rng);
-            gu[(size_t) (r * 2 * FF + FF + k)] = up(rng);
-        }
-    Dev gd(gu.size() * 4), h((size_t) rows * FF * 4);
-    ck(cudaMemcpy(gd.p, gu.data(), gu.size() * 4, cudaMemcpyHostToDevice), "gu");
     const size_t qh = mmq::q8_bytes(rows, FF);
-    Dev ha(qh), hf(qh);
-    ck(cudaMemset(ha.p, 0xA5, qh), "fill");
-    ck(cudaMemset(hf.p, 0xA5, qh), "fill");
-    mmq::swiglu(gd.as<float>(), h.as<float>(), rows, FF, false, s);
-    lamina::kernels::hadamard_rows(h.as<float>(), h.as<float>(), rows, FF, sh.as<float>(), s);
-    mmq::quantize(h.as<float>(), nullptr, ha.p, (int) GGML_TYPE_IQ3_S, FF, FF, rows, s);
-    mmq::swiglu_quantize(gd.as<float>(), hf.p, (int) GGML_TYPE_IQ3_S, rows, FF, false, s, sh.as<float>());
-    ck(cudaStreamSynchronize(s), "sync");
-    d = diff_bytes(ha, hf, qh);
-    report(d == 0, "H rotated, " + std::to_string(rows) + " rows: " + std::to_string(d) + " of " + std::to_string(qh) +
-                       " bytes differ");
+    Dev gd((size_t) (rows * 2 * FF) * 4), h((size_t) rows * FF * 4), ha(qh), hf(qh);
+    for (bool il : {false, true}) {   // gate/up rows split and interleaved
+        std::vector<float> gu((size_t) (rows * 2 * FF));
+        for (int64_t r = 0; r < rows; ++r)
+            for (int64_t k = 0; k < FF; ++k) {
+                gu[(size_t) (il ? r * 2 * FF + 2 * k : r * 2 * FF + k)] = gate(rng);
+                gu[(size_t) (il ? r * 2 * FF + 2 * k + 1 : r * 2 * FF + FF + k)] = up(rng);
+            }
+        ck(cudaMemcpy(gd.p, gu.data(), gu.size() * 4, cudaMemcpyHostToDevice), "gu");
+        ck(cudaMemset(ha.p, 0xA5, qh), "fill");
+        ck(cudaMemset(hf.p, 0xA5, qh), "fill");
+        mmq::swiglu(gd.as<float>(), h.as<float>(), rows, FF, il, s);
+        lamina::kernels::hadamard_rows(h.as<float>(), h.as<float>(), rows, FF, sh.as<float>(), s);
+        mmq::quantize(h.as<float>(), nullptr, ha.p, (int) GGML_TYPE_IQ3_S, FF, FF, rows, s);
+        mmq::swiglu_quantize(gd.as<float>(), hf.p, (int) GGML_TYPE_IQ3_S, rows, FF, il, s, sh.as<float>());
+        ck(cudaStreamSynchronize(s), "sync");
+        d = diff_bytes(ha, hf, qh);
+        report(d == 0, std::string("H rotated, ") + (il ? "interleaved" : "split") + ", " + std::to_string(rows) +
+                           " rows: " + std::to_string(d) + " of " + std::to_string(qh) + " bytes differ");
+    }
 }
 
 // both forms at the engine's batch of 8192 rows: each call's median over 50 after a warm-up, in ms
@@ -271,27 +272,33 @@ void plain_case(int64_t rows, int64_t cols, float scale, std::mt19937& rng, cuda
     ck(cudaMemset(qa.p, 0xA5, qb), "fill");
     ck(cudaMemset(qg.p, 0x5A, qb), "fill");
     lamina::kernels::quantize_q8_1_rows(xd.as<float>(), rows, cols, qa.p, s);
-    quantize_row_q8_1_cuda(xd.as<float>(), nullptr, qg.p, GGML_TYPE_Q8_0, cols, cols, rows * cols, rows * cols, cols,
-                           rows, 1, 1, s);
+    quantize_row_q8_1_cuda(xd.as<float>(), GGML_TYPE_F32, qg.p, cols, cols, rows * cols, rows * cols, cols, rows, 1, 1,
+                           s);
     ck(cudaStreamSynchronize(s), "sync");
     std::vector<uint8_t> a(qb), g(qb);
     ck(cudaMemcpy(a.data(), qa.p, qb, cudaMemcpyDeviceToHost), "download");
     ck(cudaMemcpy(g.data(), qg.p, qb, cudaMemcpyDeviceToHost), "download");
-    size_t blocks = 0, scales = 0, codes = 0;
+    size_t blocks = 0, scales = 0, sums = 0, codes = 0;
     for (size_t k = 0; k < qb / 36; ++k) {
         const uint8_t* pa = a.data() + k * 36;
         const uint8_t* pg = g.data() + k * 36;
-        const bool ds = std::memcmp(pa, pg, 4) != 0;
+        const bool d = std::memcmp(pa, pg, 2) != 0;
+        // the sum ggml's is, where it rounds to inf the largest finite half (q8_1_finite.hpp)
+        uint16_t gs;
+        std::memcpy(&gs, pg + 2, 2);
+        if ((gs & 0x7fffu) == 0x7c00u) gs = (uint16_t) (gs - 1);
+        const bool sm = std::memcmp(pa + 2, &gs, 2) != 0;
         size_t c = 0;
         for (int i = 4; i < 36; ++i) c += pa[i] != pg[i];
-        blocks += ds || c > 0;
-        scales += ds;
+        blocks += d || sm || c > 0;
+        scales += d;
+        sums += sm;
         codes += c;
     }
     report(blocks == 0, "q8_1 rows against ggml's, " + std::to_string(rows) + " x " + std::to_string(cols) + " at " +
                             std::to_string(scale) + ": " + std::to_string(blocks) + " of " + std::to_string(qb / 36) +
-                            " blocks part (" + std::to_string(scales) + " scale or sum, " + std::to_string(codes) +
-                            " codes)");
+                            " blocks part (" + std::to_string(scales) + " scales, " + std::to_string(sums) + " sums, " +
+                            std::to_string(codes) + " codes)");
 }
 
 }   // namespace

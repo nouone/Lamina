@@ -10,7 +10,8 @@
 
 namespace lamina::kernels {
 
-/// The q8_1 block as ggml has it (block_q8_1): the scale and the values' sum as halves, then the values
+/// The q8_1 block as ggml has it (block_q8_1): the scale and the sum (the scale times the codes' sum) as halves, then
+/// the codes
 struct BlockQ8_1 {
     half2 ds;
     int8_t qs[kQ8Values];

@@ -6,7 +6,8 @@
 // tab_overread bytes the k loop reads past it, zeroed by zero_after, then by the pattern: a read further past a matrix
 // would put a non-finite value into the output.  Groups of 1-16 experts with mixed row counts (0 to 1,000), and
 // max_rows from 1 to 1,000 so that every tile width MMQ picks (8-128) is taken, few-tile launches (the stream-k grid
-// with its fixup) and many-tile ones.  Both outputs are pre-filled with the NaN pattern and compared whole.
+// with its fixup) and many-tile ones, in both tile layouts (ggml's, and the experts' own from bounds on the host).
+// Both outputs are pre-filled with the NaN pattern and compared whole.
 #include "lamina/prefill/moe_mmq.hpp"
 
 #include "ggml.h"
@@ -81,7 +82,7 @@ void product_case(mmq::Context& ctx, ggml_type t, int64_t ROWS, int64_t COLS, co
     }
     const size_t eb = mmq::matrix_bytes((int) t, ROWS, COLS);
     // activations, the identity row map, the bounds
-    const int64_t tr = std::max<int64_t>(1, total), ids_rows = mmq::ids_table_rows(tr, max_rows);
+    const int64_t tr = std::max<int64_t>(1, total), ids_rows = mmq::ids_table_rows(tr);
     Dev x((size_t) tr * COLS * 4), xq(mmq::q8_bytes(tr, COLS)), ids((size_t) ids_rows * 4), bd(bounds.size() * 4);
     std::vector<float> hx((size_t) tr * COLS);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -122,8 +123,6 @@ void product_case(mmq::Context& ctx, ggml_type t, int64_t ROWS, int64_t COLS, co
     mmq::zero_after(after.data(), n, over, s);
     const size_t out = (size_t) tr * ROWS * 4;
     Dev ref(out), got(out);
-    fill_nan(ref);
-    fill_nan(got);
     mmq::Product p;
     p.type = (int) t;
     p.w_rows = ROWS;
@@ -136,33 +135,41 @@ void product_case(mmq::Context& ctx, ggml_type t, int64_t ROWS, int64_t COLS, co
     p.total_rows = total;
     p.max_rows = max_rows;
     p.ld_dst = ROWS;
-    p.w = grp.p;
-    p.expert_bytes = eb;
-    p.dst = (float*) ref.p;
-    ctx.run(p, s);
-    p.w = nullptr;
-    p.expert_bytes = 0;
-    p.tab = tab.data();
-    p.dst = (float*) got.p;
-    ctx.run(p, s);
-    ck(cudaStreamSynchronize(s), "run");
-    std::vector<uint8_t> ha(out), hb(out);
-    ck(cudaMemcpy(ha.data(), ref.p, out, cudaMemcpyDeviceToHost), "dtoh");
-    ck(cudaMemcpy(hb.data(), got.p, out, cudaMemcpyDeviceToHost), "dtoh");
-    ++g_cases;
-    bool finite = true;
-    for (int64_t i = 0; i < total * ROWS && finite; ++i) {
-        float v;
-        std::memcpy(&v, ha.data() + i * 4, 4);
-        finite = v == v && v - v == 0.0f;
+    // both tile layouts: ggml's (the bounds on the device alone) and the experts' own (their bounds on the host too)
+    for (int compact = 0; compact < 2; ++compact) {
+        p.bounds_h = compact ? bounds.data() : nullptr;
+        fill_nan(ref);
+        fill_nan(got);
+        p.tab = nullptr;
+        p.w = grp.p;
+        p.expert_bytes = eb;
+        p.dst = (float*) ref.p;
+        ctx.run(p, s);
+        p.w = nullptr;
+        p.expert_bytes = 0;
+        p.tab = tab.data();
+        p.dst = (float*) got.p;
+        ctx.run(p, s);
+        ck(cudaStreamSynchronize(s), "run");
+        std::vector<uint8_t> ha(out), hb(out);
+        ck(cudaMemcpy(ha.data(), ref.p, out, cudaMemcpyDeviceToHost), "dtoh");
+        ck(cudaMemcpy(hb.data(), got.p, out, cudaMemcpyDeviceToHost), "dtoh");
+        ++g_cases;
+        bool finite = true;
+        for (int64_t i = 0; i < total * ROWS && finite; ++i) {
+            float v;
+            std::memcpy(&v, ha.data() + i * 4, 4);
+            finite = v == v && v - v == 0.0f;
+        }
+        if (std::memcmp(ha.data(), hb.data(), out) == 0 && finite) continue;
+        size_t i = 0;
+        while (i < out && ha[i] == hb[i]) ++i;
+        std::printf("  FAIL %s n=%d rows=%lld max_rows=%lld, %s tiles: %s\n", ggml_type_name(t), n, (long long) total,
+                    (long long) max_rows, compact ? "the experts'" : "ggml's",
+                    finite ? ("first differing byte " + std::to_string(i)).c_str()
+                           : "the gathered product is not finite");
+        ++g_fail;
     }
-    if (std::memcmp(ha.data(), hb.data(), out) == 0 && finite) return;
-    size_t i = 0;
-    while (i < out && ha[i] == hb[i]) ++i;
-    std::printf("  FAIL %s n=%d rows=%lld max_rows=%lld: %s\n", ggml_type_name(t), n, (long long) total,
-                (long long) max_rows,
-                finite ? ("first differing byte " + std::to_string(i)).c_str() : "the gathered product is not finite");
-    ++g_fail;
 }
 
 }   // namespace

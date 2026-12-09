@@ -5,8 +5,8 @@ ids of a plain encode.
     python -m unittest tools.test_lamina_tokenizer -v
 
 The real vocabulary comes from $LAMINA_TOKENIZER (a pack's tokenizer/ directory) when set, else from llama.cpp's
-`models/ggml-vocab-qwen35.gguf` next to the gguf-py the tools use ($LAMINA_GGUF_PY, third_party/llama.cpp); the
-tests that need it are skipped without one.  The chat template's USER_DEFINED tokens (`<think>`, `<tool_call>`,
+`models/ggml-vocab-qwen35.gguf`, which a build with its tests downloads with its reference vectors
+(third_party/llama.cpp-ref: cmake/lamina_deps.cmake); the tests that need it are skipped without one.  The chat template's USER_DEFINED tokens (`<think>`, `<tool_call>`,
 ...) are added to the llama.cpp vocabulary, which does not have them, as the pack's has.
 """
 from __future__ import annotations
@@ -28,11 +28,8 @@ ADDED = ["<think>", "</think>", "<tool_call>", "</tool_call>", "<tool_response>"
 
 
 def vocab_gguf() -> Path | None:
-    cands = [os.environ.get("LAMINA_GGUF_PY"), ROOT / "third_party" / "llama.cpp" / "gguf-py", "/opt/llama.cpp/gguf-py"]
-    for c in cands:
-        if c and (Path(c).parent / "models" / "ggml-vocab-qwen35.gguf").is_file():
-            return Path(c).parent / "models" / "ggml-vocab-qwen35.gguf"
-    return None
+    path = ROOT / "third_party" / "llama.cpp-ref" / "models" / "ggml-vocab-qwen35.gguf"
+    return path if path.is_file() else None
 
 
 def load_tokenizer():

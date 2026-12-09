@@ -39,12 +39,11 @@ static_assert(D == lamina::core::kCompiledGeometry.idx_key_dim && R == lamina::c
               "the indexer is compiled for core/geometry.hpp");
 // One token's append; every thread of the block calls it (it synchronizes the block), a later call sees this one's
 // tail writes.
-template <int MODE>
+template <bool SCALED>
 __device__ void append_one(const float* __restrict__ raw, const int pos, int pos_base, const float* __restrict__ gamma,
                            float epsilon, float* __restrict__ tail, float* __restrict__ dead,
-                           float* __restrict__ pooled, int32_t* __restrict__ block_pos, int max_cells,
-                           float theta_scale, const int32_t* __restrict__ mtab, const RopeKernelArgs& k,
-                           const RopeTab& rt) {
+                           float* __restrict__ pooled, int max_cells, float theta_scale,
+                           const int32_t* __restrict__ mtab, const RopeKernelArgs& k) {
     const int d = threadIdx.x;
     if (pos < 0 || pos >= max_cells) return;
     const int slot = pos % R;
@@ -84,52 +83,31 @@ __device__ void append_one(const float* __restrict__ raw, const int pos, int pos
         if (d < ROT) {
             const int pair = d % (ROT / 2);
             float c, s;
-            rope_cs<MODE>(rt, k, theta_scale, pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s);
+            rope_cs<SCALED>(k, theta_scale, pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s);
             const float a = values[pair], z = values[pair + ROT / 2];
             y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
         }
         pooled[std::size_t(b) * D + d] = y;
         if (pos == 0) dead[d] = y;
         else pooled[std::size_t(b + 1) * D + d] = dead[d];
-        if (d == 0 && pos != 0) *block_pos = rope_pos;
     }
     __syncthreads();   // values and partials are reused by the next call
 }
 // With `tail_snap`, the tail as it was is copied there first.
-template <int MODE>
+template <bool SCALED>
 __global__ void append(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev, int pos_stride, int n_tok,
                        int pos_base, const float* __restrict__ gamma, float epsilon, float* __restrict__ tail,
-                       float* __restrict__ dead, float* __restrict__ pooled, int32_t* __restrict__ block_pos,
-                       int max_cells, float theta_scale, const int32_t* __restrict__ mtab,
-                       float* __restrict__ tail_snap, RopeKernelArgs k, RopeTab rt) {
+                       float* __restrict__ dead, float* __restrict__ pooled, int max_cells, float theta_scale,
+                       const int32_t* __restrict__ mtab, float* __restrict__ tail_snap, RopeKernelArgs k) {
     if (tail_snap != nullptr) {
         for (int i = threadIdx.x; i < (R - 1) * D; i += blockDim.x) tail_snap[i] = tail[i];
         __syncthreads();
     }
     for (int t = 0; t < n_tok; ++t) {
-        append_one<MODE>(raw + std::size_t(t) * D, pos_dev[std::size_t(t) * pos_stride], pos_base, gamma, epsilon, tail,
-                         dead, pooled, block_pos, max_cells, theta_scale, mtab, k, rt);
+        append_one<SCALED>(raw + std::size_t(t) * D, pos_dev[std::size_t(t) * pos_stride], pos_base, gamma, epsilon,
+                           tail, dead, pooled, max_cells, theta_scale, mtab, k);
         __syncthreads();   // this token's tail and pooled writes before the next token reads them
     }
-}
-// ---- C-2: the batched append.  The pooled key of a completed block b (its last cell pos = 4b+3), computed with
-// the single append's arithmetic: keys rounded through F16, summed tail[0]+tail[1]+tail[2]+incoming in that order,
-// the RMS norm, gamma, the rotation at pos_base + 4b.  `k(j)` is the key of the block's cell j: a row of this batch
-// (cell >= p0) or the tail the previous batch left (cell < p0).  Only the batch's last completed block writes the
-// spare after it (every earlier one's is overwritten by the next block in order).
-template <int MODE>
-__device__ __forceinline__ float pooled_value(const float* values, int d, int rope_pos, float theta_scale,
-                                              const int32_t* mtab, bool zero_pos, const RopeKernelArgs& k,
-                                              const RopeTab& rt) {
-    float y = values[d];
-    if (d < ROT) {
-        const int pair = d % (ROT / 2);
-        float c, s;
-        rope_cs<MODE>(rt, k, theta_scale, zero_pos ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s);
-        const float a = values[pair], z = values[pair + ROT / 2];
-        y = d < ROT / 2 ? a * c - z * s : a * s + z * c;
-    }
-    return y;
 }
 struct Span {
     const void* p;
@@ -168,11 +146,11 @@ void native_qsa_indexer_append_multi(const float* raw, const int32_t* relative_p
                           {gamma, D * 4},
                           {b.tail, (R - 1) * D * 4},
                           {b.dead, D * 4},
-                          {b.pooled, std::size_t(max_cells / R + 1) * D * 4},
-                          {b.block_pos, 4}};
+                          {b.pooled, std::size_t(max_cells / R + 1) * D * 4}};
+    constexpr int kSpans = sizeof spans / sizeof spans[0];
     for (const auto& span : spans) validate(span);
-    for (int i = 0; i < 7; ++i)
-        for (int j = i + 1; j < 7; ++j)
+    for (int i = 0; i < kSpans; ++i)
+        for (int j = i + 1; j < kSpans; ++j)
             if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
     if (tail_snap != nullptr) {
         const Span snap{tail_snap, (R - 1) * D * 4};
@@ -182,21 +160,15 @@ void native_qsa_indexer_append_multi(const float* raw, const int32_t* relative_p
     }
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);
-    RopeTab rt;
-    const int mode = rope_mode(scaling, rt);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (mode == ROPE_TABLE)
-        append<ROPE_TABLE><<<1, THREADS, 0, st>>>(raw, relative_pos_device, pos_stride, n_tok, pos_base, gamma, epsilon,
-                                                  b.tail, b.dead, b.pooled, b.block_pos, int(max_cells), theta_scale,
-                                                  mrope_table(), tail_snap, k, rt);
-    else if (mode == ROPE_SCALED)
-        append<ROPE_SCALED><<<1, THREADS, 0, st>>>(raw, relative_pos_device, pos_stride, n_tok, pos_base, gamma,
-                                                   epsilon, b.tail, b.dead, b.pooled, b.block_pos, int(max_cells),
-                                                   theta_scale, mrope_table(), tail_snap, k, rt);
+    if (rope_scaled(scaling))
+        append<true><<<1, THREADS, 0, st>>>(raw, relative_pos_device, pos_stride, n_tok, pos_base, gamma, epsilon,
+                                            b.tail, b.dead, b.pooled, int(max_cells), theta_scale, mrope_table(),
+                                            tail_snap, k);
     else
-        append<ROPE_PLAIN><<<1, THREADS, 0, st>>>(raw, relative_pos_device, pos_stride, n_tok, pos_base, gamma, epsilon,
-                                                  b.tail, b.dead, b.pooled, b.block_pos, int(max_cells), theta_scale,
-                                                  mrope_table(), tail_snap, k, rt);
+        append<false><<<1, THREADS, 0, st>>>(raw, relative_pos_device, pos_stride, n_tok, pos_base, gamma, epsilon,
+                                             b.tail, b.dead, b.pooled, int(max_cells), theta_scale, mrope_table(),
+                                             tail_snap, k);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

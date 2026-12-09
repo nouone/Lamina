@@ -24,26 +24,9 @@ namespace lamina::kernels {
 void mrope_table_set(const int32_t* device_table);
 const int32_t* mrope_table();
 
-/// #280, opt-in (LAMINA_ROPE_TABLE=1): the rotation angles, 32 pairs of a 64-wide rotary slice, from the session's
-/// float64 table (build_rope_table, [max_pos][32] cos and sin in VRAM, the rope scaling inside) of the CURRENT
-/// device.  With it the rope kernels rotate by the table's exact angles; without it they compute pos * powf(...) with
-/// cosf/sinf, which under --use_fast_math is 0.0014 rad off at 32K and ~0.02 at 262K, and the prompt path (precise
-/// libm) and decode (fast-math) disagree with each other.
-struct RopeTab {
-    const float* cos = nullptr;   ///< null: no table, the kernels compute the angle as they always did
-    const float* sin = nullptr;
-    int max_pos = 0;
-};
-/// Registers the table the session just built with `scaling` (the latest one of the device wins).
-void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling);
-/// The registered table when LAMINA_ROPE_TABLE=1 and it was built with `scaling`; otherwise none (the default: the
-/// kernels compute the angle exactly as before).
-RopeTab rope_table_for(const RopeScaling& scaling);
-/// The form a launch takes (ROPE_PLAIN / ROPE_TABLE / ROPE_SCALED, see rope_cs) and its table.
-inline int rope_mode(const RopeScaling& scaling, RopeTab& rt) {
-    rt = rope_table_for(scaling);
-    return rt.cos != nullptr ? 1 : scaling.type != RopeScalingType::None ? 2 : 0;
-}
+/// Whether a launch takes rope_cs's scaled form (linear or YaRN scaling); each form is its own kernel instance, so the
+/// unscaled kernels carry no scaling code.
+inline bool rope_scaled(const RopeScaling& scaling) { return scaling.type != RopeScalingType::None; }
 
 #if defined(__CUDACC__)
 /// ggml rope_multi, is_imrope, sections {11, 11, 10, 0}: sector = pair % 32; sector % 3 == 1 -> h (sector < 33),
@@ -51,31 +34,19 @@ inline int rope_mode(const RopeScaling& scaling, RopeTab& rt) {
 __device__ __forceinline__ int mrope_pos(const int32_t* tab, int pos, int pair) {
     return tab ? __ldg(tab + (size_t) pos * 3 + pair % 3) : pos;
 }
-/// cos and sin of rotary position p, pair `pair` (0..31) from the table (scaling and magnitude included); false
-/// when there is no table or p lies past it - then the caller computes the angle as it always did
-__device__ __forceinline__ bool rope_tab_cs(const RopeTab& t, int p, int pair, float& c, float& s) {
-    if (t.cos == nullptr || p < 0 || p >= t.max_pos) return false;
-    c = __ldg(t.cos + (size_t) p * 32 + pair);
-    s = __ldg(t.sin + (size_t) p * 32 + pair);
-    return true;
-}
-/// The rotation's cos and sin for `pair` at rotary position `p`, in one of three forms the host picks once
-/// (rope_mode): ROPE_PLAIN, p * theta_scale^pair through cosf / sinf (the unscaled default, the kernels' arithmetic as
-/// it always was); ROPE_TABLE, the session's float64 table (#280), past its end as ROPE_SCALED; ROPE_SCALED, the
-/// scaled analytic angle (rope_scaled_angle with `k`).  Each form is its own kernel instantiation, so the default's
-/// code does not change.
-enum : int { ROPE_PLAIN = 0, ROPE_TABLE = 1, ROPE_SCALED = 2 };
-template <int MODE>
-__device__ __forceinline__ void rope_cs(const RopeTab& rt, const RopeKernelArgs& k, float theta_scale, int p, int pair,
-                                        float& c, float& s) {
-    if (MODE == ROPE_TABLE && rope_tab_cs(rt, p, pair, c, s)) return;
+/// The rotation's cos and sin for `pair` at rotary position `p`, the angle in FP32 as llama.cpp's: unscaled,
+/// p * theta_scale^pair through cosf / sinf; SCALED, rope_scaled_angle with `k`.  The fast-math files (decode) take
+/// the approximate cosf / sinf, the prompt path the precise ones.
+template <bool SCALED>
+__device__ __forceinline__ void rope_cs(const RopeKernelArgs& k, float theta_scale, int p, int pair, float& c,
+                                        float& s) {
     const float theta = p * powf(theta_scale, float(pair));
-    if (MODE == ROPE_PLAIN) {
+    if constexpr (!SCALED) {
         c = cosf(theta);
         s = sinf(theta);
-        return;
+    } else {
+        rope_scaled_angle(theta, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, pair, c, s);
     }
-    rope_scaled_angle(theta, k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, pair, c, s);
 }
 #endif
 

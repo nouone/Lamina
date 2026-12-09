@@ -6,6 +6,7 @@
 #include "lamina/core/geometry.hpp"
 #include "lamina/kernels/dp4a.hpp"
 #include "lamina/kernels/draft_proxy.hpp"
+#include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
 
@@ -48,15 +49,6 @@ struct Q80Block {
 static_assert(sizeof(Q6KBlock) == 210 && sizeof(Q80Block) == kQ8_0Bytes);
 
 int64_t tiles_of(int64_t n_rows) { return (n_rows + 31) / 32; }
-
-// a float's order as an unsigned (0 below every float): the tiles' atomic max
-__device__ __forceinline__ unsigned order_key(float f) {
-    const unsigned u = __float_as_uint(f);
-    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-}
-__device__ __forceinline__ float key_float(unsigned k) {
-    return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
-}
 
 template <int SH> __host__ __device__ constexpr size_t row_bytes_of(int type) {
     return type == GgmlType::Q6_K ? (size_t) (Row<SH>::K / 256) * sizeof(Q6KBlock)
@@ -137,13 +129,11 @@ __global__ void pack_kernel(const uint8_t* __restrict__ rows, int64_t n, uint4* 
 }
 
 // One tile of 32 rows a block, four warps splitting the row, lane = row: the approximate scores; the tile's best PER
-// (score, row), its softmax partial (max, sum of exp(score - max)) and its max into `gmax`; with `scores`, every row's
-// score.
+// (score, row), its softmax partial (max, sum of exp(score - max)) and its max into `gmax`.
 template <int SH>
 __global__ void __launch_bounds__(SCORE_WARPS* kWarpSize)
 score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, const BlockQ8_1* __restrict__ x, int n_rows,
-             float2* __restrict__ cand, float2* __restrict__ part, unsigned* __restrict__ gmax,
-             float* __restrict__ scores) {
+             float2* __restrict__ cand, float2* __restrict__ part, unsigned* __restrict__ gmax) {
     constexpr int G = Row<SH>::G, W4 = Row<SH>::W4, W4_WARP = Row<SH>::W4_WARP;
     static_assert(G <= SCORE_WARPS * kWarpSize, "a thread a group's sums");
     __shared__ __align__(16) int xi[G * 8];
@@ -198,8 +188,6 @@ score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc, cons
     const int row = tile * 32 + lane;
     float v = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
     if (row >= n_rows) v = ninf;
-    else if (scores != nullptr) scores[row] = v;
-    if (cand == nullptr) return;
     float m = v;
     m = warp_max(m);
     float e = v > ninf ? __expf(v - m) : 0.0f;
@@ -311,7 +299,7 @@ rescore_kernel(const uint8_t* __restrict__ rows, const BlockQ8_1* __restrict__ x
             xe[i] = make_int2(reinterpret_cast<const int*>(b->qs)[i % 8], __float_as_int(__low2float(b->ds)));
         }
     const float ninf = __int_as_float(0xff800000);
-    const float m = key_float(*gmax), lo = m - WINDOW;
+    const float m = order_key_float(*gmax), lo = m - WINDOW;
     float sum = 0.0f;   // this thread's tiles, then (lane 0) its warp's swaps
     for (int t = blockIdx.x + gridDim.x * tid; t < n_tiles; t += gridDim.x * RS_T) {
         const float2 p = part[t];
@@ -456,7 +444,7 @@ void draft_proxy_top1(int ggml_type, const void* proxy, const void* rows, const 
     lamina::core::with_shape(shape, [&](auto sh) {
         constexpr int SH = sh;
         score_kernel<SH>
-            <<<(unsigned) tiles, SCORE_WARPS * kWarpSize, 0, s>>>(wq, sc, x, (int) n_rows, cand, part, gmax, nullptr);
+            <<<(unsigned) tiles, SCORE_WARPS * kWarpSize, 0, s>>>(wq, sc, x, (int) n_rows, cand, part, gmax);
         if (ggml_type == GgmlType::Q6_K)
             rescore_kernel<SH, 14><<<RS_BLOCKS, RS_T, 0, s>>>((const uint8_t*) rows, x, (int) tiles, map, cand, part,
                                                               blk, gmax, gmax + 1, out_id, out_prob);

@@ -21,8 +21,7 @@ struct SessionState {
     QsaState* qsa_states = nullptr;   ///< one per QSA layer
     void* qsa_state_arena = nullptr;
 
-    float* R = nullptr;   ///< the residual streams, (hc, n_embd)
-    int64_t k = 10;       ///< experts per token
+    int64_t k = 10;   ///< experts per token
 
     // ================================ THE PLE, AND IT IS SEQUENCE STATE ================================
     //
@@ -33,10 +32,9 @@ struct SessionState {
     // was missing on the state side.
     //
     // `ple_prev` is the last two tokens OLDEST FIRST with `-1` where there is none, which is exactly
-    // `ngram_rows`' `prev` argument; `ple_token` is the token being decoded.  **They are advanced by the
-    // DRIVER, once per token**, because the hash is a function of the sequence and not of a layer.
+    // `ngram_rows`' `prev` argument.  **They are advanced by the DRIVER, once per token**, because the hash is a
+    // function of the sequence and not of a layer.
     int32_t ple_prev[2] = {-1, -1};
-    int32_t ple_token = -1;
     /// `NG_HIST` rows of `hc_dim` NORMALIZED history, **ROW-FASTEST**: `ple_hist[row + NG_HIST*channel]`.
     /// That is `ggml_reshape_3d(state, d_conv-1, conv_channels, n_seqs)`, not a layout choice - the transposed
     /// reading fails ggml's own assert.
@@ -47,16 +45,21 @@ struct SessionState {
 
 /// The floats of one GDN layer's state, its recurrence and conv history (`gdn_state` holds one per GDN layer).
 uint64_t gdn_state_floats(const ModelGeometry& g);
+/// GDN layer `gdn_index`'s state in the session's `gdn_state`: its recurrence, then its conv history
+struct GdnLayerState {
+    float* state;
+    float* conv;
+};
+GdnLayerState gdn_layer_state(const SessionState& s, const ModelGeometry& g, int64_t gdn_index);
 /// Bytes for a whole session at `max_cells` of context: every layer's state at once, so nothing is allocated
 /// while a sequence runs.
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s);
-/// Frees what session_init took outside `base`: the QSA states and their pinned staging (`base` stays the caller's).
-void session_free(SessionState& s, const ModelGeometry& g);
-/// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts
-/// from the reference's own `zeros()`.
-void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream);
+/// Frees what session_init took outside `base`: the QSA states (`base` stays the caller's, freed after it).
+void session_free(SessionState& s);
+/// Zeroes every layer's state, so a fresh sequence starts from the reference's own `zeros()`.
+void session_zero(SessionState& s, const ModelGeometry& g, void* stream);
 
 // ================================ prompt-cache checkpoints ================================
 //
@@ -94,12 +97,15 @@ struct CkptPart {
 /// The regions session_ckpt_queue_layers copies.
 std::vector<CkptPart> session_ckpt_parts(const SessionState& s, const ModelGeometry& g, int64_t pos, int64_t lo,
                                          int64_t hi, int64_t first, int what = kCkptAll);
-/// The most bytes one layer's regions take, each rounded up to 256 (its GDN or QSA state, with the PLE history).
+/// A region's room in a stage of one layer's regions (the prompt path's checkpoints inside a run): its bytes rounded
+/// up to 256.
+constexpr uint64_t session_ckpt_stage_room(uint64_t bytes) { return (bytes + 255) & ~uint64_t(255); }
+/// The most room one layer's regions take in such a stage (its GDN or QSA state, the PLE history on its layer).
 uint64_t session_ckpt_layer_bytes(const ModelGeometry& g);
 /// The PLE token window into a checkpoint's buffer (the part the host holds): the session's, or the two tokens
-/// before the checkpoint's position (oldest first, -1 for none) and the one being decoded.
+/// before the checkpoint's position (oldest first, -1 for none).
 void session_ckpt_put_window(const SessionState& s, const ModelGeometry& g, void* host);
-void session_ckpt_put_window(const ModelGeometry& g, void* host, int32_t prev0, int32_t prev1, int32_t token);
+void session_ckpt_put_window(const ModelGeometry& g, void* host, int32_t prev0, int32_t prev1);
 /// The inverse: the session continues at `pos`.  The K/V cells [0, pos) must still hold the same prefix.
 bool session_ckpt_load(SessionState& s, const ModelGeometry& g, int64_t pos, const void* host, void* stream);
 /// After a failed copy of a checkpoint or of K/V cells: waits for the copies queued before it and clears the

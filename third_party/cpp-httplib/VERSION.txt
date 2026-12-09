@@ -1,0 +1,4 @@
+cpp-httplib 0.69.0: https://github.com/yhirose/cpp-httplib/blob/v0.69.0/httplib.h
+SHA-256 f2505ecaf6e3148a4dea8be7e4edb5caf47ddfc02cc9edd7c75adca91476d05e
+httplib.h split by the release's split.py (--extension cpp) into httplib.h and httplib.cpp, as llama.cpp's vendor/
+holds it; LICENSE the release's.

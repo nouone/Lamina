@@ -7,14 +7,15 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/expert_cache.hpp"
+#include "lamina/core/ggml_floats.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
 #include "lamina/inkling2/kernel_limits.hpp"
-#include "lamina/kernels/cpu/q8_0_rows.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/notice.hpp"
@@ -105,8 +106,6 @@ int64_t slot_chunks(const Layer& L, int n) {
 
 namespace {
 
-using lamina::core::floats_on_device;
-
 struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's matrices in their GGUF blocks)
     using GgufLoader::GgufLoader;
     /// a matrix [n_in, n_out] in its GGUF blocks on the device: a format native_mmvq or iq_mmvq reads, or BF16
@@ -118,37 +117,25 @@ struct Loader : lamina::core::GgufLoader {   // (the shared loader; this path's 
         uint64_t rows = 1;
         for (size_t i = 1; i < t->shape.size(); ++i) rows *= t->shape[i];
         m.n_out = (int) rows;
-        const bool takes = m.type == GgmlType::BF16
-                               ? m.n_in % 2 == 0
-                               : (K::native_mmvq_supported(m.type) || K::iq_supported(m.type)) &&
-                                     K::iq_row_bytes(m.type, m.n_in) * rows == lamina::tensor_payload_bytes(*t);
-        if (!takes) {
-            std::fprintf(stderr, "lamina: %s is %s with rows of %d values, which this path's kernels do not read\n",
-                         name.c_str(), t->type_name(), m.n_in);
+        if (const std::string e = lamina::inkling2::matrix_problem(name, *t); !e.empty()) {
+            std::fprintf(stderr, "lamina: %s\n", e.c_str());
             throw Fatal{1};
         }
         m.d = device_bytes(name);
         return m;
     }
-    /// a tensor's values as floats, whatever its format (ggml's dequantizers)
+    /// a tensor's values as floats, whatever its format (core/ggml_floats.hpp: ggml's dequantizers)
     std::vector<float> floats(const std::string& name) {
         const lamina::TensorInfo* t = nullptr;
         const uint8_t* src = host(name, &t);
-        const size_t n = (size_t) t->elements();
-        std::vector<float> h(n);
-        if (t->type == GgmlType::F32) {
-            std::memcpy(h.data(), src, n * 4);
-            return h;
-        }
-        const ggml_type_traits* tr = t->type < GGML_TYPE_COUNT ? ggml_get_type_traits((ggml_type) t->type) : nullptr;
-        if (tr == nullptr || tr->to_float == nullptr) {
+        std::vector<float> h((size_t) t->elements());
+        if (!lamina::core::read_floats(t->type, src, h.size(), h.data())) {
             std::fprintf(stderr, "lamina: %s is %s, which has no dequantizer here\n", name.c_str(), t->type_name());
             throw Fatal{1};
         }
-        tr->to_float(src, h.data(), (int64_t) n);
         return h;
     }
-    const float* f32(const std::string& name) { return floats_on_device(floats(name)); }
+    const float* f32(const std::string& name) { return arena.floats(floats(name)); }
 };
 
 }   // namespace
@@ -516,7 +503,7 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
         }
     }
 
-    Loader L(gm);
+    Loader L(gm, m.weights);
     // the reader's pieces (platform::kCachedPiece through the OS file cache)
     const uint64_t read_piece = file_cache ? lamina::platform::kCachedPiece : lamina::platform::kUncachedPiece;
     if (!L.read_ahead(
@@ -599,7 +586,7 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
                 y.cG[c] = L.f32(lamina::inkling2::ctrl_name(g, l, c, "gain"));
                 y.cF[c] = L.f32(lamina::inkling2::ctrl_name(g, l, c, "forget"));
             }
-            y.msg_query = floats_on_device(q);
+            y.msg_query = m.weights.floats(q);
         }
     };
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -666,13 +653,13 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
                 const float two[2] = {sgu[(size_t) e], sdn[(size_t) e]};
                 std::memcpy(stage + (size_t) e * y.stride + y.gl.scale_off, two, 8);
             }
-            y.gu_scale = floats_on_device(sgu);
-            y.d_scale = floats_on_device(sdn);
+            y.gu_scale = m.weights.floats(sgu);
+            y.d_scale = m.weights.floats(sdn);
         }
         std::vector<int32_t> so((size_t) E);
         auto in_slots = [&](Layer& x) {   // every expert in its own number's slot, on the current card
             x.n_slots = (int) E;
-            x.slots = dalloc<uint8_t>((size_t) E * x.stride + kWeightPad);
+            x.slots = m.weights.take((size_t) E * x.stride + kWeightPad);
             CK(cudaMemcpy(x.slots, stage, (size_t) E * x.stride, cudaMemcpyHostToDevice));
             CK(cudaMemset(x.slots + (size_t) E * x.stride, 0, kWeightPad));
             for (int64_t e = 0; e < E; ++e) so[(size_t) e] = (int32_t) e;
@@ -696,16 +683,28 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
             }
             y.slots = y.slot_vm->base();
             y.blob_h.assign((size_t) E, nullptr);
-            for (int64_t k = 0; k < E; ++k) {
-                const uint8_t* const blob = stage + (size_t) y.order[(size_t) k] * y.stride;
-                if (k < y.n_slots) {
-                    CK(cudaMemcpy(y.slots + (size_t) k * y.stride, blob, y.stride, cudaMemcpyHostToDevice));
-                } else {
-                    std::memcpy(arena_at, blob, y.stride);
-                    y.blob_h[(size_t) y.order[(size_t) k]] = arena_at;
-                    arena_at += y.stride;
-                }
+            // the slots' copies queued as one submission from the stage while the others' blobs go to RAM; the stage
+            // takes the next layer's experts once they landed
+            std::vector<void*> to;
+            std::vector<const void*> from;
+            for (int64_t k = 0; k < y.n_slots; ++k) {
+                to.push_back(y.slots + (size_t) k * y.stride);
+                from.push_back(stage + (size_t) y.order[(size_t) k] * y.stride);
             }
+            const std::vector<size_t> sizes(to.size(), y.stride);
+            lamina::core::Stream cs;
+            if (!to.empty()) {
+                if (!cs.create(cudaStreamNonBlocking)) CK(cs.refusal());
+                if (!lamina::core::copy_runs(to.data(), from.data(), sizes.data(), to.size(), stage_pinned, cs.get()))
+                    CK(cudaGetLastError());
+            }
+            for (int64_t k = y.n_slots; k < E; ++k) {
+                const int32_t e = y.order[(size_t) k];
+                std::memcpy(arena_at, stage + (size_t) e * y.stride, y.stride);
+                y.blob_h[(size_t) e] = arena_at;
+                arena_at += y.stride;
+            }
+            if (!to.empty()) CK(cudaStreamSynchronize(cs.get()));
             if (nc > 0)
                 CK(cudaMemset(y.slots + (size_t) y.n_slots * y.stride, 0,
                               (size_t) nc * lamina::core::vmm_granularity() - (size_t) y.n_slots * y.stride));
@@ -719,8 +718,8 @@ bool load(const std::string& path, Model& m, const LoadOpts& o, std::string& err
             t.gl = y.gl;
             t.stride = y.stride;
             if (y.gl.scale_off) {
-                t.gu_scale = floats_on_device(sgu);
-                t.d_scale = floats_on_device(sdn);
+                t.gu_scale = m.weights.floats(sgu);
+                t.d_scale = m.weights.floats(sdn);
             }
             in_slots(t);
             t.slot_of = dalloc<int32_t>((size_t) E);
@@ -775,8 +774,9 @@ namespace {
 /// from such a GGUF, or from the checkpoint's mtp.safetensors by its own names (lamina/inkling2/geometry.hpp), its
 /// matrices made Q8_0 as the GGUF files have them (the same bytes) and its floats the same values
 struct SparkFile {
-    Loader* L = nullptr;                 // a GGUF's
-    lamina::SafeTensors* st = nullptr;   // else the checkpoint's file
+    Loader* L = nullptr;                          // a GGUF's
+    lamina::SafeTensors* st = nullptr;            // else the checkpoint's file
+    lamina::core::WeightArena* arena = nullptr;   // where its tensors go on the GPU (the drafter's)
     [[noreturn]] static void missing(const std::string& name) {
         std::fprintf(stderr, "lamina: missing %s\n", name.c_str());
         throw Fatal{1};
@@ -802,7 +802,7 @@ struct SparkFile {
         if (!st->read(lamina::inkling2::mtp_tensor_name(name), v, sh)) missing(name);
         return v;
     }
-    const float* f32(const std::string& name) { return floats_on_device(floats(name)); }
+    const float* f32(const std::string& name) { return arena->floats(floats(name)); }
     Mat mat(const std::string& name) {
         if (L) return L->mat(name);
         const std::vector<int64_t> sh = shape(name);
@@ -811,20 +811,7 @@ struct SparkFile {
             throw Fatal{1};
         }
         const std::vector<float> w = floats(name);
-        Mat m;
-        m.type = GGML_TYPE_Q8_0;
-        m.n_in = (int) sh[0];
-        m.n_out = (int) sh[1];
-        const size_t n = ggml_row_size(GGML_TYPE_Q8_0, m.n_in) * (size_t) m.n_out;
-        std::vector<uint8_t> q(n);
-        // (the rows over a few threads: ~260M values for the three layers)
-        lamina::kernels::cpu::quantize_q8_0_rows(w.data(), m.n_out, m.n_in, q.data(),
-                                                 (int) std::max<int64_t>(1, std::min<int64_t>(8, m.n_out / 256)));
-        uint8_t* d = dalloc<uint8_t>(n + kWeightPad);
-        CK(cudaMemcpy(d, q.data(), n, cudaMemcpyHostToDevice));
-        CK(cudaMemset(d + n, 0, kWeightPad));
-        m.d = d;
-        return m;
+        return lamina::core::q8_0_mat(*arena, w.data(), sh[1], sh[0]);   // (~260M values for the three layers)
     }
     /// a bfloat16 tensor's bytes on the device; nullptr where it is of another type
     uint16_t* bf16(const std::string& name) {
@@ -832,17 +819,13 @@ struct SparkFile {
             const lamina::TensorInfo* t = nullptr;
             const uint8_t* src = L->host(name, &t);
             if (t->type != GgmlType::BF16) return nullptr;
-            uint16_t* d = dalloc<uint16_t>((size_t) t->elements());
-            CK(cudaMemcpy(d, src, (size_t) t->elements() * 2, cudaMemcpyHostToDevice));
-            return d;
+            return reinterpret_cast<uint16_t*>(arena->copy(src, (size_t) t->elements() * 2));
         }
         const lamina::SafeTensors::Tensor* t = mtp(name);
         std::vector<uint8_t> b;
         if (t == nullptr || !st->bytes(lamina::inkling2::mtp_tensor_name(name), b)) missing(name);
         if (t->dtype != "BF16") return nullptr;
-        uint16_t* d = dalloc<uint16_t>(b.size() / 2);
-        CK(cudaMemcpy(d, b.data(), b.size(), cudaMemcpyHostToDevice));
-        return d;
+        return reinterpret_cast<uint16_t*>(arena->copy(b.data(), b.size()));
     }
 };
 
@@ -925,9 +908,9 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
         f.numbers("dflash.attention.sliding_window_pattern", &pat);
         for (const char* k : {"dflash.attention.causal", "dflash.sample_from_anchor"})
             if (const lamina::MetaValue* v = f.get(k); v && v->u != 0) return no(std::string(k) + " set");
-        loader.reset(new Loader(*gm));
+        loader.reset(new Loader(*gm, s.weights));
     }
-    SparkFile L{loader.get(), mtp ? &st : nullptr};
+    SparkFile L{loader.get(), mtp ? &st : nullptr, &s.weights};
     if (s.R != ik::kMarkovRank || !L.has("markov_w1.weight"))
         return no("no Markov head of rank 256 (the model's own DSpark has one)");
     if (s.block != kMaxT)
@@ -971,7 +954,7 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
     auto vec = [&](const std::string& name, size_t n) -> const float* {
         const std::vector<float> h = L.floats(name);
         if (h.size() != n && wrong.empty()) wrong = name;
-        return h.size() == n ? floats_on_device(h) : nullptr;
+        return h.size() == n ? s.weights.floats(h) : nullptr;
     };
     s.out_norm = vec("output_norm.weight", (size_t) s.N);
     {   // a masked row's input: one row for all, or a row each [block - 1][N]
@@ -979,7 +962,7 @@ bool load_spark(const std::string& path, const Model& m, Spark& s, std::string& 
         if (w.size() != (size_t) s.N && w.size() != (size_t) s.N * (size_t) (s.block - 1))
             return no("a mask embedding of another shape");
         s.mask_rows = (int) (w.size() / (size_t) s.N);
-        s.mask = floats_on_device(w);
+        s.mask = s.weights.floats(w);
     }
     s.rnn_norm = vec(folded ? "markov_ctx_norm.weight" : "dspark_norm.weight", (size_t) s.N);
     s.joint_b = vec("joint_proj.bias", (size_t) 3 * s.R);

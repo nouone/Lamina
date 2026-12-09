@@ -71,7 +71,7 @@ private:
     std::array<FlashEngine::TierSlot, lamina::core::kMaxGpuTiers>& tiers = eng.tiers;
     lamina::core::GpuClocks& clocks = eng.clocks;
     int& n_tiers = eng.n_tiers;
-    std::string& adapt_err = eng.adapt_err;
+    std::string& adapt_err = eng.drive.adapt_err;
 
     // the mode's own
     int64_t pos_start = 0;   // the first verify window's position: the prompt's last

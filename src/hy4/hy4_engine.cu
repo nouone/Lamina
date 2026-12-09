@@ -399,12 +399,8 @@ std::vector<int32_t> Engine::dfly_draft(int32_t bonus, int64_t anchor, int n) {
     const bool dump = dfly_dump_path != nullptr;
     if (use_graphs && dfly_graph_on && !dump && trace < 3) {   // the block pass's graph for W rows
         auto it = dfly_graphs.find(W);
-        if (it == dfly_graphs.end()) {
-            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-            dfly_block(W, false);
-            cudaGraphExec_t ex = graph_end(st);
-            it = dfly_graphs.emplace(W, ex).first;
-        }
+        if (it == dfly_graphs.end())
+            it = dfly_graphs.emplace(W, graph_capture(st, [&] { dfly_block(W, false); })).first;
         CK(cudaGraphLaunch(it->second, st));
     } else {
         dfly_block(W, dump);
@@ -451,7 +447,7 @@ int32_t Engine::pick_draft(const float* lg_d, double& joint) {
 }
 
 void Engine::upload_table(Layer& l, int gi) {
-    lamina::core::DeviceScope ds(gpus[(size_t) gi].dev, main_dev, gi > 0);
+    lamina::core::OnDevice ds(gpus[(size_t) gi].dev, gi > 0);
     SlotSet& s = l.held[(size_t) gi];
     for (size_t at = 0; at < s.slot_of.size(); at += 512) {   // by a kernel: the copy engine has the slots' copies
         hy4k::SlotTable t;
@@ -465,7 +461,7 @@ void Engine::upload_table(Layer& l, int gi) {
 void Engine::door_launch(int n_seg, int T) {
     for (size_t gi = 1; gi < gpus.size(); ++gi) {
         Gpu& gp = gpus[gi];
-        lamina::core::DeviceScope ds(gp.dev, main_dev);
+        lamina::core::OnDevice ds(gp.dev);
         if (!gp.door) gp.door = hmapped<uint32_t>(128, &gp.door_d);
         CK(cudaStreamSynchronize(gp.st));   // the last forward's shares done: their doorbells down
         for (int s = 0; s < n_seg; ++s) reinterpret_cast<volatile uint32_t*>(gp.door)[s] = 0u;
@@ -477,12 +473,13 @@ void Engine::door_launch(int n_seg, int T) {
                 e = event_new();
                 gp.door_ev.push_back(e);
             }
-            CK(cudaStreamBeginCapture(gp.st, cudaStreamCaptureModeThreadLocal));
-            for (int s = 1; s < n_seg; ++s) {
-                hy4k::k_wait_flag<<<1, 1, 0, gp.st>>>(gp.door_d + s, 10000000000ull);
-                tier_enqueue(gp, (int) gi, m->layers[(size_t) moe_layers[(size_t) s - 1]], T, gp.door_ev[(size_t) s]);
-            }
-            cudaGraphExec_t ex = graph_end(gp.st);
+            const cudaGraphExec_t ex = graph_capture(gp.st, [&] {
+                for (int s = 1; s < n_seg; ++s) {
+                    hy4k::k_wait_flag<<<1, 1, 0, gp.st>>>(gp.door_d + s, 10000000000ull);
+                    tier_enqueue(gp, (int) gi, m->layers[(size_t) moe_layers[(size_t) s - 1]], T,
+                                 gp.door_ev[(size_t) s]);
+                }
+            });
             it = gp.door_graphs.emplace(T, ex).first;
         }
         CK(cudaGraphLaunch(it->second, gp.st));
@@ -492,23 +489,47 @@ void Engine::door_launch(int n_seg, int T) {
 void Engine::warm_streams() {
     if (warm_ms <= 0) return;
     warm_st.assign(gpus.size(), nullptr);
+    warm_flag_d.assign(gpus.size(), nullptr);
     for (size_t gi = 0; gi < gpus.size(); ++gi) {
-        lamina::core::DeviceScope ds(gpus[gi].dev, main_dev, gi > 0);
+        lamina::core::OnDevice ds(gpus[gi].dev, gi > 0);
         int lo = 0, hi = 0;
         CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
         warm_st[gi] = stream_new(cudaStreamNonBlocking, lo);
-        hy4k::k_keep<<<1, 32, 0, warm_st[gi]>>>(1000ull);   // its first launch's setup now too
+        if (gi == 0) warm_flag = hmapped<int>(1, &warm_flag_d[0]);
+        else CK(cudaHostGetDevicePointer((void**) &warm_flag_d[gi], warm_flag, 0));
+        hy4k::k_keep<<<1, 32, 0, warm_st[gi]>>>(1000ull, warm_flag_d[gi]);   // its first launch's setup now too
     }
 }
 
 void Engine::warm_up() {
-    if (warm_ms <= 0 || warm_st.size() < gpus.size()) return;
+    if (warm_st.empty() || warm_st.size() < gpus.size()) return;
     if (served && ms_since(last_end) < 1000.0) return;   // back to back: at speed already
-    for (size_t gi = 0; gi < gpus.size(); ++gi) {
-        lamina::core::DeviceScope ds(gpus[gi].dev, main_dev, gi > 0);
-        hy4k::k_keep<<<1, 32, 0, warm_st[gi]>>>((unsigned long long) warm_ms * 1000000ull);
+    warm_until = Clock::now() + std::chrono::milliseconds(warm_ms);
+    warm_launch();
+}
+
+void Engine::warm_launch() {
+    const double ns = std::chrono::duration<double, std::nano>(warm_until - Clock::now()).count();
+    if (ns <= 0) return;
+    *static_cast<volatile int*>(warm_flag) = 0;
+    for (size_t gi = 0; gi < warm_st.size(); ++gi) {
+        lamina::core::OnDevice ds(gpus[gi].dev, gi > 0);
+        hy4k::k_keep<<<1, 32, 0, warm_st[gi]>>>((unsigned long long) ns, warm_flag_d[gi]);
     }
-    ++warmed;
+}
+
+Engine::WarmPause::WarmPause(Engine& en) : e(en) {
+    if (e.warm_flag != nullptr && e.warm_paused++ == 0) *static_cast<volatile int*>(e.warm_flag) = 1;
+}
+
+Engine::WarmPause::~WarmPause() {
+    if (e.warm_flag == nullptr || --e.warm_paused > 0 || std::uncaught_exceptions() > 0) return;
+    if (Clock::now() >= e.warm_until) return;
+    for (size_t gi = 0; gi < e.warm_st.size(); ++gi) {   // the stopped kernels through first
+        lamina::core::OnDevice ds(e.gpus[gi].dev, gi > 0);
+        (void) cudaStreamSynchronize(e.warm_st[gi]);
+    }
+    e.warm_launch();
 }
 
 void Prompt::attention_smem() {
@@ -950,7 +971,7 @@ void Prompt::enqueue(MoeDev& d, Layer& l, int T, int hf, int r0) {
     const auto& g = m->g;
     const int Ld = (int) g.n_latent;
     DevPlan& dp = ps[hf].plans[(size_t) d.gi];
-    lamina::core::DeviceScope ds(d.dev, main_dev, d.gi > 0);
+    lamina::core::OnDevice ds(d.dev, d.gi > 0);
     int32_t* plan_h = hf ? d.plan_h2 : d.plan_h;
     float* acc = d.gi > 0 ? d.acc : d.acc + (size_t) r0 * Ld;   // a tier's from its row 0 (a half at a time)
     std::memcpy(plan_h, dp.P.data(), dp.P.size() * 4);

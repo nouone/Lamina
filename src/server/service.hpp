@@ -416,7 +416,7 @@ struct RequestOutcome {
     double reasoning_repeat_coverage = 0;
 };
 json hit_rate_of(const DoneFigures& last);     ///< the expert cache's hits a lookup (null: no lookups)
-json pcie_share_of(const DoneFigures& last);   ///< the routed experts another GPU or PCIe took (null: none)
+json pcie_share_of(const DoneFigures& last);   ///< the lookups the GPU read over PCIe (null: none)
 /// the request's row of /v1/history (`last`: request_stats of its DONEs)
 json history_row(const RequestOutcome& o, const DoneFigures& last);
 double now_s();    ///< time.time()

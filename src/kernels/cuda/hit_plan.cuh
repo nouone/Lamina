@@ -2,6 +2,8 @@
 // work of one block, for verify_kernels.cu's kernel and the router kernel that rings the doorbell (native_router.cu).
 #pragma once
 
+#include "lamina/kernels/verify_kernels.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -17,7 +19,7 @@ constexpr int kHitPlanMax = 128;
 __device__ __forceinline__ void hit_plan_block(const int32_t* __restrict__ ids, int n, int k,
                                                const int32_t* __restrict__ res, int n_expert,
                                                const unsigned long long* __restrict__ slot_ptr,
-                                               int32_t* __restrict__ plan, int cap, int ptr_off) {
+                                               int32_t* __restrict__ plan, int cap) {
     __shared__ int32_t s_id[kHitPlanMax], s_size[kHitPlanMax], s_start[kHitPlanMax];
     const int i = threadIdx.x;
     int32_t e = -1, slot = -1;
@@ -42,10 +44,11 @@ __device__ __forceinline__ void hit_plan_block(const int32_t* __restrict__ ids, 
     if (i < kHitPlanMax) s_size[i] = size;   // > 0 at a group's first entry only
     const int groups = __syncthreads_count(lead);
     const int entries = __syncthreads_count(hit);
-    int32_t* start = plan + 4;
-    int32_t* dst = start + cap + 1;
-    int32_t* tok = dst + cap;
-    auto* ptr = (unsigned long long*) (plan + ptr_off);
+    const PlanLayout at{cap};
+    int32_t* start = plan + at.start();
+    int32_t* dst = plan + at.dst();
+    int32_t* tok = plan + at.tok();
+    auto* ptr = (unsigned long long*) (plan + at.ptr());
     if (lead) {
         int grp = 0, at = 0;
         for (int j = 0; j < i; ++j)

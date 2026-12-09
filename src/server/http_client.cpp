@@ -271,7 +271,7 @@ static HttpReply request_once(const std::string& method, const std::string& url,
     cli.set_write_timeout(sec, usec);
     cli.set_follow_location(follow);
     if (const std::optional<UrlParts> u = split_url(url); u && !pin.empty() && pin != u->host)
-        cli.set_hostname_addr_map({{u->host, pin}});
+        cli.set_direct_hostname_addr_map({{u->host, pin}});
     httplib::Headers h;
     for (const auto& [k, v] : headers) h.emplace(k, v);
     HttpReply reply;

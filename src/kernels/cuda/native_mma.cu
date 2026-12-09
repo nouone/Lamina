@@ -20,6 +20,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <mutex>
+#include <unordered_map>
 
 namespace lamina::kernels {
 namespace {
@@ -415,6 +417,15 @@ __launch_bounds__(TM* F::UPT * 32) __global__ void
 native_mma_kernel(const uint8_t* __restrict__ w, Acts acts, float* __restrict__ y, int n_in, int n_out, int ncols) {
     mma_rows<F, TM, ST>(w, acts, y, n_in, n_out, ncols, (int) blockIdx.x);
 }
+// The 1-tile, 2-stage kernel with its registers held to what lets an SM run kSmCtas CTAs (sm_86's code takes that
+// unasked, sm_120's took 4 an SM), for a launch where that saves a wave (held_pays)
+constexpr int kSmCtas = 5;
+template <class F>
+__launch_bounds__(F::UPT * 32, kSmCtas) __global__ void native_mma_held_kernel(const uint8_t* __restrict__ w, Acts acts,
+                                                                               float* __restrict__ y, int n_in,
+                                                                               int n_out, int ncols) {
+    mma_rows<F, 1, 2>(w, acts, y, n_in, n_out, ncols, (int) blockIdx.x);
+}
 // several matrices of one n_in: job blockIdx.y, its tiles up to its rows
 struct Jobs {
     const uint8_t* w[5];
@@ -429,12 +440,59 @@ __launch_bounds__(TM* F::UPT * 32) __global__ void native_mma_jobs_kernel(Jobs j
     mma_rows<F, TM, ST>(j.w[k], j.a[k], j.y[k], n_in, j.n_out[k], ncols, (int) blockIdx.x);
 }
 
+template <class F, int TM, int ST> constexpr int smem_of() { return ST * 16 * TM * F::PITCH + F::UPT * TM * 512; }
+
+// The current card's SMs and the CTAs an SM holds of F's 1-tile, 2-stage kernel and its held one (per device: a split
+// runs these on two)
+struct Fit {
+    int sms = 0, own = 0, held = 0;
+};
+template <class F> Fit fit_of() {
+    static std::mutex mu;
+    static std::unordered_map<int, Fit> of;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    const std::lock_guard<std::mutex> lock(mu);
+    const auto [it, fresh] = of.try_emplace(dev);
+    if (fresh) {
+        Fit& f = it->second;
+        constexpr int smem = smem_of<F, 1, 2>();
+        if (cudaDeviceGetAttribute(&f.sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&f.own, native_mma_kernel<F, 1, 2>, F::UPT * 32, smem) !=
+                cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&f.held, native_mma_held_kernel<F>, F::UPT * 32, smem) !=
+                cudaSuccess) {
+            (void) cudaGetLastError();
+            f = Fit{};
+        }
+    }
+    return it->second;
+}
+// Whether `ctas` CTAs of F's 1-tile, 2-stage kernel run in fewer waves held, where its own last wave would leave SMs
+// idle: there (a 5,120-row product's 320 CTAs on a card of 70 SMs at 4 an SM) the held one is ~15% sooner, elsewhere
+// the compiler's own allocation
+template <class F> bool held_pays(int ctas) {
+    const Fit f = fit_of<F>();
+    if (f.sms <= 0 || f.own <= 0 || f.held <= f.own) return false;
+    const int own = f.own * f.sms, held = f.held * f.sms;
+    const int waves = (ctas + own - 1) / own;
+    return ctas - (waves - 1) * own < f.sms && (ctas + held - 1) / held < waves;
+}
+
 template <class F, int TM, int ST>
 void launch(const void* w, const Acts& a, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
-    constexpr int smem = ST * 16 * TM * F::PITCH + F::UPT * TM * 512;
+    constexpr int smem = smem_of<F, TM, ST>();
     static_assert(smem <= 48 * 1024, "within the default dynamic shared memory");
-    native_mma_kernel<F, TM, ST><<<(unsigned) ((n_out + 16 * TM - 1) / (16 * TM)), TM * F::UPT * 32, smem, s>>>(
-        static_cast<const uint8_t*>(w), a, y, n_in, n_out, ncols);
+    const int ctas = (n_out + 16 * TM - 1) / (16 * TM);
+    if constexpr (TM == 1 && ST == 2) {
+        if (held_pays<F>(ctas)) {
+            native_mma_held_kernel<F>
+                <<<(unsigned) ctas, F::UPT * 32, smem, s>>>(static_cast<const uint8_t*>(w), a, y, n_in, n_out, ncols);
+            return;
+        }
+    }
+    native_mma_kernel<F, TM, ST>
+        <<<(unsigned) ctas, TM * F::UPT * 32, smem, s>>>(static_cast<const uint8_t*>(w), a, y, n_in, n_out, ncols);
 }
 
 // Where the tensor cores are the faster on the RTX 3090 (timed against native_mmvq_il's kernels and

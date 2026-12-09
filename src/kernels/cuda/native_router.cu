@@ -27,12 +27,12 @@
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
+#include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "mmvf_multi.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include <atomic>
 #include <cfloat>
 #include <cstddef>
 #include <cstdint>
@@ -45,14 +45,6 @@ constexpr int kExperts = 512, kTopK = 10;   // Flash-Next's routed experts and a
 static_assert(kExperts == lamina::core::kCompiledGeometry.n_expert &&
                   kTopK == lamina::core::kCompiledGeometry.n_expert_used,
               "the router is compiled for core/geometry.hpp");
-// A float as a uint32 in the same order (sign flipped for positives, all bits for negatives), and back.
-__device__ __forceinline__ unsigned order_key(float f) {
-    const unsigned b = __float_as_uint(f);
-    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-}
-__device__ __forceinline__ float order_key_float(unsigned k) {
-    return __uint_as_float((k & 0x80000000u) ? (k & 0x7fffffffu) : ~k);
-}
 // One token, one warp: NE logits -> the top K ids and weights; ids2 and weights2 take copies when given.  The logits
 // load through the L2 (another block may have written them).  Each round takes the largest probability and, among
 // equal ones, the lowest expert (a lane's own best, then two warp reductions); only the winning lane rescans.
@@ -189,21 +181,19 @@ __device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) 
     for (int j = 0; j < kGroup; ++j) {
         if (j >= ns) break;
         const unsigned ax = __float_as_uint(x[j]) & 0x7fffffffu;   // |x|, ordered as an integer
-        // q8_1 (q8_1_warp_block): d = amax / 127, q = round(x / d), both divisions approximate; the warp's sum in
-        // xor-shuffle order
+        // q8_1 (q8_1_warp_block): d = amax / 127, q = round(x / d), both divisions approximate; the sum d times the
+        // codes'
         const unsigned amax = __reduce_max_sync(0xffffffffu, ax);
-        float sum = x[j];
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sum = add_rn(sum, __shfl_xor_sync(0xffffffffu, sum, o));
         const float d = q8_1_finite(div_approx(__uint_as_float(amax), 127.0f));   // #606: q8_1_finite.hpp
         float q = 0.0f;
         if (amax != 0u) {   // roundf: half away from zero
             const float v = div_approx(x[j], d), r = truncf(v);
             q = fminf(fmaxf(fabsf(v - r) >= 0.5f ? r + copysignf(1.0f, v) : r, -127.0f), 127.0f);
         }
+        const half2 ds = q8_1_warp_ds(d, (int) q);
         uint8_t* q1 = reinterpret_cast<uint8_t*>(s_q1) + (j * 8 + warp) * kQ8_1Bytes;
         q1[4 + lane] = (uint8_t) (int8_t) q;
-        if (lane == 0) *reinterpret_cast<half2*>(q1) = q8_1_ds(d, sum);
+        if (lane == 0) *reinterpret_cast<half2*>(q1) = ds;
         if (a.xk_out == nullptr) continue;
         // Q8_K: the superblock's first value of the largest magnitude, from each warp's
         const int first = __reduce_min_sync(0xffffffffu, ax == amax ? lane : 32);
@@ -292,7 +282,7 @@ __global__ void __launch_bounds__(VR_THREADS) verify_router_kernel(VerifyRouterA
         *(volatile uint32_t*) a.seq = a.ring;
         *a.counter = 0u;   // for the next launch
     }
-    if (a.plan != nullptr) hit_plan_block(a.ids, TT * K, K, a.res, a.n_expert, a.slot_ptr, a.plan, a.cap, a.ptr_off);
+    if (a.plan != nullptr) hit_plan_block(a.ids, TT * K, K, a.res, a.n_expert, a.slot_ptr, a.plan, a.cap);
 }
 template <int NE>
 __global__ void __launch_bounds__(NE) bias_update(const float* __restrict__ logits, const float* __restrict__ predicted,

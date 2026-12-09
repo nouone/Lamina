@@ -11,7 +11,7 @@
 //           pairs are interpolated, and the pairs in between blend - plus a magnitude correction
 //           `mscale` that keeps the attention temperature where training put it
 //
-// THE MATH IS GGML'S, TRANSCRIBED, NOT RE-DERIVED.  `third_party/llama.cpp` is vendored and is the
+// THE MATH IS GGML'S, TRANSCRIBED, NOT RE-DERIVED.  ggml at llama.cpp 3cf03257 (ggml.c, ggml-cuda/rope.cu) is the
 // numerical contract (the same standing `native_rope.cu` declares): ramp, correction dims, the
 // interpolation mix and the mscale formula below are line-for-line that source, with the MIT
 // attribution at each helper.  The one deliberate deviation is bookkeeping: ggml's device kernel
@@ -19,17 +19,12 @@
 // speaks in PAIR indices - so `rope_yarn_ramp` here takes the pair index and compares it against
 // `corr_dims` directly.  Same numbers, one less division per call site.
 //
-// HOW IT REACHES THE ROPE.  Two forms, one config:
-//
-//   - the TABLE path (the default decode path, the indexer's pooled key) never changes its kernels:
-//     scaling is baked into the cos/sin contents by `build_rope_table`, which the parity test checks
-//     bit-exactly against a float64 reference;
-//   - the ANALYTIC paths (`--native-rope`, the native indexer, prefill) get the resolved constants
-//     as kernel arguments.
+// HOW IT REACHES THE ROPE.  Every rope kernel takes the resolved constants as kernel arguments
+// (`RopeKernelArgs`, through `rope_scaled_angle`), in an instance of its own: the unscaled kernels carry no scaling.
 //
 // **PROCESS CONSTANTS, SET ONCE BEFORE CAPTURE.**  A CUDA graph bakes kernel ARGUMENTS at capture
 // time, so the scaling must be fixed before `session_init` captures the layers - which is exactly
-// the constraint the per-token values already respect by living in device memory (`st.pos_dev`).
+// the constraint the per-token positions already respect by living in device memory (the window's staging).
 // `rope_scaling_set()` is called once from the engine's startup, after CLI and GGUF defaults meet,
 // before any graph exists.  There is deliberately no way to change it mid-process: the K already in
 // the cache is stored POST-RoPE, so a mid-run change would mix two scalings in one cache.
@@ -47,7 +42,7 @@ namespace lamina::kernels {
 
 enum class RopeScalingType { None, Linear, YaRN };
 
-/// The float32 constants the ANALYTIC rotation kernels take (`rope_scaled_angle`'s arguments).  The defaults are
+/// The float32 constants the rope kernels take (`rope_scaled_angle`'s arguments).  The defaults are
 /// the identity: freq_scale 1, no correction, magnitude 1 - with them the helper computes `cosf(theta) * 1.0f`
 /// on `1.0f * theta`, which is exactly today's unscaled `cosf(theta)` bit for bit.
 struct RopeKernelArgs {
@@ -60,12 +55,10 @@ struct RopeKernelArgs {
 
 /// The one rope configuration, as the CLI flag family and the (future) GGUF rope keys resolve to.
 ///
-/// Default-constructed this is EXACTLY today's engine: freq_scale 1, mscale 1, no correction.  That
-/// identity is a regression gate, not a coincidence - the parity test compares the default's table
-/// against the pre-scaling builder bit for bit.
+/// Default-constructed: no scaling (freq_scale 1, mscale 1, no correction).
 struct RopeScaling {
     RopeScalingType type = RopeScalingType::None;
-    double freq_base = 1e7;     ///< `rope.freq_base` (the value pinned by `qsa_freq_base()`)
+    double freq_base = 1e7;     ///< `rope.freq_base` (the artifact's)
     double factor = 1.0;        ///< `--rope-scale`: how far past the trained context the run goes
     double freq_scale_in = 0;   ///< `--rope-freq-scale`: the raw ggml knob; 0 = 1/factor
     double orig_ctx = 262144;   ///< `--yarn-orig-ctx`: the context the model was trained over (core::kTrainedContext)
@@ -99,8 +92,7 @@ struct RopeScaling {
         out[1] = end > (double) (n_rot - 1) ? (double) (n_rot - 1) : end;
     }
 
-    /// The analytic kernels' constants.  `none` returns the identity constants WHATEVER the other knobs hold -
-    /// the table builder ignores them for `none` too, so the two rotation forms cannot disagree there, and an
+    /// The rope kernels' constants.  `none` returns the identity constants WHATEVER the other knobs hold, so an
     /// unscaled run computes exactly what it computed before scaling existed.  Linear/YaRN: ggml's `rope_yarn`
     /// arguments (`attn_factor` is the raw knob; the helper applies the log term when correcting).
     RopeKernelArgs kernel_args(int n_rot) const {
@@ -119,8 +111,8 @@ struct RopeScaling {
 private:
     /// ggml/src/ggml.c: "Apparently solving `n_rot = 2pi * x * base^((2 * max_pos_emb) / n_dims)`
     /// for x, we get `corr_dim(n_rot) = n_dims * log(max_pos_emb / (n_rot * 2pi)) / (2 * log(base))`".
-    /// float64 rather than ggml's float32: the table path computes in float64 and is held to a
-    /// bit-exact float64 reference, so its inputs are float64 too.
+    /// float64 where ggml's takes float32: the two floor and ceil alike unless a dim lies within float32's
+    /// rounding of an integer.
     static double rope_yarn_corr_dim(int n_dims, double n_ctx_orig, double n_rot, double base) {
         return (double) n_dims * std::log(n_ctx_orig / (n_rot * 2.0 * 3.14159265358979323846)) / (2.0 * std::log(base));
     }
@@ -138,7 +130,7 @@ LAMINA_ROPE_SCALING_HD inline float rope_yarn_ramp(float low, float high, int pa
     return 1.0f - clamped;
 }
 
-/// The scaled angle for one pair, float32, the ANALYTIC paths' contract (pinned ggml arithmetic).
+/// The scaled angle for one pair, float32, the rope kernels' contract (pinned ggml arithmetic).
 ///
 /// Takes `theta_extrap` - the position times that pair's trained `inv_freq` - and returns the angle
 /// to take cos/sin of, with ggml's mscale already folded in.  `mscale_in` must be `attn_factor`
@@ -184,9 +176,8 @@ inline const char* rope_scaling_invalid(const RopeScaling& s) {
 }
 
 /// The process's one rope configuration.  Set it ONCE at startup, after the CLI and the model file
-/// have agreed on the values and BEFORE `session_init` (which builds the rope table and captures the
-/// graphs); read it at table build time and when launching the analytic kernels.  Plain storage, no
-/// atomics: one writer on the startup thread, every reader after it.
+/// have agreed on the values and BEFORE `session_init` (which captures the graphs); read it when launching
+/// the rope kernels.  Plain storage, no atomics: one writer on the startup thread, every reader after it.
 void rope_scaling_set(const RopeScaling& scaling);
 const RopeScaling& rope_scaling();
 

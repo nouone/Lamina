@@ -1,9 +1,10 @@
 // tests/core/model_family_test.cpp - the model families on synthetic GGUFs: no model, no GPU.
 //
-//   * the architecture guard accepts qwen4exp and qwen35moe and refuses anything else (Flash-Next's path refuses
-//     qwen35moe by its geometry: compiled_geometry_mismatch, below);
+//   * the architecture guard accepts qwen4exp and qwen35moe and refuses anything else; the compiled kernels'
+//     guard (geometry_unsupported) refuses Qwen3.6's geometry and takes Flash-Next's;
 //   * geometry_from_gguf reads Qwen3.6-35B-A3B's real metadata values (hidden 2048, 40 + 1 MTP layers, 32 GDN V
-//     heads, conv 8192, no hyper-connections, no indexer) and Flash-Next's as exactly the compiled defaults;
+//     heads, conv 8192, no hyper-connections, no indexer) and Flash-Next's as exactly the compiled defaults, and
+//     refuses a key past kGeometryKeyMax by its name (before the products of it overflow);
 //   * the layout tables, on tiny files of either family: a complete file passes, a wrong shape, a missing tensor
 //     and (qwen35moe) a tensor the table does not name are refused, naming the tensor; a qwen35moe file without
 //     nextn_predict_layers (converted without its MTP block) is its trunk alone.
@@ -48,51 +49,14 @@ using fixture::Kv;
 using fixture::Tensor;
 const uint32_t F32 = 0;
 
-struct Dims {
-    uint64_t block_count, embd, heads, heads_kv, key_len, experts, used, ff, ff_sh, conv, state, groups, v_heads, inner,
-        interval, nextn, hc, hc_lr, idx_heads, idx_key;
-};
-// Qwen3.6-35B-A3B (unsloth/Qwen3.6-35B-A3B-MTP-GGUF, every quant) and Qwen3.8-Flash-Next, as their files say
-const Dims kQwen36 = {41, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 1, 0, 0, 0, 0};
-const Dims kFlashNext = {48, 2560, 24, 2, 256, 512, 10, 640, 640, 4, 128, 16, 48, 6144, 4, 0, 4, 320, 4, 128};
+using fixture::Dims;
+using fixture::kFlashNext;
+using fixture::kNoKey;
+using fixture::kQwen36;
+using fixture::metadata;
 // tiny models of each family for the layout checks (every tensor F32, a few KB)
 const Dims kTiny36 = {5, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 1, 0, 0, 0, 0};
 const Dims kTinyFlash = {8, 64, 2, 1, 16, 4, 2, 32, 32, 4, 8, 2, 4, 32, 4, 0, 2, 8, 2, 8};
-// a `nextn` the metadata does not carry (qwen35moe: no nextn_predict_layers key)
-const uint64_t kNoKey = ~0ull;
-
-std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
-    const std::string p = std::string(arch) + ".";
-    std::vector<Kv> kv = {fixture::str("general.architecture", arch),
-                          fixture::u32(p + "block_count", d.block_count),
-                          fixture::u32(p + "embedding_length", d.embd),
-                          fixture::u32(p + "attention.head_count", d.heads),
-                          fixture::u32(p + "attention.head_count_kv", d.heads_kv),
-                          fixture::u32(p + "attention.key_length", d.key_len),
-                          fixture::u32(p + "attention.value_length", d.key_len),
-                          fixture::u32(p + "expert_count", d.experts),
-                          fixture::u32(p + "expert_used_count", d.used),
-                          fixture::u32(p + "expert_feed_forward_length", d.ff),
-                          fixture::u32(p + "expert_shared_feed_forward_length", d.ff_sh),
-                          fixture::u32(p + "ssm.conv_kernel", d.conv),
-                          fixture::u32(p + "ssm.state_size", d.state),
-                          fixture::u32(p + "ssm.group_count", d.groups),
-                          fixture::u32(p + "ssm.time_step_rank", d.v_heads),
-                          fixture::u32(p + "ssm.inner_size", d.inner),
-                          fixture::u32(p + "full_attention_interval", d.interval)};
-    if (std::string(arch) == "qwen35moe") {
-        if (d.nextn != kNoKey) kv.push_back(fixture::u32(p + "nextn_predict_layers", d.nextn));
-    } else {
-        kv.push_back(fixture::u32(p + "hyper_connection.count", d.hc));
-        kv.push_back(fixture::u32(p + "hyper_connection.low_rank", d.hc_lr));
-        kv.push_back(fixture::u32(p + "attention.indexer.head_count", d.idx_heads));
-        kv.push_back(fixture::u32(p + "attention.indexer.key_length", d.idx_key));
-    }
-    std::vector<std::string> tokens;
-    for (uint64_t i = 0; i < vocab; ++i) tokens.push_back("t" + std::to_string(i));
-    kv.push_back(fixture::str_array("tokenizer.ggml.tokens", tokens));
-    return kv;
-}
 
 /// The tensors the layout table of `g` names, as F32 fixtures.
 std::vector<Tensor> tensors_of(const lamina::core::ModelGeometry& g) {
@@ -108,9 +72,9 @@ std::vector<Tensor> tensors_of(const lamina::core::ModelGeometry& g) {
     return ts;
 }
 
-bool geometry_of(const fs::path& p, lamina::core::ModelGeometry& g, int64_t& k, std::string& err) {
+bool geometry_of(const fs::path& p, lamina::core::ModelGeometry& g, std::string& err) {
     const lamina::GgufFile f(p.string());
-    return lamina::core::geometry_from_gguf(f, g, k, err);
+    return lamina::core::geometry_from_gguf(f, g, err);
 }
 
 /// `mtp`: qwen4exp's MTP block inside the file, its last layers (the trunk block_count - mtp)
@@ -119,10 +83,9 @@ std::string layout_error(const fs::path& dir, const char* arch, const Dims& d, u
     const fs::path meta = dir / "meta.gguf";
     fixture::write(meta, metadata(arch, d, vocab), {});
     lamina::core::ModelGeometry g;
-    int64_t k = 0;
     std::string err;
     if (std::string(arch) == "qwen35moe") {
-        if (!geometry_of(meta, g, k, err)) return "geometry: " + err;
+        if (!geometry_of(meta, g, err)) return "geometry: " + err;
     } else {
         // the qwen4exp guard pins Flash-Next's own block count and widths, so the tiny model's geometry is set here
         g.n_layers = (int64_t) d.block_count - mtp;
@@ -163,9 +126,8 @@ int real_model(const std::string& any) {
         std::printf("  %zu shard(s); architecture guard: %s\n", m.size(), arch.empty() ? "ok" : arch.c_str());
         if (!arch.empty()) return 1;
         lamina::core::ModelGeometry g;
-        int64_t k = 0;
         std::string err;
-        if (!lamina::core::geometry_from_gguf(m.meta(), g, k, err)) {
+        if (!lamina::core::geometry_from_gguf(m.meta(), g, err)) {
             std::printf("  geometry: %s\n", err.c_str());
             return 1;
         }
@@ -177,9 +139,9 @@ int real_model(const std::string& any) {
             (long long) g.n_embd, (long long) g.n_head, (long long) g.n_head_kv, (long long) g.head_dim,
             (long long) g.qsa_interval, (long long) g.ssm_k_heads, (long long) g.ssm_v_heads,
             (long long) g.ssm_state_size, (long long) g.ssm_conv_channels, (long long) g.ssm_d_conv,
-            (long long) g.n_expert, (long long) k, (long long) g.n_ff, (long long) g.n_ff_shexp, (long long) g.hc,
-            (long long) g.idx_q_heads, (long long) g.n_vocab);
-        const std::string mm = lamina::core::compiled_geometry_mismatch(g);
+            (long long) g.n_expert, (long long) g.n_expert_used, (long long) g.n_ff, (long long) g.n_ff_shexp,
+            (long long) g.hc, (long long) g.idx_q_heads, (long long) g.n_vocab);
+        const std::string mm = lamina::geometry_unsupported(g);
         std::printf("  compiled kernels: %s\n", mm.empty() ? "match" : mm.c_str());
         size_t n = 0;
         const bool ok = lamina::core::check_gguf_layout(m, g, err, &n);
@@ -251,6 +213,28 @@ int main(int argc, char** argv) {
         const std::string er = ratios("ratios-f32.gguf", 6);
         check(er.find("compress_ratios must list one integer") != std::string::npos,
               "compress_ratios as f32 is refused, not read as zeros: " + er);
+        // a key past kGeometryKeyMax, refused before the products formed of it (2 * state * groups past int64, a
+        // block count of 2^63 less the MTP layer)
+        auto huge = [&](const char* key, uint64_t value) {
+            std::vector<Kv> kv = metadata("qwen35moe", kQwen36, 8);
+            for (Kv& k : kv)
+                if (k.key == std::string("qwen35moe.") + key) {
+                    std::vector<uint8_t> b(8);
+                    std::memcpy(b.data(), &value, 8);
+                    k = fixture::raw(k.key, 10, b);   // (a uint64)
+                }
+            const fs::path path = d.path / "huge.gguf";
+            fixture::write(path, kv, {});
+            lamina::core::ModelGeometry g;
+            std::string err;
+            return lamina::core::geometry_from_gguf(lamina::GgufFile(path.string()), g, err) ? std::string() : err;
+        };
+        std::string eh = huge("ssm.state_size", uint64_t(1) << 62);
+        check(eh.find("qwen35moe.ssm.state_size is out of range") != std::string::npos,
+              "an ssm.state_size of 2^62 is refused, naming the key: " + eh);
+        eh = huge("block_count", uint64_t(1) << 63);
+        check(eh.find("qwen35moe.block_count is out of range") != std::string::npos,
+              "a block_count of 2^63 is refused, naming the key: " + eh);
     }
     {
         // the geometry of the real models, from their metadata values
@@ -258,9 +242,8 @@ int main(int argc, char** argv) {
         fixture::write(q36, metadata("qwen35moe", kQwen36, 248320), {});
         fixture::write(fn, metadata("qwen4exp", kFlashNext, 248320), {});
         lamina::core::ModelGeometry g;
-        int64_t k = 0;
         std::string err;
-        const bool ok = geometry_of(q36, g, k, err);
+        const bool ok = geometry_of(q36, g, err);
         check(ok, "Qwen3.6 geometry reads" + (ok ? std::string() : ": " + err));
         check(g.family == lamina::ModelFamily::Qwen35Moe && g.n_layers == 40 && g.n_mtp_layers == 1 && g.n_embd == 2048,
               "Qwen3.6: 40 trunk layers + 1 MTP block, hidden 2048");
@@ -272,20 +255,20 @@ int main(int argc, char** argv) {
               "Qwen3.6 GDN: 16 K groups, 32 V heads, conv 8192, inner 4096");
         check(g.n_head == 16 && g.n_head_kv == 2 && g.head_dim == 256 && !g.has_indexer() && !g.has_hyper_connections(),
               "Qwen3.6 attention: 16 Q / 2 KV x 256, no indexer, no hyper-connections");
-        check(g.n_expert == 256 && k == 8 && g.n_ff == 512 && g.n_ff_shexp == 512 && g.n_vocab == 248320,
+        check(g.n_expert == 256 && g.n_expert_used == 8 && g.n_ff == 512 && g.n_ff_shexp == 512 && g.n_vocab == 248320,
               "Qwen3.6 MoE: 256 experts top-8, FF 512, shared 512; vocab 248320");
-        check(!lamina::core::compiled_geometry_mismatch(g).empty(), "Qwen3.6 does not match the compiled kernels");
+        check(!lamina::geometry_unsupported(g).empty(), "Qwen3.6 does not match the compiled kernels");
         lamina::core::ModelGeometry f;
-        const bool okf = geometry_of(fn, f, k, err);
+        const bool okf = geometry_of(fn, f, err);
         const lamina::core::ModelGeometry c;
-        check(okf && lamina::core::compiled_geometry_mismatch(f).empty() && k == 10 && f.n_expert == c.n_expert &&
+        check(okf && lamina::geometry_unsupported(f).empty() && f.n_expert_used == 10 && f.n_expert == c.n_expert &&
                   f.ssm_conv_channels == c.ssm_conv_channels && f.n_vocab == c.n_vocab && f.hc_dim() == c.hc_dim(),
               "Flash-Next's metadata gives exactly the compiled geometry");
         Dims coder = kFlashNext;
         coder.experts = 256;
         const fs::path cp = d.path / "coder.gguf";
         fixture::write(cp, metadata("qwen4exp", coder, 8), {});
-        check(geometry_of(cp, f, k, err) && f.n_expert == 256 && lamina::core::compiled_geometry_mismatch(f).empty(),
+        check(geometry_of(cp, f, err) && f.n_expert == 256 && lamina::geometry_unsupported(f).empty(),
               "the Coder's 256 experts are a run-time size, not a kernel mismatch");
         // an MTP block inside a Flash-Next file (block_count 49 counting it, nextn_predict_layers 1): the trunk's 48
         // layers are the compiled geometry, the block apart, and compress_ratios lists all 49
@@ -298,14 +281,14 @@ int main(int argc, char** argv) {
         mk.push_back(fixture::u32s("qwen4exp.attention.compress_ratios", r49));
         const fs::path mp = d.path / "fn-mtp.gguf";
         fixture::write(mp, mk, {});
-        const bool okm = geometry_of(mp, f, k, err);
-        check(okm && f.n_layers == 48 && f.n_mtp_layers == 1 && lamina::core::compiled_geometry_mismatch(f).empty(),
+        const bool okm = geometry_of(mp, f, err);
+        check(okm && f.n_layers == 48 && f.n_mtp_layers == 1 && lamina::geometry_unsupported(f).empty(),
               "Flash-Next with its MTP block inside: 48 trunk layers, the block apart" + (okm ? "" : ": " + err));
         Dims wrong = kQwen36;
         wrong.inner = 4000;
         const fs::path wp = d.path / "wrong.gguf";
         fixture::write(wp, metadata("qwen35moe", wrong, 8), {});
-        check(!geometry_of(wp, f, k, err) && err.find("ssm.inner_size") != std::string::npos,
+        check(!geometry_of(wp, f, err) && err.find("ssm.inner_size") != std::string::npos,
               "an inconsistent ssm.inner_size is refused");
     }
     {
@@ -315,8 +298,8 @@ int main(int argc, char** argv) {
         const std::string ef = layout_error(d.path, "qwen4exp", kTinyFlash, 16, nullptr);
         check(ef.empty(), "a complete qwen4exp file passes its layout (hyper-connections, indexer)" +
                               (ef.empty() ? std::string() : ": " + ef));
-        // Flash-Next's path reads no MTP block in the file: its tensors (unsloth's carry no shared_head_norm) are
-        // neither wanted nor refused
+        // a qwen4exp MTP block in the file is its drafter's load's to check: its tensors (unsloth's carry no
+        // shared_head_norm) are neither wanted nor refused
         Dims tiny_mtp = kTinyFlash;
         tiny_mtp.block_count += 1;
         const std::string em = layout_error(
@@ -337,6 +320,13 @@ int main(int argc, char** argv) {
         });
         check(e.find("blk.1.ssm_conv1d.weight") != std::string::npos && e.find("wants") != std::string::npos,
               "a wrong shape is refused, naming the tensor and both shapes");
+        // Flash-Next's file check holds its layers to these rows: a projection of more rows than the geometry's
+        e = layout_error(d.path, "qwen4exp", kTinyFlash, 16, [](std::vector<Tensor>& ts) {
+            for (auto& t : ts)
+                if (t.name == "blk.0.attn_qkv.weight") t.shape[1] += 32;
+        });
+        check(e.find("blk.0.attn_qkv.weight") != std::string::npos && e.find("wants") != std::string::npos,
+              "a qwen4exp projection of another shape is refused, naming it: " + e);
         // a vector written [N, 1] (unsloth's Qwen3.6 BF16 holds ffn_gate_inp_shexp so): the table's [N], as llama.cpp
         // takes it; [N, 2] is not
         e = layout_error(d.path, "qwen35moe", kTiny36, 16, [](std::vector<Tensor>& ts) {
@@ -363,9 +353,8 @@ int main(int argc, char** argv) {
         bare.nextn = kNoKey;
         const std::string eb = layout_error(d.path, "qwen35moe", bare, 16, nullptr);
         lamina::core::ModelGeometry gb;
-        int64_t kb = 0;
         std::string errb;
-        check(eb.empty() && geometry_of(d.path / "meta.gguf", gb, kb, errb) && gb.n_mtp_layers == 0 && gb.n_layers == 4,
+        check(eb.empty() && geometry_of(d.path / "meta.gguf", gb, errb) && gb.n_mtp_layers == 0 && gb.n_layers == 4,
               "a qwen35moe file without nextn_predict_layers is its trunk alone, no MTP block" +
                   (eb.empty() ? std::string() : ": " + eb));
         e = layout_error(d.path, "qwen35moe", kTiny36, 16,

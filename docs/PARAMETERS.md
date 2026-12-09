@@ -225,8 +225,8 @@ What `-m` sets for each model file beside the defaults below (the examples' conf
 | Flash-Next, ISTA-DASLab's IQ3_S (`iq3_s`) | `--drafter` (the draft layer beside the model), `--kv k8v4` |
 | Flash-Next, the others (`ud-q4_k_xl`) | `--drafter`, `--kv int8`, `--head-split 0` |
 | Qwen4-35B-A3B (`qwen4-35b-a3b-ud-q4_k_xl`) | `--kv int8` (the file's MTP block drafts) |
-| Qwen3.6 (`qwen36-ud-q4_k_xl`) | `--max-context 65536`, `--drafts-per-step 2` |
-| Qwen3.8-27B (`qwen38-27b-ud-q6_k_m`) | `--max-context auto`, `--kv q8_0`, `--drafts-per-step 7`, `--spec-min-p 0.3`, `--draft-vocab 65536` |
+| Qwen3.6 (`qwen36-ud-q4_k_xl`) | `--max-context 65536`, `--drafts-per-step 2`, `--draft-vocab 98304` |
+| Qwen3.8-27B (`qwen38-27b-ud-q6_k_m`) | `--max-context auto`, `--kv q8_0`, `--drafts-per-step 7`, `--spec-min-p 0.3`, `--draft-vocab 98304` |
 | Hy4-flash (`hy4-flash-q4_k_m`) | `--max-context 524288`, `--kv q8_0`, `--drafts-per-step 4`, `--spec-min-p 0.3` |
 | Inkling 2 (`inkling2-mini-ud-iq4_xs`) | none; the server finds its drafter (`--drafter`) |
 
@@ -306,7 +306,7 @@ one the model itself picks.
 | `--spec-lookup N` | every model | 16 | Draft up to seven tokens from an earlier matching passage of at least N tokens; 0 disables it. This is especially effective for edits and quoted text. |
 | `--mtp-window N` | Flash-Next | 32,768 | Context cells visible to the draft layer; 0 uses all. A smaller window saves VRAM but accepts fewer drafts after long prompts. |
 | `--drafts-per-step N` | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2 | 0; Inkling 2: 7 | Maximum drafts per step: 0-7, or 0-5 for Hy4-flash with DFly2. More helps when drafts pass and costs time when they do not. |
-| `--draft-vocab N` | Qwen3.6, Qwen3.8-27B | full vocabulary | Score only the first N token ids in the draft head. At 65,536 this was 4-8% faster but missed drafts outside the range. |
+| `--draft-vocab N` | Qwen3.6, Qwen3.8-27B | full vocabulary | The draft head scores the first N token ids and the special tokens (turns, thinking and tool-call tags), and every token again while the text's last 32 hold one outside those (a text in another script: Korean has about half its tokens past 98,304). At 98,304 English, code and agent text draft as with the whole vocabulary at 40% of its reads: generation 4-10% faster. |
 | `--dspark-reach N` | Inkling 2 | 131,072; 32,768 with experts in RAM | Context cells kept for the drafter's non-windowed layer, at 4.5 KiB each. More cells improve drafts after long prompts and use more VRAM. |
 | `--no-mtp` | Hy4-flash, Flash-Next | off | Do not load the model's MTP block. Saves 3.6 GiB RAM on Hy4-flash or about 0.6 GiB VRAM on Qwen4; drafting then requires an external drafter. |
 
@@ -455,7 +455,7 @@ generates from token ids. `--serve` and `--vision` are the protocol used by the 
 | `--max-new N` (`--n`) | every model (`--n` on Hy4-flash and Inkling 2) | Tokens to generate (Flash-Next 16, the others 64). |
 | `--stop-eos`, `--eos-ids LIST` | Flash-Next | Stop at an end-of-turn token (`--serve` always does), or at these. |
 | `--temperature F`, `--top-p F`, `--top-k N`, `--min-p F`, `--seed N` | Flash-Next, Inkling 2 | Generate mode's sampling (greedy by default). |
-| `--spec-follow PATH` | Flash-Next | Emit this continuation (token ids) and keep the drafts that match it, so that settings and builds compare on one text. |
+| `--spec-follow PATH` | Flash-Next, Qwen3.6, Qwen3.8-27B | Emit this continuation (token ids) and keep the drafts that match it, so that settings and builds compare on one text. |
 | `--force IDS`, `--dump-full-logits F`, `--emb FILE` | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2 | Run along these tokens, write every row's logits, take a picture's rows (parity runs against llama.cpp). |
 | `--bench-pp N`, `--bench-tg N` | Qwen3.6, Qwen3.8-27B | A prompt of N tokens read and N tokens generated, timed. |
 | `--no-graph` (`--no-token-graph`) | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2 | Every kernel launched each step instead of the step's captured graph (slower). |

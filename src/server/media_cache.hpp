@@ -28,7 +28,6 @@ public:
     /// removes. The folder is made where it is not there; std::runtime_error where it cannot be, or `max_bytes` is 0.
     MediaCache(const std::string& dir, uint64_t max_bytes, std::function<bool(const std::string&)> busy = {});
     const std::string& dir() const { return dir_; }
-    uint64_t max_bytes() const { return max_; }
     /// whether `id` is one (32 hex digits, lowercase): a request's reference names a file only then
     static bool is_id(std::string_view id);
     /// the file of `id`, made the most recently used; "" where the folder has none

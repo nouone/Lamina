@@ -2,7 +2,7 @@
 //
 // Every projection of a chunk of T tokens is Y[T, N] = X[T, K] . W[N, K]^T with W row-major (the GGUF / pack layout)
 // and FP32 outputs.  Weights are BF16 on the device - either already (the pack's BF16 tensors) or dequantized from
-// their native GGUF blocks into a reusable scratch (`dequant_bf16`) right before the product - and activations are
+// their native GGUF blocks into a reusable scratch (`dequant_f16`) right before the product - and activations are
 // rounded to BF16, which is also what llama.cpp's batched CUDA path does.  The products are the engine's own
 // tensor-core kernels (kernels/gemm.hpp): 16-bit operands, FP32 sums.
 #pragma once
@@ -38,10 +38,6 @@ public:
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f);
-
-    uint16_t* scratch() const { return scratch_; }
-    int64_t scratch_elems() const { return scratch_elems_; }
-    void* stream() const { return stream_; }
 
 private:
     void* stream_ = nullptr;

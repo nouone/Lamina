@@ -261,9 +261,10 @@ bool KvGrow::trim(int64_t want) {
         if (!all) break;
         ++lo;
     }
-    // the refills on one stream and one sync (a blocking copy each is a driver round trip per expert)
+    // the refills on one stream (fill_slots: the pinned blobs' as one submission) and one sync
     const auto& lay = *home_.lay;
     std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once landed
+    std::vector<lamina::core::ExpertCache::SlotFill> fills;
     size_t pi = 0;
     for (int64_t s = lo0; s < lo; ++s) {
         const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
@@ -275,16 +276,16 @@ bool KvGrow::trim(int64_t want) {
                 continue;
             const uint8_t* b = home_.src->blob(l, e);
             if (b == nullptr) continue;
-            cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
-                            nullptr);
+            fills.push_back({(int32_t) s, b, (int64_t) lay.blob_bytes(l), home_.src->pinned(l, e)});
             filled.emplace_back(i, (int32_t) s);
             ++pi;
             break;
         }
     }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        std::fprintf(stderr, "lamina serve: refilling the expert cache failed: %s\n",
-                     cudaGetErrorString(cudaGetLastError()));
+    std::string err;
+    if (!xcache.fill_slots(fills, nullptr, err) || cudaDeviceSynchronize() != cudaSuccess) {
+        if (err.empty()) err = cudaGetErrorString(cudaGetLastError());
+        std::fprintf(stderr, "lamina serve: refilling the expert cache failed: %s\n", err.c_str());
         return false;
     }
     for (const auto& [i, s] : filled) host_res[i] = s;

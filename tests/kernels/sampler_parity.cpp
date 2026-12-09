@@ -62,7 +62,6 @@ int reference_pick(const std::vector<float>& l, const lamina::kernels::SamplerPa
                 break;
             }
         }
-        if (cut < p.min_keep) cut = p.min_keep < (int) ids.size() ? p.min_keep : (int) ids.size();
         ids.resize((size_t) cut);
     }
     return ids[0];   // greedy: the largest SURVIVING logit, and `ids` is in descending order
@@ -103,7 +102,6 @@ int reference_cut(const std::vector<float>& l, const lamina::kernels::SamplerPar
                 break;
             }
         }
-        if (cut < p.min_keep) cut = p.min_keep < (int) ids.size() ? p.min_keep : (int) ids.size();
         return cut;
     }
     return (int) ids.size();
@@ -226,7 +224,6 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
                 break;
             }
         }
-        if (cut < p.min_keep) cut = p.min_keep < n_sel ? p.min_keep : n_sel;
         n_keep = cut;
     }
     if (p.min_p > 0.0f) {
@@ -312,7 +309,6 @@ int sampled_cut(const std::vector<float>& l, const std::vector<int>& hist, const
             break;
         }
     }
-    if (cut < p.min_keep) cut = p.min_keep < n_minp ? p.min_keep : n_minp;
     return cut;
 }
 
@@ -377,7 +373,6 @@ int mirror_pick(const SelList& sel, int k, const lamina::kernels::SamplerParams&
                 break;
             }
         }
-        if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
         n_keep = cut;
     }
     if (p.min_p > 0.0f) {
@@ -625,7 +620,6 @@ int main(int argc, char** argv) {
         p.top_k = 0;
         p.top_p = 0.5f;
         p.temperature = 0.5f;
-        p.min_keep = 1;
         p.greedy = true;
         std::vector<float> l((size_t) NV * NT, -1000.0f);
         for (int t = 0; t < NT; ++t) {

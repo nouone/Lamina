@@ -3,6 +3,7 @@
 #include "lamina/embedded.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/units.hpp"
+#include "lamina/platform/whole_file.hpp"
 
 #include <cuda_runtime.h>
 
@@ -53,15 +54,9 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
                          "lamina: %s is not there (the profiles moved to data/expert-profiles): the one built "
                          "into the programs is used, as --expert-profile builtin\n",
                          path.c_str());
-    } else {
-        std::FILE* f = std::fopen(path.c_str(), "rb");
-        if (f == nullptr) {
-            err = "read_expert_profile: cannot open " + path;
-            return false;
-        }
-        char buf[65536];
-        for (size_t n; (n = std::fread(buf, 1, sizeof buf, f)) > 0;) bytes.append(buf, n);
-        std::fclose(f);
+    } else if (!lamina::platform::read_whole_file(path, bytes)) {
+        err = "read_expert_profile: cannot read " + path;
+        return false;
     }
     char magic[4] = {0, 0, 0, 0};
     uint32_t hdr[5] = {0, 0, 0, 0, 0};
@@ -100,55 +95,49 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         err = "read_expert_profile: the header claims more ranked pairs than slots";
         return false;
     }
-    ranked.assign(n_ranked, {0, 0});
-    std::vector<uint16_t> raw((size_t) n_ranked * 2);
-    const size_t list = raw.size() * sizeof(uint16_t);
+    // nothing is sized from the header before the model and the file bound it: a slot holds one of the model's
+    // experts, and the pairs are in the file
+    if ((int64_t) want > n_layers * n_expert) {
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "read_expert_profile: %s claims %u slots, more than the model's %lld experts",
+                      path.c_str(), want, (long long) (n_layers * n_expert));
+        err = buf;
+        return false;
+    }
+    const size_t list = (size_t) n_ranked * 2 * sizeof(uint16_t);
     if (bytes.size() < sizeof magic + sizeof hdr + list) {
         err = "read_expert_profile: the ranked list is truncated";
         return false;
     }
+    ranked.assign(n_ranked, {0, 0});
+    std::vector<uint16_t> raw((size_t) n_ranked * 2);
     if (list > 0) std::memcpy(raw.data(), bytes.data() + sizeof magic + sizeof hdr, list);
+    // each pair ranked once: a start sizes a slot for each ranked pair and admits them in rank order, so a repeat
+    // (whose slot is the first one's) would move every later expert into the slot sized for the pair before it
+    std::vector<int32_t> rank_of((size_t) (n_layers * n_expert), -1);
     for (uint32_t i = 0; i < n_ranked; ++i) {
-        const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
-        if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
-            char buf[256];
+        const int32_t l = raw[(size_t) i * 2], e = raw[(size_t) i * 2 + 1];   // (16 bits each: never negative)
+        char buf[256];
+        if (l >= n_layers || e >= n_expert) {
             std::snprintf(buf, sizeof buf, "read_expert_profile: pair %u is (layer %d, expert %d), out of range", i, l,
                           e);
             err = buf;
             return false;
         }
+        int32_t& first = rank_of[(size_t) l * (size_t) n_expert + (size_t) e];
+        if (first >= 0) {
+            std::snprintf(buf, sizeof buf,
+                          "read_expert_profile: pair %u is (layer %d, expert %d), which pair %d ranked: a profile "
+                          "ranks each expert once",
+                          i, l, e, first);
+            err = buf;
+            return false;
+        }
+        first = (int32_t) i;
         ranked[(size_t) i] = {l, e};
     }
     slots = (int64_t) want;
     return true;
-}
-
-std::vector<std::pair<int32_t, int32_t>> rank_learned_profile(int64_t n_layers, int64_t n_expert,
-                                                              const std::vector<uint8_t>& resident,
-                                                              const std::vector<double>& heat,
-                                                              const std::vector<std::pair<int32_t, int32_t>>& prior) {
-    const size_t n = (size_t) (n_layers * n_expert);
-    std::vector<int64_t> prior_rank(n, INT64_MAX);
-    for (size_t r = 0; r < prior.size(); ++r) {
-        const auto [l, e] = prior[r];
-        if (l >= 0 && l < n_layers && e >= 0 && e < n_expert) {
-            int64_t& pr = prior_rank[(size_t) (l * n_expert + e)];
-            if (pr == INT64_MAX) pr = (int64_t) r;
-        }
-    }
-    std::vector<int64_t> order(n);
-    for (size_t i = 0; i < n; ++i) order[i] = (int64_t) i;
-    auto res = [&](int64_t i) { return (size_t) i < resident.size() && resident[(size_t) i] != 0; };
-    auto ht = [&](int64_t i) { return (size_t) i < heat.size() ? heat[(size_t) i] : 0.0; };
-    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
-        if (res(a) != res(b)) return res(a);
-        if (ht(a) != ht(b)) return ht(a) > ht(b);
-        if (prior_rank[(size_t) a] != prior_rank[(size_t) b]) return prior_rank[(size_t) a] < prior_rank[(size_t) b];
-        return a < b;
-    });
-    std::vector<std::pair<int32_t, int32_t>> ranked(n);
-    for (size_t r = 0; r < n; ++r) ranked[r] = {(int32_t) (order[r] / n_expert), (int32_t) (order[r] % n_expert)};
-    return ranked;
 }
 
 std::vector<std::pair<int32_t, int32_t>> blend_learned_profile(int64_t n_layers, int64_t n_expert,
@@ -203,6 +192,10 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
             err = "write_expert_profile: a ranked pair is out of range";
             return false;
         }
+        if (table[(size_t) (l * n_expert + e)] >= 0) {   // (the reader refuses it)
+            err = "write_expert_profile: a pair is ranked twice";
+            return false;
+        }
         table[(size_t) (l * n_expert + e)] = (int32_t) r;
         pairs.push_back((uint16_t) l);
         pairs.push_back((uint16_t) e);
@@ -243,9 +236,15 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         err = "ExpertCache: n_layers, n_expert and blob_bytes must all be positive";
         return false;
     }
+    const std::string what = std::to_string(n_slots) + " slots of " + std::to_string(blob_bytes) + " B";
+    if (!make_arena((uint64_t) n_slots * (uint64_t) blob_bytes, what, vmm, err)) return false;
+    set_slots(n_slots, n_layers, n_expert, blob_bytes);
+    return true;
+}
 
-    const uint64_t want = (uint64_t) n_slots * (uint64_t) blob_bytes;
-
+// The slot arena: `want` bytes (`what`: its slots, named in a refusal), in a VMM range with `vmm` where available,
+// zeroed and resident when it returns.
+bool ExpertCache::make_arena(uint64_t want, const std::string& what, bool vmm, std::string& err) {
     // ---- **THE ALLOCATION IS CHECKED AGAINST THE CARD, NOT AGAINST THE REQUEST.**
     //
     // `cudaMalloc` failing is the easy case. The one that matters is a machine where the weights already own
@@ -257,9 +256,9 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
-                          "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
-                          "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
-                          (long long) n_slots, (long long) blob_bytes, (double) want / kGiB, (double) free_b / kGiB,
+                          "ExpertCache: %s take %.2f GiB, but only %.2f GiB of VRAM is free (%.2f of %.2f GiB in "
+                          "use): fewer slots fit",
+                          what.c_str(), (double) want / kGiB, (double) free_b / kGiB,
                           (double) (total_b - free_b) / kGiB, (double) total_b / kGiB);
             err = buf;
             return false;
@@ -287,27 +286,31 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         return false;
     }
     // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
-    // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
-    if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
-        err = "ExpertCache: cudaMemset of the slot arena failed";
+    // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.  And
+    // waited for: the legacy stream's memset is not ordered with the fills that follow on streams of their own (a
+    // GPU tier of a fixed size had its first slot zeroed after the start's copy into it had landed).
+    if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        err = "ExpertCache: zeroing the slot arena failed";
         close();
         return false;
     }
+    return true;
+}
 
+void ExpertCache::set_slots(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes) {
     residency_.assign((size_t) (n_layers * n_expert), kNotResident);
     slots_ = n_slots;
     n_layers_ = n_layers;
     n_expert_ = n_expert;
     blob_ = blob_bytes;
     next_free_ = 0;
-    fills_ = 0;
-    return true;
 }
 
 bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert,
                              std::string& err, bool vmm) {
-    if (slot_bytes.empty()) {
-        err = "ExpertCache: no slots";
+    close();
+    if (slot_bytes.empty() || n_layers <= 0 || n_expert <= 0) {
+        err = slot_bytes.empty() ? "ExpertCache: no slots" : "ExpertCache: n_layers and n_expert must be positive";
         return false;
     }
     int64_t mx = 0;
@@ -317,10 +320,9 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         off[i + 1] = off[i] + (uint64_t) slot_stride(slot_bytes[i]);
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
     }
-    // one allocation of the summed size, through the uniform path's checks: n "slots" of 1 byte
-    if (!open((int64_t) off.back(), n_layers, n_expert, 1, err, vmm)) return false;
-    slots_ = (int64_t) slot_bytes.size();
-    blob_ = mx;
+    const std::string what = std::to_string(slot_bytes.size()) + " slots of their layers' sizes";
+    if (!make_arena(off.back(), what, vmm, err)) return false;
+    set_slots((int64_t) slot_bytes.size(), n_layers, n_expert, mx);
     off_ = std::move(off);
     return true;
 }
@@ -340,7 +342,6 @@ void ExpertCache::close() {
     n_expert_ = 0;
     blob_ = 0;
     next_free_ = 0;
-    fills_ = 0;
 }
 
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
@@ -369,26 +370,6 @@ const uint8_t* ExpertCache::device_slot(int32_t slot) const {
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
-bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream, std::string& err, int64_t bytes) {
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
-    uint8_t* dst = device_slot(slot);
-    if (dst == nullptr) {
-        err = "ExpertCache::fill_slot: slot " + std::to_string(slot) + " is outside 0.." + std::to_string(slots_ - 1);
-        return false;
-    }
-    if (host_blob == nullptr) {
-        err = "ExpertCache::fill_slot: the host blob is null";
-        return false;
-    }
-    const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) stream);
-    if (e != cudaSuccess) {
-        err = std::string("ExpertCache::fill_slot: ") + cudaGetErrorString(e);
-        return false;
-    }
-    ++fills_;
-    return true;
-}
-
 bool copy_blobs(void* const* dst, const void* const* src, const size_t* bytes, size_t n, void* stream) {
     if (n == 0) return true;
     cudaMemcpyAttributes attr{};
@@ -407,62 +388,52 @@ bool copy_runs(void* const* dst, const void* const* src, const size_t* bytes, si
     return true;
 }
 
-bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
-    uint8_t* dst = device_slot(slot);
-    if (dst == nullptr) {
-        err = "ExpertCache::fill_slot_blocking: slot outside the arena";
-        return false;
+bool ExpertCache::fill_slots(const std::vector<SlotFill>& fills, void* stream, std::string& err) {
+    // [1] the pinned blobs' copies, [0] the others'
+    std::vector<void*> dst[2];
+    std::vector<const void*> src[2];
+    std::vector<size_t> n[2];
+    for (const SlotFill& f : fills) {
+        uint8_t* const d = device_slot(f.slot);
+        if (d == nullptr || f.blob == nullptr) {
+            err = d == nullptr ? "ExpertCache::fill_slots: slot " + std::to_string(f.slot) + " is outside 0.." +
+                                     std::to_string(slots_ - 1)
+                               : std::string("ExpertCache::fill_slots: a host blob is null");
+            return false;
+        }
+        const int64_t room = slot_room(f.slot);
+        if (f.bytes > room) {
+            err = "ExpertCache::fill_slots: a blob of " + std::to_string(f.bytes) + " bytes for slot " +
+                  std::to_string(f.slot) + ", which holds " + std::to_string(room);
+            return false;
+        }
+        const int k = f.pinned ? 1 : 0;
+        dst[k].push_back(d);
+        src[k].push_back(f.blob);
+        n[k].push_back((size_t) (f.bytes > 0 ? f.bytes : room));
     }
-    if (host_blob == nullptr) {
-        err = "ExpertCache::fill_slot_blocking: the host blob is null";
-        return false;
-    }
-    const cudaError_t e = cudaMemcpy(dst, host_blob, n, cudaMemcpyHostToDevice);
-    if (e != cudaSuccess) {
-        err = std::string("ExpertCache::fill_slot_blocking: ") + cudaGetErrorString(e);
-        return false;
-    }
-    ++fills_;
-    return true;
-}
-
-bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
-    const size_t n = (size_t) (bytes > 0 && bytes <= blob_ ? bytes : blob_);
-    uint8_t* dst = device_slot(slot);
-    if (dst == nullptr || host_blob == nullptr) {
-        err = dst == nullptr ? "ExpertCache::fill_slot_queued: slot outside the arena"
-                             : "ExpertCache::fill_slot_queued: the host blob is null";
-        return false;
-    }
-    const cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
-    if (e != cudaSuccess) {
-        err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
-        return false;
-    }
-    ++fills_;
-    return true;
-}
-
-bool ExpertCache::sync_queued(std::string& err) {
-    const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
-    if (e != cudaSuccess) {
-        err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
-        return false;
-    }
+    for (int k = 1; k >= 0; --k)
+        if (!dst[k].empty() && !copy_runs(dst[k].data(), src[k].data(), n[k].data(), dst[k].size(), k == 1, stream)) {
+            err = std::string("ExpertCache::fill_slots: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
     return true;
 }
 
 bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
-    const int64_t nb = bytes > 0 && bytes <= blob_ ? bytes : blob_;
     const uint8_t* src = device_slot(slot);
     if (src == nullptr) {
         err = "ExpertCache::verify_slot: slot outside the arena";
         return false;
     }
+    const int64_t room = slot_room(slot), nb = bytes > 0 ? bytes : room;
+    if (nb > room) {
+        err = "ExpertCache::verify_slot: " + std::to_string(nb) + " bytes asked of slot " + std::to_string(slot) +
+              ", which holds " + std::to_string(room);
+        return false;
+    }
     // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it
-    // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
-    // comparison meaningful.
+    // has happened is not a check.
     std::vector<uint8_t> got((size_t) nb);
     const cudaError_t e = cudaMemcpy(got.data(), src, (size_t) nb, cudaMemcpyDeviceToHost);
     if (e != cudaSuccess) {
@@ -475,7 +446,7 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
         char buf[256];
         std::snprintf(buf, sizeof buf,
                       "ExpertCache::verify_slot: slot %d differs from the arena at byte %llu (of %lld)", (int) slot,
-                      (unsigned long long) first, (long long) blob_);
+                      (unsigned long long) first, (long long) nb);
         err = buf;
         return false;
     }

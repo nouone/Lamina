@@ -5,7 +5,9 @@
 //   1. every expert in the arena: each blob holds its expert's slices of the three tensors, and the file gives the same
 //      bytes for each (LAMINA_LOAD_VERIFY's check after --arena-place moves a blob);
 //   2. one expert only in VRAM: the arena leaves it out (no blob, the others in their places), and the file still
-//      gives its bytes (the GPU that keeps it reads them so).
+//      gives its bytes (the GPU that keeps it reads them so);
+//   3. the arena read past the file cache (--no-file-cache): the file's reads too, unbuffered at offsets no sector
+//      starts at (an expert's slice of a tensor), give each expert's bytes.
 #include "gguf_fixture.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/core/expert_source.hpp"
@@ -57,7 +59,6 @@ int main() {
         return 1;
     }
     C::ExpertLayout lay;
-    lay.native = true;
     lay.n_layers = 1;
     lay.n_expert = kExperts;
     lay.fmt = {f};
@@ -126,6 +127,21 @@ int main() {
             const bool read = src.read_file_blob(0, 1, got.data(), err);
             check(read && got == want(f, 1),
                   "expert 1 read from the model's file" + (read ? std::string() : " (" + err + ")"));
+        }
+    }
+    {   // 3. past the file cache
+        lamina::core::ArenaExpertSource src;
+        src.set_layout(lay);
+        src.set_gguf({file});
+        src.set_uncached(true);
+        std::printf("  .. the second arena closed; the third opened past the file cache\n");
+        const bool open = src.open(1, kExperts, 2, err);
+        check(open, "the arena opens past the file cache" + (open ? std::string() : " (" + err + ")"));
+        for (int64_t e = 0; open && e < kExperts; ++e) {
+            std::fill(got.begin(), got.end(), 0);
+            const bool read = src.read_file_blob(0, e, got.data(), err);
+            check(read && got == want(f, e), "expert " + std::to_string(e) + " read past the file cache" +
+                                                 (read ? std::string() : " (" + err + ")"));
         }
     }
     std::filesystem::remove_all(dir, ec);

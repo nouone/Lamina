@@ -38,7 +38,8 @@ size_t q8_bytes(int64_t rows, int64_t cols);
 
 /// q8_1 activations for MMQ against weights of `ggml_type`: row i of the output is row ids[i] of x (or row i when
 /// ids is null); `x` has `ld` floats per row.
-/// `scale`: `rows` floats on this device, written where native_fp4(ggml_type) (NVFP4's rows' scales).
+/// `scale`: scale_rows(rows) floats on this device, written where native_fp4(ggml_type) (NVFP4's rows' scales; a
+/// launch reads them past its rows as it reads its row map).
 void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
               void* stream, float* scale = nullptr);
 /// The same from FP16 rows (`ld` halves apart, cols a multiple of 4): llama.cpp's quantizer reading FP16, the bytes
@@ -48,25 +49,24 @@ void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64
 void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
                   int64_t rows, void* stream, const float* signs = nullptr);
 
-/// Entries the row map (Product::ids) takes for a launch over `total_rows` rows, `max_rows` the most one expert has.
-/// The kernels copy a tile's J ids at a time (J up to 128): the product from each expert's first row to the end of
-/// its last tile, the stream-k fixup for any tile of the launch grid, which spans max_rows rounded up to J from
-/// every expert's first row, an expert of fewer rows or none too.  Rows are written through the first total_rows
-/// entries alone: the others are only read.
-inline constexpr int64_t ids_table_rows(int64_t total_rows, int64_t max_rows) noexcept {
-    return total_rows + ((max_rows + 127) & ~int64_t(127)) + 128;   // above total_rows + roundup(max_rows, J)
-}
-/// The entries of a map that serves every launch of up to `n` rows.
-inline constexpr int64_t ids_table_rows(int64_t n) noexcept { return ids_table_rows(n, n); }
+/// Entries the row map (Product::ids) takes for a launch over up to `total_rows` rows: each tile, the product's and
+/// the stream-k fixup's, copies its J ids (J up to 128) from its first row, so a launch reads up to 127 entries past
+/// its rows.  Rows are written through the first total_rows entries alone: the others are only read.
+inline constexpr int64_t ids_table_rows(int64_t total_rows) noexcept { return total_rows + 128; }
+/// Floats the row scales of quantize() take for up to `rows` rows (the same reach past the rows).
+inline constexpr int64_t scale_rows(int64_t rows) noexcept { return rows + 128; }
 
 /// One launch over n experts whose weights lie `expert_bytes` apart from `w`: for expert e, the activation rows
 /// [bounds[e], bounds[e+1]) of `xq` (bounds on the device, n+1 entries) times its [w_rows, w_cols] matrix into
 /// dst rows of the same indices (`ld_dst` floats apart, via `ids`: dst row = ids[row], an identity table works).
-/// `ids_rows`: the entries of `ids`, at least ids_table_rows(total_rows, max_rows) (run() refuses a shorter map).
-/// `total_rows`: the rows of xq; `max_rows`: the most rows one expert has (the launch grid); `opt_rows` (0:
-/// max_rows) the rows the tile size is chosen for (llama.cpp's own MoE launches: an expert's mean).  With `tab` (n host
+/// `ids_rows`: the entries of `ids`, at least ids_table_rows(total_rows) (run() refuses a shorter map).
+/// `total_rows`: the rows of xq; `max_rows`: the most rows one expert has; `opt_rows` (0: max_rows) the rows the
+/// tile width is chosen for (llama.cpp's own MoE launches: an expert's mean).  With `tab` (n host
 /// pointers) expert e's matrix is read at tab[e] instead (`w` and `expert_bytes` unused): only where tab_takes says
-/// so, and the same sums in the same order, so the same bits.
+/// so, and the same sums in the same order, so the same bits.  `bounds_h`: the same bounds on the host, where the
+/// caller has them: the launch's tiles are then each expert's rows in tiles from its first row, none empty, where
+/// without them ggml's layout keeps a tile an expert in reserve, mostly empty, which its stream-k split shares out
+/// as work (a few-row launch of 16 experts: 15-40% longer).
 struct Product {
     const void* w = nullptr;
     const void* const* tab = nullptr;
@@ -76,6 +76,7 @@ struct Product {
     int n = 0;
     const void* xq = nullptr;
     const int32_t* bounds = nullptr;
+    const int32_t* bounds_h = nullptr;
     const int32_t* ids = nullptr;
     int64_t ids_rows = 0;
     int64_t total_rows = 0, max_rows = 0, opt_rows = 0;

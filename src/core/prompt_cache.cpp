@@ -18,6 +18,8 @@
 #include <fstream>
 #include <new>
 #include <numeric>
+#include <stdexcept>
+#include <string>
 
 namespace lamina::core {
 
@@ -64,6 +66,22 @@ bool SequenceCache::open_disk(const std::string& root, uint64_t budget, std::str
     return true;
 }
 
+void SequenceCache::open(const CacheOptions& o, const std::string& per_conversation, const std::string& per_park) {
+    uint64_t ram_now = 0;   // (the experts the paths pin cannot be swapped: the park is what gives way)
+    const bool ram_known = reserve_ram(o.ram_reserve_mib, &ram_now);
+    if (enabled())
+        std::fprintf(stderr,
+                     "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation%s, %lld MiB for "
+                     "the conversations requests replace%s%s%s\n",
+                     o.chain, mib(ckpt_bytes()), per_conversation.c_str(), (long long) o.park_mib, per_park.c_str(),
+                     o.park_slots > 0 ? (", at most " + std::to_string(o.park_slots) + " of them").c_str() : "",
+                     ram_known ? (", above a RAM reserve of " + std::to_string(o.ram_reserve_mib) + " MiB (" +
+                                  std::to_string(ram_now >> 20) + " MiB available now)")
+                                     .c_str()
+                               : "");
+    open_disk(o.spill_dir, o.spill_mib);   // the disk tier below the park
+}
+
 void SequenceCache::open_disk(const std::string& dir, int64_t mib) {
     const auto mode = storage_mode();
     if (!enabled() || !cache::allows_disk(mode)) return;
@@ -90,11 +108,19 @@ void SequenceCache::drop_file(DiskFile* f) {
     delete f;
 }
 
-bool SequenceCache::disk_room(uint64_t bytes, const Seq* keep) {
-    uint64_t phys = disk_->room(), kept = live_files();
-    auto short_of = [&] { return parked_.disk_bytes() + kept + bytes > disk_->budget() || bytes > phys; };
-    // The cells of the files the sessions keep give way first (losing them costs a whole write at the next park, a
-    // parked file its conversation read anew), but `keep`'s, which a park appends to; their checkpoints stay.
+bool SequenceCache::disk_room(uint64_t bytes, const Seq* keep, uint64_t outside, uint64_t before) {
+    uint64_t phys = disk_->room(), kept = live_files() + outside;
+    auto short_of = [&] {
+        return parked_.disk_bytes() + ahead_files() + kept + bytes > disk_->budget() || bytes > phys;
+    };
+    // The files written ahead give way first (their conversations stay in RAM), then the cells of the files the
+    // sessions keep (losing them costs a whole write at the next park, a parked file its conversation read anew), but
+    // `keep`'s, which a park appends to; their checkpoints stay.
+    const uint64_t freed = drop_ahead([&](uint64_t f) {
+        return parked_.disk_bytes() + ahead_files() + kept + bytes > disk_->budget() ||
+               (phys != UINT64_MAX && bytes > phys + f);
+    });
+    if (phys != UINT64_MAX) phys += freed;
     for (Seq& c : lives_) {
         if (!short_of()) break;
         if (!c.file || &c == keep) continue;
@@ -103,10 +129,11 @@ bool SequenceCache::disk_room(uint64_t bytes, const Seq* keep) {
         kept -= b;
         if (phys != UINT64_MAX) phys += b;
     }
+    kept += ahead_files();   // (none left where it is still short)
     const uint64_t room = phys == UINT64_MAX ? UINT64_MAX : parked_.disk_bytes() + phys;
     const uint64_t limit = std::min(disk_->budget() > kept ? disk_->budget() - kept : 0, room);
     std::vector<Seq> gone;
-    if (!parked_.make_disk_room(bytes, limit, gone)) return false;
+    if (!parked_.make_disk_room(bytes, limit, gone, before)) return false;
     for (Seq& s : gone) {
         std::fprintf(stderr, "lamina serve: prompt cache: a parked conversation of %zu cells evicted from the disk\n",
                      s.tokens.size());
@@ -117,11 +144,138 @@ bool SequenceCache::disk_room(uint64_t bytes, const Seq* keep) {
 
 void SequenceCache::fit_lives() {
     // the files the sessions keep within what the budget leaves beside the parked ones (a conversation taken back
-    // brings its file; the one parked meanwhile wrote beside it): their cells go, then their checkpoints
+    // brings its file; the one parked meanwhile wrote beside it): the files written ahead go first, then the
+    // sessions' cells, then their checkpoints
+    const auto over = [&] { return parked_.disk_bytes() + ahead_files() + live_files() > disk_->budget(); };
+    drop_ahead([&](uint64_t) { return over(); });
     for (Seq& c : lives_)
-        if (c.file && parked_.disk_bytes() + live_files() > disk_->budget()) drop_cells_of(c);
+        if (c.file && over()) drop_cells_of(c);
     for (Seq& c : lives_)
-        if (c.file && parked_.disk_bytes() + live_files() > disk_->budget()) drop_file_of(c);
+        if (c.file && over()) drop_file_of(c);
+}
+
+uint64_t SequenceCache::ahead_files() const {
+    uint64_t n = 0;
+    for (const Seq& s : parked_.entries()) n += s.kv && s.file ? disk_->bytes(*s.file) : 0;
+    return n;
+}
+
+uint64_t SequenceCache::drop_ahead(const std::function<bool(uint64_t freed)>& over) {
+    uint64_t freed = 0;
+    auto& e = parked_.entries();
+    // (the park's order: the least recently used first)
+    for (auto it = e.rbegin(); it != e.rend() && over(freed); ++it)
+        if (it->kv && it->file) {
+            freed += disk_->bytes(*it->file);
+            it->file.reset();
+        }
+    return freed;
+}
+
+bool SequenceCache::lacks(const Seq& s) const {
+    if (!s.file || s.file->cells < s.kv_cells) return true;
+    return std::any_of(s.ckpts.begin(), s.ckpts.end(), [&](const Ckpt& c) { return s.file->slot(c.pos) == nullptr; });
+}
+
+int64_t SequenceCache::file_from(const DiskFile* f, int64_t cells) const {
+    const int64_t have = f != nullptr ? f->cells : 0, unit = kv_unit();
+    return have >= cells ? cells : have / unit * unit;
+}
+
+uint64_t SequenceCache::ahead_need(const Seq& s, int64_t from) const {
+    return file_growth(s.file.get(), s.ckpts, from, s.kv_cells);
+}
+
+uint64_t SequenceCache::file_growth(const DiskFile* had, const std::vector<Ckpt>& ckpts, int64_t from, int64_t cells,
+                                    uint64_t* block) const {
+    const DiskFile none;
+    const DiskFile& f = had != nullptr ? *had : none;
+    size_t fresh = 0;
+    for (const Ckpt& c : ckpts) fresh += f.slot(c.pos) == nullptr;
+    const uint64_t bytes = disk_->size_of(from, cells, kv_unit(), range_bytes());   // (its blocks, whole pages each)
+    if (block != nullptr) *block = bytes;
+    return disk_->growth(f, from, bytes, fresh);
+}
+
+Seq* SequenceCache::ahead_next() {
+    // the RAM the next park takes: the conversation's of the session a new conversation takes, every park being that
+    // session's (choose_start), with no session decoding between requests; one with a file from the disk tier parks
+    // there
+    const int at = new_session(lives_, 0);
+    const Seq* const c = at < 0 ? nullptr : &lives_[(size_t) at];
+    const uint64_t incoming =
+        c != nullptr && (!c->file || c->ahead) && parked_.wants((int64_t) c->tokens.size()) ? park_bytes(*c, 0) : 0;
+    std::vector<size_t> v;
+    if (incoming == 0 || !parked_.victims(incoming, ram_spare ? ram_spare() : ConversationCache::kNoRamLimit, v))
+        return nullptr;   // (one the RAM does not take goes to the disk tier, and evicts nothing from RAM)
+    // (a copy an engine holds in part on its device is left to its eviction: completed for its file now, it would
+    // come back through RAM where it stays parked until it is taken back, as one in turns does)
+    for (size_t i : v) {
+        Seq& s = parked_.entries()[i];
+        if (s.kv && lacks(s) && parked_.in_ram(s)) return &s;
+    }
+    return nullptr;
+}
+
+bool SequenceCache::ahead_fits(uint64_t need) const {
+    return parked_.disk_bytes() + ahead_files() + live_files() + need <= disk_->budget() && need <= disk_->room();
+}
+
+bool SequenceCache::parks_on_disk(const Seq& c) const {
+    std::vector<size_t> v;
+    return (c.file && !c.ahead) || !parked_.wants((int64_t) c.tokens.size()) ||
+           !parked_.victims(park_bytes(c, 0), ram_spare ? ram_spare() : ConversationCache::kNoRamLimit, v);
+}
+
+bool SequenceCache::live_ahead(int at) {
+    Seq& c = lives_[(size_t) at];
+    const int64_t L = (int64_t) c.tokens.size(), from = file_from(c.file.get(), L);
+    if (L < parked_.min_tokens() || from >= L || !ahead_fits(file_growth(c.file.get(), {}, from, L)) ||
+        (ensure_kv && !ensure_kv(L)))
+        return false;
+    if (!c.file) {
+        if (!(c.file = new_file())) return false;
+        c.ahead = true;   // (it parks in RAM where that takes it then, its file along)
+    }
+    session_select(at);
+    kv_settle();
+    const bool ok = disk_put_kv(*c.file, from, from + disk_->block_cells(from, L, kv_unit(), range_bytes()));
+    session_select(cur_);
+    if (!ok) std::fprintf(stderr, "lamina serve: prompt cache: a conversation's cells not written ahead\n");
+    return ok;
+}
+
+bool SequenceCache::write_ahead() {
+    if (disk_ == nullptr) return false;
+    Seq* const s = ahead_next();
+    if (s == nullptr) {   // the next park's own conversation, where it goes to the disk tier
+        const int at = new_session(lives_, 0);
+        return at >= 0 && parked_.size() > 0 && parks_on_disk(lives_[(size_t) at]) && live_ahead(at);
+    }
+    // what its file lacks, where the tier has room for all of it with nothing going
+    const int64_t from = file_from(s->file.get(), s->kv_cells);
+    if (!ahead_fits(ahead_need(*s, from)) || !(s->file || (s->file = new_file()))) return false;
+    kv_settle();
+    bool ok = kv_complete(s->kv.get());
+    DiskFile& f = *s->file;
+    if (ok && from < s->kv_cells) {   // a block of its cells
+        const int64_t hi = from + disk_->block_cells(from, s->kv_cells, kv_unit(), range_bytes());
+        ok = disk_put_copy(f, from, hi, s->kv.get(), s->kv_cells);
+    } else if (ok) {   // a checkpoint
+        const auto c =
+            std::find_if(s->ckpts.begin(), s->ckpts.end(), [&](const Ckpt& k) { return f.slot(k.pos) == nullptr; });
+        ok = c != s->ckpts.end() && c->host != nullptr && disk_put_ckpt(f, c->pos, c->host);
+    }
+    if (!ok) {   // its file goes, the conversation stays in RAM
+        std::fprintf(stderr, "lamina serve: prompt cache: a parked conversation's file not written ahead\n");
+        s->file.reset();
+    } else if (!lacks(*s)) {
+        std::fprintf(stderr,
+                     "lamina serve: prompt cache: a parked conversation of %zu cells written to the disk ahead of its "
+                     "eviction (its file %.0f MiB)\n",
+                     s->tokens.size(), mib(disk_->bytes(f)));
+    }
+    return ok;
 }
 
 DiskTier::Bytes SequenceCache::range_bytes() const {
@@ -135,8 +289,8 @@ bool SequenceCache::disk_put_kv(DiskFile& f, int64_t lo, int64_t hi) {
                             });
 }
 
-bool SequenceCache::disk_put_copy(DiskFile& f, const uint8_t* copy, int64_t held) {
-    return disk_->put_copy(f, held, kv_unit(), range_bytes(),
+bool SequenceCache::disk_put_copy(DiskFile& f, int64_t lo, int64_t hi, const uint8_t* copy, int64_t held) {
+    return disk_->put_copy(f, lo, hi, kv_unit(), range_bytes(),
                            [&](int64_t a, int64_t b, uint8_t* out) { kv_pack(a, b, copy, held, out); });
 }
 
@@ -147,22 +301,23 @@ bool SequenceCache::disk_get_kv(const DiskFile& f, int64_t cells) {
 }
 
 bool SequenceCache::disk_put_ckpt(DiskFile& f, int64_t pos, const void* host) {
-    return disk_->put_record(f, pos, {{host, ckpt_bytes_, true}});   // (the cache's buffers: whole pages)
+    return disk_->put_record(f, pos, host, ckpt_bytes_, true);   // (the cache's buffers: whole pages)
 }
 
 bool SequenceCache::disk_get_ckpt(const DiskFile& f, int64_t pos, void* host) {
-    return disk_->get_record(f, pos, {{host, ckpt_bytes_, true}});
+    return disk_->get_record(f, pos, host, ckpt_bytes_, true);
 }
 
 bool SequenceCache::load_ckpt(Seq& s, int64_t pos) {
     Ckpt* c = s.find(pos);
     if (c == nullptr || c->host != nullptr) return c != nullptr;
-    void* h = s.file ? take_buffer() : nullptr;
-    if (h == nullptr || !disk_get_ckpt(*s.file, pos, h)) {
+    const Buffer h = s.file ? take_buffer() : Buffer{};
+    if (h.p == nullptr || !disk_get_ckpt(*s.file, pos, h.p)) {
         give_back(h);
         return false;
     }
-    c->host = h;
+    c->host = h.p;
+    c->pinned = h.pinned;
     return true;
 }
 
@@ -191,6 +346,7 @@ void SequenceCache::drop_file_of(Seq& s) {
                       s.ckpts.end());
     s.file.reset();
     s.disk_bytes = 0;
+    s.ahead = false;
 }
 
 uint64_t SequenceCache::live_files() const {
@@ -199,14 +355,27 @@ uint64_t SequenceCache::live_files() const {
     return n;
 }
 
-void SequenceCache::evict(Seq&& s, const char* why) {
+void SequenceCache::evict(std::vector<Seq>& evicted, const char* why) {
+    // (a tier that holds some of them keeps the most recently used, the others let go unwritten: written first, an
+    // older one's room would evict a newer one just written)
+    std::sort(evicted.begin(), evicted.end(), [](const Seq& a, const Seq& b) { return a.stamp > b.stamp; });
+    uint64_t rest = 0;   // the files written ahead of those still to go
+    for (const Seq& s : evicted) rest += s.file ? disk_->bytes(*s.file) : 0;
+    for (Seq& s : evicted) {
+        rest -= s.file ? disk_->bytes(*s.file) : 0;
+        evict_one(std::move(s), why, rest);
+    }
+    evicted.clear();
+}
+
+void SequenceCache::evict_one(Seq&& s, const char* why, uint64_t others) {
     // the persistent tier first: the conversation's whole copy as a versioned snapshot (its K/V buffer moves into
     // it, no second peak), written through the writer's admission; the entry stands for the next start
     if (spill_.enabled() && s.kv && !s.ckpts.empty()) {
         if (spill_leave(s)) {
             // the snapshot copied the checkpoints into its own buffers: these go back to the pool with the Seq
             // (a spill that steals the K/V but strands the chain's buffers leaks a chain's worth per eviction)
-            for (Ckpt& c : s.ckpts) give_back(c.host);
+            for (Ckpt& c : s.ckpts) give_back({c.host, c.pinned});
             s.ckpts.clear();
             return;
         }
@@ -220,27 +389,30 @@ void SequenceCache::evict(Seq&& s, const char* why) {
         release(s, -1);
         return;
     }
-    if (disk_ != nullptr && s.kv) {   // its copy in RAM to the disk tier, then the RAM back
+    // its copy in RAM to the disk tier (what a file written ahead lacks), the RAM back; the room asked first: the copy
+    // is completed (an engine's cells still on its device, GBs of them) for a tier that takes it, and where the RAM
+    // above the reserve takes the cells it brings in (below it, they would push the system further down)
+    const uint64_t rest = s.kv ? s.kv_bytes - std::min(s.kv_bytes, kv_in_ram(s.kv.get(), s.kv_bytes)) : 0;
+    const bool ram_takes = rest == 0 || !ram_spare || ram_spare() >= (int64_t) rest;
+    if (disk_ != nullptr && s.kv && ram_takes) {
         const auto t0 = Clock::now();
-        kv_settle();
-        const uint64_t need =
-            disk_->size_of(0, s.kv_cells, kv_unit(), range_bytes()) + s.ckpts.size() * disk_->slot_bytes();
-        std::unique_ptr<DiskFile, FileFree> f;
-        bool ok =
-            kv_complete(s.kv.get()) && disk_room(need) && (f = new_file()) && disk_put_copy(*f, s.kv.get(), s.kv_cells);
-        for (size_t i = 0; ok && i < s.ckpts.size(); ++i) ok = disk_put_ckpt(*f, s.ckpts[i].pos, s.ckpts[i].host);
-        if (ok) {
+        const uint64_t ahead = s.file ? disk_->bytes(*s.file) : 0;
+        const int64_t from = file_from(s.file.get(), s.kv_cells);
+        const uint64_t need = ahead_need(s, from);
+        const bool room = disk_room(need, nullptr, ahead + others, s.stamp) && (s.file || (s.file = new_file()));
+        if (room) kv_settle();
+        if (room && kv_complete(s.kv.get()) &&
+            (from >= s.kv_cells || disk_put_copy(*s.file, from, s.kv_cells, s.kv.get(), s.kv_cells)) &&
+            disk_put_chain(*s.file, s)) {
             s.kv.reset();
-            for (Ckpt& c : s.ckpts) {
-                give_back(c.host);
-                c.host = nullptr;
-            }
-            s.disk_bytes = disk_->bytes(*f);
-            s.file = std::move(f);
+            unbuffer(s);
+            s.disk_bytes = disk_->bytes(*s.file);
+            char before[64] = "";
+            if (ahead > 0) std::snprintf(before, sizeof before, ", %.0f MiB written ahead", mib(ahead));
             std::fprintf(stderr,
                          "lamina serve: prompt cache: a parked conversation of %zu cells moved to the disk "
-                         "(%.0f MiB in %.0f ms)%s\n",
-                         s.tokens.size(), mib(s.disk_bytes), ms_since(t0), why);
+                         "(%.0f MiB in %.0f ms%s)%s\n",
+                         s.tokens.size(), mib(s.disk_bytes - ahead), ms_since(t0), before, why);
             parked_.readmit(std::move(s));
             return;
         }
@@ -264,46 +436,20 @@ void SequenceCache::park_on_disk(int64_t keep_upto) {
     const bool has_end = live_.find(L) != nullptr;
     Seq s;
     take_chain(s, keep_upto, L, has_end);
-    // What a file the sequence came back with lacks: its cells from where it no longer holds them (the blocks past
-    // there go), the checkpoints without a slot; without one, all of it.
-    const DiskFile* had = live_.file.get();
-    const int64_t unit = kv_unit(), from = had ? std::min<int64_t>(had->cells, L) / unit * unit : 0;
-    uint64_t end = had ? had->kv_end : 0;
-    if (had)
-        for (size_t b = had->blocks.size(); b-- > 0 && had->blocks[b].lo >= from;) end = had->blocks[b].off;
-    const uint64_t block = disk_->size_of(from, L, unit, range_bytes());   // (its blocks, whole pages each)
-    size_t fresh = 0;
-    for (const Ckpt& c : s.ckpts) fresh += !(had && had->slot(c.pos));
-    const uint64_t size = had ? had->kv_size : 0, free_slots = had ? had->free_slots.size() : 0;
-    const uint64_t grown = end + block > size ? end + block - size : 0;
-    const uint64_t need = grown + (fresh > free_slots ? fresh - free_slots : 0) * disk_->slot_bytes();
-    const bool room = disk_room(need, &live_);   // (its file counts as the session's until it moves)
+    // What a file the sequence came back with or wrote ahead lacks: its cells from where it no longer holds them
+    // (the blocks past there go), the checkpoints without a slot; without one, all of it.
+    const int64_t from = file_from(live_.file.get(), L);
+    uint64_t block = 0;
+    const uint64_t need = file_growth(live_.file.get(), s.ckpts, from, L, &block);
+    // the room made while its file counts as the session's; then the file moves to the parked copy, the slots of the
+    // checkpoints the live sequence keeps going with it, and the cap's checkpoints free theirs
+    const bool room = disk_room(need, &live_);
     s.file = std::move(live_.file);
-    if (s.file) {   // (its slots of the checkpoints the live sequence keeps go too)
-        for (size_t i = 0; i < s.file->slots.size();) {
-            if (s.find(s.file->slots[i].first) == nullptr) {
-                s.file->free_slots.push_back(s.file->slots[i].second);
-                s.file->slots.erase(s.file->slots.begin() + (ptrdiff_t) i);
-            } else {
-                ++i;
-            }
-        }
-    }
+    if (s.file) s.file->retain([&](int64_t pos) { return s.find(pos) != nullptr; });
     enforce_cap(s);
-    bool ok = room && !s.ckpts.empty();
-    if (ok) kv_settle();
-    if (ok && !s.file) ok = (s.file = new_file()) != nullptr;
-    if (ok) ok = disk_put_kv(*s.file, from, L);   // (the blocks from `from` on go first; none past the file's end)
     size_t wrote_ckpts = 0;
-    for (size_t i = 0; ok && i < s.ckpts.size(); ++i)
-        if (s.file->slot(s.ckpts[i].pos) == nullptr) {
-            ok = s.ckpts[i].host != nullptr && disk_put_ckpt(*s.file, s.ckpts[i].pos, s.ckpts[i].host);
-            ++wrote_ckpts;
-        }
-    for (Ckpt& c : s.ckpts) {   // written or not, their buffers go back
-        give_back(c.host);
-        c.host = nullptr;
-    }
+    const bool ok = room && !s.ckpts.empty() && write_file(s, from, L, &wrote_ckpts);
+    unbuffer(s);   // written or not, their buffers go back
     if (!ok) {
         if (!s.ckpts.empty())
             std::fprintf(stderr,
@@ -326,73 +472,107 @@ void SequenceCache::park_on_disk(int64_t keep_upto) {
     parked_.park(std::move(s));
 }
 
+bool SequenceCache::write_file(Seq& s, int64_t from, int64_t L, size_t* wrote) {
+    kv_settle();
+    if (!s.file && !(s.file = new_file())) return false;
+    return (from >= L || disk_put_kv(*s.file, from, L)) && disk_put_chain(*s.file, s, wrote);
+}
+
+bool SequenceCache::disk_put_chain(DiskFile& f, const Seq& s, size_t* wrote) {
+    for (const Ckpt& c : s.ckpts) {
+        if (f.slot(c.pos) != nullptr) continue;
+        if (wrote != nullptr) ++*wrote;
+        if (c.host == nullptr || !disk_put_ckpt(f, c.pos, c.host)) return false;
+    }
+    return true;
+}
+
+void SequenceCache::unbuffer(Seq& s) {
+    for (Ckpt& c : s.ckpts) {
+        give_back({c.host, c.pinned});
+        c.host = nullptr;
+    }
+}
+
 // ---- the cache
 
 SequenceCache::SequenceCache(int chain_cap, uint64_t ckpt_bytes, uint64_t park_budget, size_t park_slots,
                              int64_t min_tokens, int sessions)
     : chain_cap_(chain_cap), ckpt_bytes_(ckpt_bytes), ckpt_alloc_(spill_align_up(ckpt_bytes)),
-      lives_((size_t) std::max(1, sessions)),
-      parked_(cache::parked_ram_budget(storage_mode(), park_budget), park_slots, min_tokens, ckpt_bytes) {
+      lives_((size_t) std::max(1, sessions)), parked_(cache::parked_ram_budget(storage_mode(), park_budget), park_slots, min_tokens, ckpt_bytes) {
+    if (sessions > kMaxSessions)
+        throw std::invalid_argument("prompt cache: " + std::to_string(sessions) + " sessions, more than the " +
+                                    std::to_string(kMaxSessions) + " its busy mask holds");
+    parked_.copy_in_ram = [this](const Seq& s) { return s.kv ? kv_in_ram(s.kv.get(), s.kv_bytes) : s.kv_bytes; };
     if (const char* provider = std::getenv("LAMINA_CONVERSATION_CACHE_PROVIDER"))
         take_parked_ = cache::select_parked_take_policy(provider);
 }
 
+SequenceCache::SequenceCache(const CacheOptions& o, uint64_t ckpt_bytes, int sessions)
+    : SequenceCache(o.chain, ckpt_bytes, (uint64_t) std::max<int64_t>(0, o.park_mib) << 20,
+                    (size_t) std::max<int64_t>(0, o.park_slots), o.min_tokens, sessions) {}
+
 PromptCache::PromptCache(const ModelGeometry& g, SessionState& ss, std::vector<QsaState*> kv, void* stream,
-                         int chain_cap, uint64_t park_budget, size_t park_slots, int64_t min_tokens)
-    : SequenceCache(chain_cap, session_ckpt_bytes(g), park_budget, park_slots, min_tokens), g_(g), ss_(ss),
-      kv_(std::move(kv)), stream_(stream) {}
+                         const CacheOptions& o)
+    : SequenceCache(o, session_ckpt_bytes(g)), g_(g), ss_(ss), kv_(std::move(kv)), stream_(stream) {}
 
 SequenceCache::~SequenceCache() {
-    // the conversations' copies, files and chains go while the disk tier is there, before the buffers
+    // the conversations' copies, files and chains go while the disk tier is there, before the buffers; the copies
+    // without the engine's kv_drop (the base's here: see its declaration)
     for (Seq& s : parked_.drain()) release(s, -1);
     for (Seq& c : lives_) {
         release(c, -1);
         drop_file_of(c);
     }
     disk_.reset();
-    for (const auto& [p, pinned] : owned_) {
-        if (pinned) cudaFreeHost(p);
-        else lamina::platform::spill_free(p);
-    }
+    for (const Buffer& b : prepared_) give_back(b);   // (no kv_settle: the engine ends with its cache)
+    free_idle();
 }
 
-void* SequenceCache::take_buffer() {
-    if (!free_.empty()) {
-        void* h = free_.back();
-        free_.pop_back();
-        return h;
+SequenceCache::Buffer SequenceCache::take_buffer() {
+    for (const bool pinned : {true, false}) {
+        std::vector<void*>& idle = pinned ? idle_pinned_ : idle_pageable_;
+        if (idle.empty()) continue;
+        void* const h = idle.back();
+        idle.pop_back();
+        return {h, pinned};
     }
     // Pinned for the live chain and its end; past that pageable: slower copies, same result.  Pinned memory is the
     // expert arena's too, and near the driver's limit even a pageable copy can fail.  Whole pages either way: the
     // disk tier writes a buffer whole.
+    if (void* const h = pin_buffer()) return {h, true};
+    return {lamina::platform::spill_alloc(ckpt_alloc_), false};
+}
+
+void* SequenceCache::pin_buffer() {
+    if (pinned_ > chain_cap_) return nullptr;
     void* h = nullptr;
-    const bool pinned = pinned_ <= chain_cap_ && cudaMallocHost(&h, (size_t) ckpt_alloc_) == cudaSuccess;
-    if (pinned) {
-        ++pinned_;
-    } else {
+    if (cudaMallocHost(&h, (size_t) ckpt_alloc_) != cudaSuccess) {
         (void) cudaGetLastError();
-        h = lamina::platform::spill_alloc(ckpt_alloc_);
+        return nullptr;
     }
-    if (h != nullptr) owned_.emplace_back(h, pinned);
+    ++pinned_;
     return h;
 }
 
-void SequenceCache::give_back(void* h) {
-    if (h != nullptr) free_.push_back(h);
+void SequenceCache::give_back(Buffer b) {
+    if (b.p != nullptr) (b.pinned ? idle_pinned_ : idle_pageable_).push_back(b.p);
+}
+
+void SequenceCache::free_idle() {
+    for (void* h : idle_pinned_) cudaFreeHost(h);
+    pinned_ -= (int) idle_pinned_.size();
+    for (void* h : idle_pageable_) lamina::platform::spill_free(h);
+    idle_pinned_.clear();
+    idle_pageable_.clear();
 }
 
 void SequenceCache::trim() {
     // idle, a buffer is outside the park's budget: no more are kept than a live chain can take at once (its chain
     // and its end, the pinned ones), the pageable rest goes back to the system
-    for (size_t i = 0; free_.size() > (size_t) chain_cap_ + 1 && i < free_.size();) {
-        const auto o = std::find_if(owned_.begin(), owned_.end(), [&](const auto& b) { return b.first == free_[i]; });
-        if (o == owned_.end() || o->second) {
-            ++i;
-            continue;
-        }
-        lamina::platform::spill_free(o->first);
-        owned_.erase(o);
-        free_.erase(free_.begin() + (ptrdiff_t) i);
+    while (idle_pinned_.size() + idle_pageable_.size() > (size_t) chain_cap_ + 1 && !idle_pageable_.empty()) {
+        lamina::platform::spill_free(idle_pageable_.back());
+        idle_pageable_.pop_back();
     }
 }
 
@@ -404,7 +584,7 @@ void SequenceCache::release(Seq& seq, int64_t keep_upto) {
 }
 
 void SequenceCache::drop_ckpt(Seq& seq, size_t i) {
-    give_back(seq.ckpts[i].host);
+    give_back({seq.ckpts[i].host, seq.ckpts[i].pinned});
     forget_slot(seq, seq.ckpts[i].pos);
     seq.ckpts.erase(seq.ckpts.begin() + (ptrdiff_t) i);
 }
@@ -418,12 +598,12 @@ void SequenceCache::enforce_cap(Seq& seq) {
     }
 }
 
-void* SequenceCache::save(int64_t pos, void* filled) {
-    void* h = filled != nullptr ? filled : take_buffer();
-    if (h == nullptr) return nullptr;
-    if (!state_save(pos, h, filled != nullptr)) {
+SequenceCache::Buffer SequenceCache::save(int64_t pos, Buffer filled) {
+    const Buffer h = filled.p != nullptr ? filled : take_buffer();
+    if (h.p == nullptr) return {};
+    if (!state_save(pos, h.p, filled.p != nullptr)) {
         give_back(h);
-        return nullptr;
+        return {};
     }
     return h;
 }
@@ -433,7 +613,7 @@ bool PromptCache::state_save(int64_t pos, void* host, bool filled) {
     if (filled) {   // the run copied the device state in; the token window: the tokens before `pos`
         const std::vector<int64_t>& t = live_tokens();
         const auto tok = [&](int64_t i) { return i >= 0 && i < (int64_t) t.size() ? (int32_t) t[(size_t) i] : -1; };
-        session_ckpt_put_window(g_, host, tok(pos - 2), tok(pos - 1), ss_.ple_token);
+        session_ckpt_put_window(g_, host, tok(pos - 2), tok(pos - 1));
     } else {
         cudaDeviceSynchronize();
         if (!(split ? session_ckpt_save_layers(ss_, g_, pos, host, stream_, 0, split_from, 0)
@@ -447,7 +627,7 @@ bool PromptCache::state_save(int64_t pos, void* host, bool filled) {
 bool PromptCache::state_load(int64_t pos, const void* host) { return session_ckpt_load(ss_, g_, pos, host, stream_); }
 
 void PromptCache::state_zero() {
-    session_zero(ss_, g_, nullptr, stream_);
+    session_zero(ss_, g_, stream_);
     cudaStreamSynchronize((cudaStream_t) stream_);
 }
 
@@ -470,52 +650,39 @@ void PromptCache::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t h
 }
 
 int64_t PromptCache::kv_unit() const {
-    const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_real_shapes();   // a page, an indexer block
+    const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_shapes(g_);   // a page, an indexer block
     return std::lcm(sh.page_size, sh.idx_block);
-}
-
-bool SequenceCache::pinned_buffer(const void* b) const {
-    const auto o = std::find_if(owned_.begin(), owned_.end(), [&](const auto& x) { return x.first == b; });
-    return o != owned_.end() && o->second;
-}
-
-void SequenceCache::pinned_first() {   // (take_buffer takes the list's last)
-    const auto f = std::find_if(free_.begin(), free_.end(), [&](const void* b) { return pinned_buffer(b); });
-    if (f != free_.end()) std::iter_swap(f, free_.end() - 1);
 }
 
 void* SequenceCache::prepare(bool* pageable, bool end) {
     drop_prepared();
     if (!enabled()) return nullptr;
     if (end) drop_end();
-    pinned_first();   // an idle pinned buffer goes first
-    void* h = take_buffer();
-    if (h == nullptr) return nullptr;
-    const bool pin = pinned_buffer(h);
-    if (!pin && pageable == nullptr) {   // pageable: a copy into it waits for the run (checkpoint copies then)
+    const Buffer h = take_buffer();
+    if (h.p == nullptr) return nullptr;
+    if (!h.pinned && pageable == nullptr) {   // pageable: a copy into it waits for the run (checkpoint copies then)
         give_back(h);
         return nullptr;
     }
-    if (pageable != nullptr) *pageable = !pin;
+    if (pageable != nullptr) *pageable = !h.pinned;
     prepared_.push_back(h);
-    return h;
+    return h.p;
 }
 
 void* SequenceCache::prepare_more() {
     if (!enabled()) return nullptr;
-    pinned_first();
-    void* h = take_buffer();
-    if (h == nullptr) return nullptr;
-    if (!pinned_buffer(h)) {   // a pageable one: no copy into it runs beside the run
-        void* const p = pinned_from_held(h);
+    Buffer h = take_buffer();
+    if (h.p == nullptr) return nullptr;
+    if (!h.pinned) {   // a pageable one: no copy into it runs beside the run
+        void* const p = pinned_from_held(h.p);
         if (p == nullptr) {
             give_back(h);
             return nullptr;
         }
-        h = p;
+        h = {p, true};
     }
     prepared_.push_back(h);
-    return h;
+    return h.p;
 }
 
 void* SequenceCache::pinned_from_held(void* pageable) {
@@ -523,45 +690,39 @@ void* SequenceCache::pinned_from_held(void* pageable) {
     uint64_t oldest = UINT64_MAX;
     for (Seq& s : parked_.entries())
         for (Ckpt& c : s.ckpts)
-            if (s.stamp < oldest && c.host != nullptr && pinned_buffer(c.host)) {
+            if (s.stamp < oldest && c.host != nullptr && c.pinned) {
                 from = &c;
                 oldest = s.stamp;
                 break;
             }
     for (Ckpt& c : live().ckpts)
-        if (from == nullptr && c.pos <= begun_ && c.host != nullptr && pinned_buffer(c.host)) from = &c;
+        if (from == nullptr && c.pos <= begun_ && c.host != nullptr && c.pinned) from = &c;
     if (from == nullptr) return nullptr;
     std::memcpy(pageable, from->host, (size_t) ckpt_bytes_);
     void* const pinned = from->host;
     from->host = pageable;
+    from->pinned = false;
     return pinned;
 }
 
 void SequenceCache::spare() {
     if (!enabled()) return;
-    int idle = 0;
-    for (void* b : free_) idle += pinned_buffer(b) ? 1 : 0;
-    for (; idle < kSpares; ++idle) {
+    while (idle_pinned_.size() < (size_t) kSpares) {
         // (a buffer more in RAM either way: a pinned one, or the pageable one a held checkpoint moves to)
         if (ram_spare && ram_spare() < (int64_t) ckpt_alloc_) return;
-        void* h = nullptr;
-        if (pinned_ <= chain_cap_ && cudaMallocHost(&h, (size_t) ckpt_alloc_) == cudaSuccess) {
-            ++pinned_;
-            owned_.emplace_back(h, true);
-        } else {
-            (void) cudaGetLastError();
-            const auto pg = std::find_if(free_.begin(), free_.end(), [&](const void* b) { return !pinned_buffer(b); });
-            void* const pageable = pg != free_.end() ? *pg : lamina::platform::spill_alloc(ckpt_alloc_);
+        void* h = pin_buffer();
+        if (h == nullptr) {
+            const bool idle = !idle_pageable_.empty();
+            void* const pageable = idle ? idle_pageable_.back() : lamina::platform::spill_alloc(ckpt_alloc_);
             if (pageable == nullptr) return;
-            if (pg != free_.end()) free_.erase(pg);
-            else owned_.emplace_back(pageable, false);
+            if (idle) idle_pageable_.pop_back();
             h = pinned_from_held(pageable);
             if (h == nullptr) {
-                free_.push_back(pageable);
+                idle_pageable_.push_back(pageable);
                 return;
             }
         }
-        free_.push_back(h);
+        idle_pinned_.push_back(h);
     }
 }
 
@@ -579,14 +740,16 @@ void SequenceCache::drop_end() {
 }
 
 void SequenceCache::drop_prepared() {
-    for (void* h : prepared_) give_back(h);
+    if (prepared_.empty()) return;
+    kv_settle();   // (an engine that lost a checkpoint may still be copying into its buffer)
+    for (const Buffer& b : prepared_) give_back(b);
     prepared_.clear();
 }
 
 std::vector<PromptCache::Part> PromptCache::kv_parts(int64_t lo, int64_t hi) const {
     // [page][kv_head][page_size][head_dim] with an identity page table: a run of pages is one range of each pool.
     // The indexer's pooled rows are one per idx_block cells, and two more past a range's last (as for its end).
-    const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_real_shapes();
+    const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_shapes(g_);
     const uint64_t row = (uint64_t) g_.idx_key_dim * sizeof(float);
     const uint64_t page = (uint64_t) g_.n_head_kv * (uint64_t) sh.page_size;   // rows a page
     std::vector<Part> parts;
@@ -634,17 +797,13 @@ void SequenceCache::stash_live(int64_t keep_upto, bool named) {
     const bool ram = parked_.wants(L), disk = disk_ != nullptr && L >= parked_.min_tokens();
     if (!ram && !disk) return;
     if (ensure_kv && !ensure_kv(L)) return;
-    if (disk && live_.file) {   // back from the disk tier: its file holds most of it, the rest goes there
+    if (disk && live_.file && !live_.ahead) {   // back from the disk tier: its file holds most of it, the rest there
         park_on_disk(keep_upto);
         return;
     }
-    const uint64_t bytes = kv_bytes(L);
-    // its chain: the checkpoints after `keep_upto` and one at its end, capped
+    const uint64_t bytes = kv_bytes(L), incoming = park_bytes(live_, keep_upto);
     const bool has_end = live_.find(L) != nullptr;
-    int64_t chain = has_end ? 0 : 1;
-    for (const Ckpt& c : live_.ckpts) chain += c.pos > keep_upto;
     std::vector<Seq> evicted;
-    const uint64_t incoming = bytes + (uint64_t) std::min<int64_t>(chain, chain_cap_) * ckpt_bytes_;
     const int64_t spare = ram_spare ? ram_spare() : ConversationCache::kNoRamLimit;
     if (!ram || !parked_.make_room(incoming, evicted, spare)) {
         if (disk) {   // the RAM does not hold it: the disk tier does
@@ -661,18 +820,29 @@ void SequenceCache::stash_live(int64_t keep_upto, bool named) {
                          spare < 0 ? "below" : "above");
         return;
     }
-    for (Seq& s : evicted) evict(std::move(s), "");   // to the disk tier where there is one, else gone
-    evicted.clear();                                  // their K/V copies go before this one's is allocated
-    Seq s;
+    evict(evicted, "");   // to the disk tier where there is one, else gone: their K/V copies before this one's
+    Seq s;                // (its copy's deleter tells the engine, except from ~SequenceCache: kv_drop's declaration)
     s.kv = std::unique_ptr<uint8_t[], KvFree>((uint8_t*) lamina::platform::spill_alloc(spill_align_up(bytes)),
                                               KvFree{[](void* who, uint8_t* host) {
                                                          static_cast<SequenceCache*>(who)->kv_drop(host);
                                                          lamina::platform::spill_free(host);
                                                      },
                                                      this});
-    if (!s.kv || !kv_copy(L, L, s.kv.get(), true)) return;
+    if (!s.kv) {   // (the system's commit limit: what the reserve counts as available need not all be given)
+        std::fprintf(stderr,
+                     "lamina serve: prompt cache: a conversation of %lld cells: no RAM for its copy (%.0f MiB)%s\n",
+                     (long long) L, mib(bytes), disk ? ", to the disk tier" : ", not parked");
+        if (disk) park_on_disk(keep_upto);
+        return;
+    }
+    if (!kv_copy(L, L, s.kv.get(), true)) return;
     take_chain(s, keep_upto, L, has_end);
     if (s.ckpts.empty()) return;
+    if (live_.file) {   // one written ahead goes along: the cells it holds, the slots of the chain's checkpoints
+        s.file = std::move(live_.file);
+        s.file->retain([&](int64_t pos) { return s.find(pos) != nullptr; });
+        live_.ahead = false;
+    }
     enforce_cap(s);
     take_record(s, L);
     s.kv_cells = L;
@@ -689,6 +859,14 @@ void SequenceCache::stash_live(int64_t keep_upto, bool named) {
     parked_.park(std::move(s));
 }
 
+uint64_t SequenceCache::park_bytes(const Seq& c, int64_t keep_upto) const {
+    // its chain: the checkpoints after `keep_upto` and one at its end, capped
+    const int64_t L = (int64_t) c.tokens.size();
+    int64_t chain = c.find(L) != nullptr ? 0 : 1;
+    for (const Ckpt& k : c.ckpts) chain += k.pos > keep_upto;
+    return kv_bytes(L) + (uint64_t) std::min<int64_t>(chain, chain_cap_) * ckpt_bytes_;
+}
+
 void SequenceCache::take_chain(Seq& s, int64_t keep_upto, int64_t L, bool has_end) {
     Seq& live_ = live();
     for (size_t i = 0; i < live_.ckpts.size();) {
@@ -700,7 +878,8 @@ void SequenceCache::take_chain(Seq& s, int64_t keep_upto, int64_t L, bool has_en
         }
     }
     if (!has_end)
-        if (void* h = save(L)) s.ckpts.push_back({L, h});   // the session is still at L
+        if (const Buffer h = save(L, {}); h.p != nullptr)
+            s.ckpts.push_back({L, h.p, false, h.pinned});   // (at L still)
 }
 
 void SequenceCache::take_record(Seq& s, int64_t L) const {
@@ -736,14 +915,18 @@ bool SequenceCache::restore(Seq& seq, int64_t pos, bool prefix, bool parked, boo
     if (ck->host != nullptr) return state_load(pos, ck->host);
     // a checkpoint in the conversation's file: read into a buffer it keeps, or one that goes back after the load
     if (keep) return load_ckpt(seq, pos) && state_load(pos, ck->host);
-    void* h = seq.file ? take_buffer() : nullptr;
-    const bool ok = h != nullptr && disk_get_ckpt(*seq.file, pos, h) && state_load(pos, h);
+    const Buffer h = seq.file ? take_buffer() : Buffer{};
+    const bool ok = h.p != nullptr && disk_get_ckpt(*seq.file, pos, h.p) && state_load(pos, h.p);
     give_back(h);
     return ok;
 }
 
 int64_t SequenceCache::begin(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag,
                              uint64_t busy, int* session, const std::string& conversation_hash) {
+    if (poisoned_) {
+        poisoned_ = false;
+        clear(busy);
+    }
     begun_ = begin_from(ids, imgs, tag, busy, session);
     if (begun_ >= 0) live().conversation_hash = conversation_hash;
     return begun_;
@@ -754,16 +937,6 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
     refresh_exclusions();   // a conversation deleted through the API is dropped here and not re-snapshotted
     drop_prepared();
     trim();
-    auto zero = [&]() -> int64_t {
-        Seq& c = live();
-        release(c, 0);
-        drop_file_of(c);
-        c.tokens.clear();
-        c.imgs.clear();
-        c.tag = tag;
-        state_zero();
-        return 0;
-    };
     // (a conversation of another tag holds another state for the same tokens: it is not continued)
     Start st;
     if (enabled())
@@ -771,32 +944,12 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
     else st.session = cur_;
     if (st.session < 0) return -1;
     if (session != nullptr) *session = st.session;
-    if (!enabled()) return zero();
-    // the identity this request's conversation carries (the engine set it before begin()): it rides the session
-    // that serves the prompt, wherever the start lands - the park's copies and the tier's snapshots read it from
-    // the Seq.  The revision is this request's arrival clock, except for the same conversation asking again
-    // (its stream stands in this session exactly as the prompt renders it): the newest revision stands, so a
-    // fetched conversation's captures are never stamped older than their own fetch.
+    if (!enabled()) return restart(tag);
+    // the identity this request's conversation carries (set before begin()) lands on the session that serves the
+    // prompt once each start has parked the outgoing conversation (land_identity); a conversationless request (a
+    // title's GEN, a utility) lands nothing, takes no parked copy and parks nothing
     restore_src_ = 0;
-    // the identity lands on the session AFTER the start branch has parked the outgoing conversation: stamping
-    // here would rename the stream stash_live is about to park, so the outgoing chat's copy would carry the
-    // INCOMING request's id - and the shutdown's dedup would then drop it under that id without a report line
-    // (the 2026-12-05 lost growth: a switched-away conversation's 5.6 GiB park copy vanished unreported).  Each
-    // branch calls land_identity() once the outgoing copy is safe and the incoming one is in place.  A
-    // conversationless request (a title's GEN, a utility) lands nothing, takes no parked copy and parks nothing:
-    // its session is not a conversation of its own, and whatever it leaves behind must not become an anonymous
-    // cache entry (the 2026-12-05 orphan pills - the title's GEN copy parked under a content fingerprint no
-    // deletion could name).
-    auto land_identity = [&]() {
-        if (identity_chat_.empty()) return;
-        Seq& seq = live();
-        seq.chat = identity_chat_;
-        seq.chat_name = identity_name_;
-        seq.revision = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
-                           std::chrono::system_clock::now().time_since_epoch()).count();
-        seq.expected_cells = identity_expected_;
-    };
-    const bool named_request = !identity_chat_.empty();
+    const bool named_request = !identity_chat_.empty() || !identities_used_;
     // ---- the persistent tier, below the park: its entries match the prompt by the park's own rule; a longer
     // prefix than anything in RAM reads the conversation back (seconds of NVMe against minutes of prompt
     // processing), and a file that fails any check falls back to normal processing with the entry dropped
@@ -817,114 +970,158 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
             }
         }
     }
-    // (after the tier block: a disk restore may have set the start where nothing in RAM or the session held one)
-    const int64_t best = st.cells;
-    // the session's own conversation gives way to another one: parked whole where the park takes it, then empty
-    auto vacate = [&] {
-        stash_live(0);
-        release(live(), 0);
-        drop_file_of(live());   // (where it was not parked with it)
-        live().tokens.clear();
-    };
-    auto started = [&](const Seq& lender) -> int64_t {   // the session holds the lender's first `best` cells
-        Seq& c = live();
-        c.tokens.assign(lender.tokens.begin(), lender.tokens.begin() + best);
-        c.imgs = imgs;
-        c.tag = tag;
-        return best;
-    };
     switch (st.kind) {
-        case Start::kFresh: {
-            use(st.session);
-            stash_live(0, named_request);
-            const int64_t result = zero();
-            live().imgs = imgs;
-            land_identity();
-            return result;
-        }
-        case Start::kContinue: {
-            // The session's conversation continues: from its end, or from a checkpoint with what came after given up.
-            // Another conversation that shares its start and has no other session to take continues in place too, the
-            // session's own parked first when the prompt drops more of it than it keeps.
-            use(st.session);
-            if (best > 0) restore_src_ = 1;   // continued from the session's own state: RAM
-            Seq& c = live();
-            const int64_t L = (int64_t) c.tokens.size();
-            if (st.park_rest) stash_live(best, named_request);
-            // (the whole prompt: its end's checkpoint brings the engine's output back, also where the state stands
-            // there; a start free_rewind cells or fewer before the live end: the engine cuts its state back to it)
-            if (best < L && L - best <= free_rewind && best < (int64_t) ids.size()) {
-                if (!state_rewind(best)) return zero();
-            } else if ((best < L || best == (int64_t) ids.size()) && !restore(c, best, false, false, true)) {
-                return zero();
-            }
-            release(c, best);
-            cut(c, best);
-            c.tokens.resize((size_t) best);
-            c.imgs = imgs;
-            land_identity();
-            return best;
-        }
-        case Start::kBorrowSession: {
-            // Another conversation that shares the start of one a session holds: it takes a session of its own, the
-            // cells before `best` copied from the lender's, which stays as it is (it may be decoding).
-            Seq& lender = lives_[(size_t) st.from];
-            touch(st.from);
-            use(st.session);
-            restore_src_ = 1;   // cells copied from a session's live state: RAM
-            vacate();
-            const Ckpt* const ck = load_ckpt(lender, best) ? lender.find(best) : nullptr;
-            if (ck == nullptr || !kv_from(st.from, best) || !state_load(best, ck->host)) return zero();
-            const int64_t r = started(lender);
-            land_identity();
-            return r;
-        }
-        case Start::kBorrowParked: {
-            // Another conversation that shares the parked one's start: it borrows the cells before `best`, and the
-            // parked conversation stays whole (pinned while the session's own is parked beside it).
-            parked_.entries()[(size_t) st.from].pin = best;
-            use(st.session);
-            vacate();
-            auto donor = std::find_if(parked_.entries().begin(), parked_.entries().end(),
-                                      [](const Seq& s) { return s.pin >= 0; });
-            if (donor == parked_.entries().end()) return zero();
-            const auto t0 = Clock::now();
-            const bool ok = restore(*donor, best, true, true, false);
-            donor->pin = -1;
-            if (ok && donor->on_disk())
-                std::fprintf(stderr,
-                             "lamina serve: prompt cache: the first %lld cells of a conversation on the disk "
-                             "lent (%.0f ms)\n",
-                             (long long) best, ms_since(t0));
-            donor->stamp = parked_.tick();
-            const int64_t r = ok ? started(*donor) : 0;
-            if (donor->retire_after_borrow) {
-                Seq stale = parked_.take((size_t) (donor - parked_.entries().begin()));
-                release(stale, -1);
-            }
-            if (!ok) return zero();
-            land_identity();
-            return r;
-        }
+        case Start::kFresh: return start_fresh(st, imgs, tag, named_request);
+        case Start::kContinue: return start_continue(st, (int64_t) ids.size(), imgs, tag, named_request);
+        case Start::kBorrowSession: return start_borrow_session(st, imgs, tag);
+        case Start::kBorrowParked: return start_borrow_parked(st, imgs, tag);
         case Start::kTake: break;
     }
-    // The parked conversation continues: the session's own is parked and the chosen one becomes live - from its end,
-    // or cut at `best` where its own next request parts from it there (the cells after, and their checkpoints, go).
-    // One from the disk tier keeps its file, its other checkpoints there until a request needs one.
+    return start_take(st, imgs, tag, named_request, dseq);
+}
+
+void SequenceCache::land_identity() {
+    if (identity_chat_.empty()) return;
+    Seq& seq = live();
+    seq.chat = identity_chat_;
+    seq.chat_name = identity_name_;
+    seq.revision = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                       std::chrono::system_clock::now().time_since_epoch()).count();
+    seq.expected_cells = identity_expected_;
+}
+
+int64_t SequenceCache::restart(uint64_t tag) {
+    Seq& c = live();
+    release(c, 0);
+    drop_file_of(c);
+    c.tokens.clear();
+    c.imgs.clear();
+    c.tag = tag;
+    state_zero();
+    return 0;
+}
+
+void SequenceCache::vacate() {
+    stash_live(0);
+    release(live(), 0);
+    drop_file_of(live());   // (where it was not parked with it)
+    live().tokens.clear();
+}
+
+int64_t SequenceCache::started(const Seq& lender, int64_t cells, const std::vector<ImgKey>& imgs, uint64_t tag) {
+    Seq& c = live();
+    c.tokens.assign(lender.tokens.begin(), lender.tokens.begin() + cells);
+    c.imgs = imgs;
+    c.tag = tag;
+    return cells;
+}
+
+int64_t SequenceCache::start_fresh(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag,
+                                   bool named_request) {
+    use(st.session);
+    stash_live(0, named_request);
+    restart(tag);
+    live().imgs = imgs;
+    land_identity();
+    return 0;
+}
+
+// The session's conversation continues: from its end, or from a checkpoint with what came after given up.  Another
+// conversation that shares its start and has no other session to take continues in place too, the session's own
+// parked first when the prompt drops more of it than it keeps.
+int64_t SequenceCache::start_continue(const Start& st, int64_t n_ids, const std::vector<ImgKey>& imgs,
+                                      uint64_t tag, bool named_request) {
+    use(st.session);
+    Seq& c = live();
+    const int64_t L = (int64_t) c.tokens.size(), best = st.cells;
+    if (best > 0) restore_src_ = 1;   // continued from the session's own state: RAM
+    if (st.park_rest) stash_live(best, named_request);
+    if (!resume(c, L, best, n_ids)) return restart(tag);
+    release(c, best);
+    cut(c, best);
+    c.tokens.resize((size_t) best);
+    c.imgs = imgs;
+    land_identity();
+    return best;
+}
+
+bool SequenceCache::resume(Seq& c, int64_t L, int64_t best, int64_t n_ids) {
+    if (best < L && L - best <= free_rewind && best < n_ids) return state_rewind(best);
+    if (best < L || best == n_ids) return restore(c, best, false, false, true);
+    return true;
+}
+
+// Another conversation that shares the start of one a session holds: it takes a session of its own, the cells before
+// `best` copied from the lender's, which stays as it is (it may be decoding).
+int64_t SequenceCache::start_borrow_session(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag) {
+    const int64_t best = st.cells;
+    Seq& lender = lives_[(size_t) st.from];
+    touch(st.from);   // (the lender's stamp before the session's)
+    use(st.session);
+    restore_src_ = 1;   // cells copied from a session's live state: RAM
+    vacate();
+    const Ckpt* const ck = load_ckpt(lender, best) ? lender.find(best) : nullptr;
+    if (ck == nullptr || !kv_from(st.from, best) || !state_load(best, ck->host)) return restart(tag);
+    const int64_t r = started(lender, best, imgs, tag);
+    land_identity();
+    return r;
+}
+
+// Another conversation that shares the parked one's start: it borrows the cells before `best`, and the parked
+// conversation stays whole.  Pinned while the session's own is parked beside it: no eviction takes it, and parking
+// reorders the park, where its pin finds it again.
+int64_t SequenceCache::start_borrow_parked(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag) {
+    const int64_t best = st.cells;
+    parked_.entries()[(size_t) st.from].pin = best;
+    use(st.session);
+    vacate();
+    auto donor =
+        std::find_if(parked_.entries().begin(), parked_.entries().end(), [](const Seq& s) { return s.pin >= 0; });
+    if (donor == parked_.entries().end()) return restart(tag);
+    const auto t0 = Clock::now();
+    const bool ok = restore(*donor, best, true, true, false);
+    donor->pin = -1;
+    if (!ok) {
+        if (donor->retire_after_borrow) {
+            Seq stale = parked_.take((size_t) (donor - parked_.entries().begin()));
+            release(stale, -1);
+        }
+        return restart(tag);
+    }
+    if (donor->on_disk())
+        std::fprintf(stderr,
+                     "lamina serve: prompt cache: the first %lld cells of a conversation on the disk lent (%.0f ms)\n",
+                     (long long) best, ms_since(t0));
+    donor->stamp = parked_.tick();
+    const int64_t r = started(*donor, best, imgs, tag);
+    if (donor->retire_after_borrow) {
+        Seq stale = parked_.take((size_t) (donor - parked_.entries().begin()));
+        release(stale, -1);
+    }
+    land_identity();
+    return r;
+}
+
+// The parked conversation continues: the session's own is parked and the chosen one becomes live - from its end, or
+// cut at `best` where its own next request parts from it there (the cells after, and their checkpoints, go).  One from
+// the disk tier keeps its file, its other checkpoints there until a request needs one.  It leaves the park before the
+// session's own is parked: out of the park's reach, its bytes no longer counted.
+int64_t SequenceCache::start_take(const Start& st, const std::vector<ImgKey>& imgs, uint64_t tag, bool named_request,
+                                  Seq& dseq) {
+    const int64_t best = st.cells;
     const bool whole = st.from >= 0 && best >= parked_.entries()[(size_t) st.from].ckpts.back().pos;
     Seq chosen = st.from == -2 ? std::move(dseq) : parked_.take((size_t) st.from);
     // a conversationless request (the title's GEN) takes no parked copy of its own: it serves the running
     // conversation's cells in the session and parks nothing - a taken copy would leave the session holding an
     // anonymous stream the next switch-away parks under a content fingerprint (an orphan pill)
     if (!named_request) {
-        started(chosen);
+        started(chosen, best, imgs, tag);
         release(chosen, -1);
         land_identity();
         return best;
     }
     // one canonical entry per chat: the incoming copy is live now, so any park entry its stream covers is
-    // redundant beside it - retire it here instead of letting it hold a slot and reappear as another copy on
-    // the next vacate
+    // redundant beside it - retire it here instead of letting it hold a slot and reappear as another copy
     if (st.from >= 0 && !chosen.chat.empty()) {
         const size_t dup = parked_.covering_by_park(chosen);
         if (dup != SIZE_MAX) {
@@ -934,6 +1131,7 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
     }
     use(st.session);
     vacate();
+    const bool from_ram = st.from >= 0 && chosen.kv != nullptr;   // (with a file written ahead, which it keeps)
     if (chosen.kv) kv_take(chosen.kv.get());
     if (st.from >= 0) restore_src_ = 1;   // a parked conversation comes back: RAM
     const auto t0 = Clock::now();
@@ -941,13 +1139,10 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
         if (st.from == -2) ++spill_refusals_;   // the snapshot remains on disk for a later attempt
         restore_src_ = 0;                        // the restore failed: nothing was continued
         release(chosen, -1);
-        return zero();
+        return restart(tag);
     }
-    if (chosen.file)
+    if (!from_ram)
         std::fprintf(stderr, "lamina serve: prompt cache: a conversation of %lld cells back from the disk (%.0f ms)\n",
-                     (long long) best, ms_since(t0));
-    if (st.from == -2)
-        std::fprintf(stderr, "lamina serve: conversation cache: restored %lld tokens from disk in %.0f ms\n",
                      (long long) best, ms_since(t0));
     if (st.from == -2) {
         std::fprintf(stderr, "lamina serve: conversation cache: restored %lld tokens from disk in %.0f ms\n",
@@ -957,9 +1152,10 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
         last_restore_pos = best;
         restore_src_ = 2;
     }
-    started(chosen);
+    started(chosen, best, imgs, tag);
     live().ckpts = std::move(chosen.ckpts);
     live().file = std::move(chosen.file);
+    live().ahead = from_ram;
     live().disk_serial = chosen.disk_serial;   // the live conversation keeps its snapshot copy's identity
     live().spill_saved = chosen.spill_saved;   // ... and what that copy covers: the recapture gate reads it
     release(live(), best);
@@ -1003,18 +1199,21 @@ void SequenceCache::use(int s) {
 void SequenceCache::set(int64_t pos, const int32_t* tokens, int64_t n) { set_ids(pos, tokens, n); }
 
 void SequenceCache::checkpoint(int64_t pos, void* filled, bool end) {
-    const auto it = std::find(prepared_.begin(), prepared_.end(), filled);
-    if (filled != nullptr && it != prepared_.end()) prepared_.erase(it);   // this call takes it, or gives it back
-    else filled = nullptr;
+    Buffer f;   // this call takes it, or gives it back
+    const auto it = std::find_if(prepared_.begin(), prepared_.end(), [&](const Buffer& b) { return b.p == filled; });
+    if (filled != nullptr && it != prepared_.end()) {
+        f = *it;
+        prepared_.erase(it);
+    }
     Seq& live_ = live();
     if (!enabled() || pos <= 0 || pos != (int64_t) live_.tokens.size() || live_.find(pos) != nullptr) {
-        if (filled != nullptr) give_back(filled);
+        give_back(f);
         return;
     }
     if (end) drop_end();   // a conversation keeps its last prompt's end: the one before goes
-    void* h = save(pos, filled);
-    if (h == nullptr) return;
-    live_.ckpts.push_back({pos, h, end});   // the newest: positions stay ascending
+    const Buffer h = save(pos, f);
+    if (h.p == nullptr) return;
+    live_.ckpts.push_back({pos, h.p, end, h.pinned});   // the newest: positions stay ascending
     enforce_cap(live_);
 }
 
@@ -1025,9 +1224,16 @@ void SequenceCache::retire_live_ram_copies() {
     parked_.retire_ram_copies(seq, [this](Seq& stale) { release(stale, -1); });
 }
 
-void SequenceCache::clear() {
+void SequenceCache::clear(uint64_t busy) {
     drop_prepared();
-    for (size_t s = 0; s < lives_.size(); ++s) drop((int) s);
+    for (size_t s = 0; s < lives_.size(); ++s) {
+        if (((busy >> s) & 1) == 0) {
+            drop((int) s);
+            continue;
+        }
+        release(lives_[s], -1);   // (a session that decodes goes on: its cells and their pictures stay known)
+        drop_file_of(lives_[s]);
+    }
     for (Seq& s : parked_.drain()) release(s, -1);
 }
 
@@ -1095,30 +1301,25 @@ SequenceCache::CacheDelete SequenceCache::delete_chat(const std::string& hash) {
     return out;
 }
 
+void SequenceCache::poison(int s) {
+    drop(s);
+    poisoned_ = true;
+}
+
 size_t SequenceCache::shed() {
-    if (!ram_spare || (parked_.size() == 0 && free_.empty())) return 0;
+    if (!ram_spare || (parked_.size() == 0 && idle_pinned_.empty() && idle_pageable_.empty())) return 0;
     const int64_t spare = ram_spare();
-    if (spare >= 0 || spare == ConversationCache::kNoRamLimit) return 0;
+    static_assert(ConversationCache::kNoRamLimit >= 0, "the RAM unread passes as above the reserve");
+    if (spare >= 0) return 0;
     std::vector<Seq> evicted;
     const size_t n = parked_.shed(spare, evicted);
     char why[96];
     std::snprintf(why, sizeof why, ": the system's available RAM is %.0f MiB below the reserve",
                   (double) -spare / kMiB);
-    for (Seq& s : evicted) evict(std::move(s), why);
-    // The evicted chains' buffers went to the free list, which keeps the pinned ones for the next chains: below the
+    evict(evicted, why);
+    // The evicted chains' buffers went to the idle lists, which keep the pinned ones for the next chains: below the
     // reserve no idle buffer is kept, so the RAM the evictions counted goes back to the system.
-    for (void* h : free_) {
-        const auto o = std::find_if(owned_.begin(), owned_.end(), [&](const auto& b) { return b.first == h; });
-        if (o == owned_.end()) continue;
-        if (o->second) {
-            cudaFreeHost(h);
-            --pinned_;
-        } else {
-            lamina::platform::spill_free(h);
-        }
-        owned_.erase(o);
-    }
-    free_.clear();
+    free_idle();
     return n;
 }
 
@@ -1135,7 +1336,7 @@ SequenceCache::State SequenceCache::state() const {
     s.slots = parked_.slots();
     s.evictions = parked_.evictions();
     s.disk = parked_.disk_size();
-    s.disk_bytes = parked_.disk_bytes() + live_files();
+    s.disk_bytes = parked_.disk_bytes() + live_files() + (disk_ ? ahead_files() : 0);
     s.disk_budget = disk_ ? disk_->budget() : 0;
     return s;
 }
@@ -1169,7 +1370,7 @@ bool SequenceCache::reserve_ram(int64_t reserve_mib, uint64_t* avail) {
     return known;
 }
 
-std::string SequenceCache::cache_line(int sessions) const {
+std::string SequenceCache::cache_line() const {
     const State cs = state();
     char b[600];
     std::snprintf(b, sizeof b,
@@ -1177,7 +1378,7 @@ std::string SequenceCache::cache_line(int sessions) const {
                   "evictions=%zu held=%zu sessions=%d disk=%zu disk_bytes=%llu disk_budget=%llu "
                   "spill_bytes=%llu spill_cap=%llu min_tokens=%lld",
                   (long long) cs.live_cells, cs.checkpoints, cs.parked, (unsigned long long) cs.parked_bytes,
-                  (unsigned long long) cs.parked_budget, cs.slots, cs.evictions, cs.held, sessions, cs.disk,
+                  (unsigned long long) cs.parked_budget, cs.slots, cs.evictions, cs.held, (int) lives_.size(), cs.disk,
                   (unsigned long long) cs.disk_bytes, (unsigned long long) cs.disk_budget,
                   (unsigned long long) spill_.bytes(), (unsigned long long) spill_.cap(),
                   // --conversation-cache-min-tokens: the Monitor tells a conversation kept out on purpose (shorter)
@@ -1243,7 +1444,7 @@ std::string SequenceCache::summary() const {
                   "live %lld cells%s, %zu checkpoints (%.0f MiB in RAM); %zu parked conversations (%.0f MiB, %zu "
                   "evicted)%s; %zu idle checkpoint buffers",
                   (long long) s.live_cells, in, s.checkpoints, (double) in_ram * (double) ckpt_bytes_ / kMiB, s.parked,
-                  mib(s.parked_bytes), s.evictions, disk, free_.size());
+                  mib(s.parked_bytes), s.evictions, disk, idle_pinned_.size() + idle_pageable_.size());
     return buf;
 }
 
@@ -1305,17 +1506,17 @@ bool SequenceCache::spill_capture_live(SpillSnapshot& out) {
     // the buffers stay with the live session (the engine is still using them): copies into the capture's own
     for (const Ckpt& ck : live_.ckpts)
         if (ck.host != nullptr) {
-            void* h = take_buffer();
-            if (h == nullptr) { ok = false; break; }
-            std::memcpy(h, ck.host, (size_t) ckpt_alloc_);
-            snap.ckpts.push_back({ck.pos, h, ck.end});
+            const Buffer h = take_buffer();
+            if (h.p == nullptr) { ok = false; break; }
+            std::memcpy(h.p, ck.host, (size_t) ckpt_alloc_);
+            snap.ckpts.push_back({ck.pos, h.p, ck.end, h.pinned});
         }
     if (!ok) {
         release(snap, -1);
         return false;
     }
     if (snap.find(L) == nullptr)
-        if (void* h = save(L)) snap.ckpts.push_back({L, h});
+        if (const Buffer h = save(L, {}); h.p != nullptr) snap.ckpts.push_back({L, h.p, false, h.pinned});
     snap.tokens = live_.tokens;
     snap.tag = live_.tag;
     snap.chat = live_.chat;
@@ -1413,10 +1614,10 @@ bool SequenceCache::spill_fetch(uint64_t serial, Seq& out) {
     bool dead = snap.ckpts.empty() || snap.kv.empty();
     for (size_t i = 0; !dead && i < snap.ckpts.size(); ++i) {
         if (snap.ckpts[i].size() != ckpt_bytes_) { dead = true; break; }
-        void* h = take_buffer();
-        if (h == nullptr) { dead = true; break; }
-        std::memcpy(h, snap.ckpts[i].data(), (size_t) ckpt_bytes_);
-        s.ckpts.push_back({snap.ckpt_pos[i], h});
+        const Buffer h = take_buffer();
+        if (h.p == nullptr) { dead = true; break; }
+        std::memcpy(h.p, snap.ckpts[i].data(), (size_t) ckpt_bytes_);
+        s.ckpts.push_back({snap.ckpt_pos[i], h.p, false, h.pinned});
     }
     if (!dead) {
         s.kv_bytes = snap.kv.size();
@@ -1629,10 +1830,10 @@ void SequenceCache::recapture_grown() {
     bool ok = snap.kv != nullptr && kv_copy(L, L, snap.kv.get(), true);
     for (const Ckpt& ck : live_.ckpts)
         if (ck.host != nullptr) {
-            void* h = take_buffer();
-            if (h == nullptr) { ok = false; break; }
-            std::memcpy(h, ck.host, (size_t) ckpt_alloc_);
-            snap.ckpts.push_back({ck.pos, h, ck.end});
+            const Buffer h = take_buffer();
+            if (h.p == nullptr) { ok = false; break; }
+            std::memcpy(h.p, ck.host, (size_t) ckpt_alloc_);
+            snap.ckpts.push_back({ck.pos, h.p, ck.end, h.pinned});
         }
     if (!ok || snap.ckpts.empty()) {
         release(snap, -1);

@@ -2,6 +2,7 @@
 // sizes, IQ4_NL's codebook: dependency-free, for the loaders and the kernels alike.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 /// IQ4_NL's codebook (ggml-common.h's kvalues_iq4nl: non-linear, so exact) as a brace initializer, for the
@@ -18,12 +19,17 @@ inline constexpr int kQ8_1Bytes = 36;    // block_q8_1
 inline constexpr int kQ8KValues = 256;   // QK_K
 inline constexpr int kQ8KBytes = 292;    // block_q8_K
 
-// ggml.h's enum ggml_type (model_check.cpp static_asserts the ids it shares with the build's ggml): Q2_0 (42) is
-// PrismML's ternary 2-bit encoding, F8_E4M3 (43) one byte a value with no scale, mainline's since after the build's
-// ggml; and the forks' ids this engine names: 143-149 Agention's APR trellis types (the engine's kernels take
-// TQP5-TQP7, Gyro-L's), MXFP8 (63) unsloth's Inkling fork's, which wrote it as 43 before mainline took 43 (GgufFile
-// tells the two apart by their bytes).  Unscoped in a struct: the names are scoped, the values compare and switch as
-// the int literals they name.
+// Zeroed bytes after a weight matrix on the GPU: the prompt path's MMQ steps along a row 256 values at a time (512
+// for FP4 on an RTX 50) and reads past the last row of a matrix whose rows are no whole steps, against zero
+// activations, so what it reads there must be finite in the row's format (it reads ~255 B at most; ggml pads 512
+// values)
+inline constexpr std::size_t kWeightPad = 4096;
+
+// ggml.h's enum ggml_type (model_check.cpp static_asserts them against the build's ggml): Q2_0 (42) is PrismML's
+// ternary 2-bit encoding, F8_E4M3 (43) one byte a value with no scale; and the forks' ids this engine names: 143-149
+// Agention's APR trellis types (the engine's kernels take TQP5-TQP7, Gyro-L's), MXFP8 (63) unsloth's Inkling fork's,
+// which wrote it as 43 before mainline took 43 (GgufFile tells the two apart by their bytes).  Unscoped in a struct:
+// the names are scoped, the values compare and switch as the int literals they name.
 struct GgmlType {
     enum : int {
         F32 = 0,
@@ -70,6 +76,15 @@ struct GgmlType {
         TQP5 = 147,
         TQP6 = 148,
         TQP7 = 149,
+        // ids ggml has removed (ggml.h keeps them as comments): an old file's, named in messages, of no block size
+        Q4_2 = 4,
+        Q4_3 = 5,
+        Q4_0_4_4 = 31,
+        Q4_0_4_8 = 32,
+        Q4_0_8_8 = 33,
+        IQ4_NL_4_4 = 36,
+        IQ4_NL_4_8 = 37,
+        IQ4_NL_8_8 = 38,
     };
 };
 
@@ -121,6 +136,14 @@ inline const char* ggml_type_name(uint32_t t) {
         case GgmlType::TQP5: return "TQP5";
         case GgmlType::TQP6: return "TQP6";
         case GgmlType::TQP7: return "TQP7";
+        case GgmlType::Q4_2: return "Q4_2";
+        case GgmlType::Q4_3: return "Q4_3";
+        case GgmlType::Q4_0_4_4: return "Q4_0_4_4";
+        case GgmlType::Q4_0_4_8: return "Q4_0_4_8";
+        case GgmlType::Q4_0_8_8: return "Q4_0_8_8";
+        case GgmlType::IQ4_NL_4_4: return "IQ4_NL_4_4";
+        case GgmlType::IQ4_NL_4_8: return "IQ4_NL_4_8";
+        case GgmlType::IQ4_NL_8_8: return "IQ4_NL_8_8";
         default: return "?";
     }
 }

@@ -2,9 +2,13 @@
 // built for: kernel_sizes.hpp): the engine's load and lamina check refuse a model past them alike.
 #pragma once
 
+#include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/inkling2/kernel_sizes.hpp"
+#include "lamina/kernels/iq_kernels.hpp"
+#include "lamina/kernels/native_mmvq.hpp"
 
+#include <cstdint>
 #include <string>
 
 namespace lamina::inkling2 {
@@ -26,6 +30,21 @@ inline std::string kernel_limits(const Geometry& g) {
     if (g.rel_extent % k::kTcCells != 0 || g.n_swa % k::kTcCells != 0)
         return no("a window or a table of distances that is no multiple of 32 cells");
     return {};
+}
+
+/// Why the path's matrix kernels do not read `t` (named `name`) as a matrix [n_in, rows]: they take BF16 of even rows
+/// and the formats native_mmvq or iq_mmvq reads, whose rows fill its bytes; empty when they do.  The file check and
+/// the load (inkling2_load.cpp) hold a matrix to it.
+inline std::string matrix_problem(const std::string& name, const TensorInfo& t) {
+    const int type = (int) t.type, n_in = (int) t.shape[0];
+    uint64_t rows = 1;
+    for (size_t i = 1; i < t.shape.size(); ++i) rows *= t.shape[i];
+    const bool takes = type == GgmlType::BF16 ? n_in % 2 == 0
+                                              : (kernels::native_mmvq_supported(type) || kernels::iq_supported(type)) &&
+                                                    kernels::iq_row_bytes(type, n_in) * rows == tensor_payload_bytes(t);
+    return takes ? std::string()
+                 : name + " is " + t.type_name() + " with rows of " + std::to_string(n_in) +
+                       " values, which this path's kernels do not read";
 }
 
 }   // namespace lamina::inkling2

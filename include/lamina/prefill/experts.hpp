@@ -57,6 +57,10 @@ public:
     ~ExpertRunner();
     ExpertRunner(const ExpertRunner&) = delete;
     ExpertRunner& operator=(const ExpertRunner&) = delete;
+    /// A runner taken over whole (a new one in a failed one's place: `r = ExpertRunner()`), the one held before ended;
+    /// a runner moved from is only ended or assigned.
+    ExpertRunner(ExpertRunner&&) noexcept;
+    ExpertRunner& operator=(ExpertRunner&&) noexcept;
 
     /// For chunks of up to `max_chunk` tokens on `device`.  `stream`: the prompt path's stream on that device (local),
     /// or null (remote: its own streams; `main_device` is made current again after every call).  `cache`/`res`: the

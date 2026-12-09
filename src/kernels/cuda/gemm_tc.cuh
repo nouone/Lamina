@@ -11,9 +11,9 @@
 // The grid is (tiles, 1, splits).  A split sums its part of K, k in [z kz, z kz + kz), into its own T x N floats (the
 // partials, tc_reduce_kernel adds them up in order).  The tiles' order is the launch's choice: blocks start in the
 // grid's order, so with X's tiles the inner index the blocks in flight share a tile of W and walk X's tiles, with
-// W's tiles inner the other way round; `ci` cuts the inner operand into chunks of that many tiles, each walked
-// against every outer tile before the next.  (Measured on an RTX 3090 with both operands past its L2 cache, either
-// order and chunks that fit the cache are within 3% of each other: the blocks in flight span many tiles.)
+// W's tiles inner the other way round.  (Measured on an RTX 3090 with both operands past its L2 cache, either order,
+// and the inner operand walked in chunks that fit the cache, are within 3% of each other: the blocks in flight span
+// many tiles.)
 #pragma once
 
 #include "gemm_plan.hpp"
@@ -37,29 +37,15 @@ struct TcArgs {
     void* y;             // [T][N] rows ldy apart; split z's at y + z * zstride values
     long long ldx, ldy, zstride;
     int T, N, K, kz;     // kz: a split's part of K (a multiple of the slab but the last)
-    int nI, nO, ci;      // tiles of the inner and the outer operand; the inner operand's tiles a chunk (0: all)
+    int nI, nO;          // tiles of the inner and the outer operand
     float alpha, beta;   // y = alpha * sums + beta * y (beta 0: y is not read)
     int flags;
 };
 
-/// Block i's tiles of the inner and the outer operand: chunk after chunk of the inner one, each against every outer
-/// tile (the last chunk the tiles left).
-__device__ __forceinline__ void tile_of(int i, int nI, int nO, int ci, int& inner, int& outer) {
-    if (ci <= 0 || ci >= nI) {
-        outer = i / nI;
-        inner = i % nI;
-        return;
-    }
-    const int full = nI / ci * ci * nO;
-    if (i < full) {
-        const int c = i / (ci * nO), r = i % (ci * nO);
-        outer = r / ci;
-        inner = c * ci + r % ci;
-    } else {
-        const int j = i - full, cl = nI % ci;
-        outer = j / cl;
-        inner = nI / ci * ci + j % cl;
-    }
+/// Block i's tiles of the inner and the outer operand
+__device__ __forceinline__ void tile_of(int i, int nI, int& inner, int& outer) {
+    outer = i / nI;
+    inner = i % nI;
 }
 
 template <bool BF>
@@ -351,7 +337,7 @@ __device__ __forceinline__ void tc_block(const uint16_t* __restrict__ x, const u
 template <bool BF, int MT, int NT, int WM, int WN, int BK, int ST, bool PL = false, int DBG = 0>
 __global__ void __launch_bounds__(32 * WM * WN) tc_kernel(const TcArgs a) {
     int ti, to;
-    tile_of((int) blockIdx.x, a.nI, a.nO, a.ci, ti, to);
+    tile_of((int) blockIdx.x, a.nI, ti, to);
     const int t0 = ((a.flags & kTInner) ? ti : to) * (16 * MT * WM),
               n0 = ((a.flags & kTInner) ? to : ti) * (16 * NT * WN);
     const int kb = blockIdx.z * a.kz, ke = min(a.K, kb + a.kz);
@@ -372,15 +358,15 @@ struct TcGroupArgs {
     int rows[kTcGroupMax];
     int n, N, K;
 };
-template <bool BF, int MT, int NT, int WM, int WN, int BK, int ST>
+template <int MT, int NT, int WM, int WN, int BK, int ST>
 __global__ void __launch_bounds__(32 * WM * WN) tc_group_kernel(const TcGroupArgs a) {
     constexpr int BM = 16 * MT * WM, BN = 16 * NT * WN;
     int i = 0;
     for (int j = 1; j < a.n; ++j) i = (int) blockIdx.x >= a.first[j] ? j : i;
     const int local = (int) blockIdx.x - a.first[i], nN = (a.N + BN - 1) / BN;
-    tc_block<BF, MT, NT, WM, WN, BK, ST, false, 0>(a.x[i], a.w[i], a.y[i], a.K, a.N, a.rows[i], a.N, a.K, 0, a.K,
-                                                   local / nN * BM, local % nN * BN, 1.0f, 0.0f,
-                                                   a.N % 2 == 0 ? kYPair : 0);
+    tc_block<false, MT, NT, WM, WN, BK, ST, false, 0>(a.x[i], a.w[i], a.y[i], a.K, a.N, a.rows[i], a.N, a.K, 0, a.K,
+                                                      local / nN * BM, local % nN * BN, 1.0f, 0.0f,
+                                                      a.N % 2 == 0 ? kYPair : 0);
 }
 
 /// y = alpha * (the splits' partials part[z] added in order, T x N floats each, zstride floats apart: a multiple of
@@ -501,7 +487,7 @@ struct SgArgs {
     float* y;         // [T][N] rows ldy apart; split z's at y + z * zstride
     long long ldx, ldy, zstride;
     int T, N, K, kz;
-    int nI, nO, ci;
+    int nI, nO;
     float alpha, beta;
     int flags;   // kTInner, kYQuad
 };
@@ -664,7 +650,7 @@ __device__ __forceinline__ void sg_block(const float* __restrict__ x, const floa
 template <int GM, int GN, int TM, int TN, int ST, bool PL = false>
 __global__ void __launch_bounds__(GM* GN) sg_kernel(const SgArgs a) {
     int ti, to;
-    tile_of((int) blockIdx.x, a.nI, a.nO, a.ci, ti, to);
+    tile_of((int) blockIdx.x, a.nI, ti, to);
     const int t0 = ((a.flags & kTInner) ? ti : to) * (GM * TM), n0 = ((a.flags & kTInner) ? to : ti) * (GN * TN);
     const int kb = blockIdx.z * a.kz, ke = min(a.K, kb + a.kz);
     sg_block<GM, GN, TM, TN, ST, PL>(a.x, a.w, a.y + (long long) blockIdx.z * a.zstride, a.ldx, a.ldy, a.T, a.N, a.K,

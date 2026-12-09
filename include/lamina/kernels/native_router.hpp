@@ -32,7 +32,8 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
 // `native_router_top10` for n_tok tokens in one launch: logits (n_tok, 512) -> ids, weights (n_tok, 10).
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream);
 // `native_router_top10_multi` at any of with_routing's routings (n_expert, k): logits (n_tok, n_expert) -> ids, weights
-// (n_tok, k), verify_router's arithmetic at that routing.
+// (n_tok, k), verify_router's arithmetic at that routing (verify_parity's reference for it at 256 / 10 and 256 / 8,
+// which no engine path routes through here).
 void native_router_route_multi(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
                                void* stream);
 // The same contract for (n_expert, k) = (512, 10), through the two above, and Qwen3.6-35B-A3B's (256, 8): logits
@@ -66,7 +67,7 @@ struct VerifyRouterArgs {
     const int32_t* res = nullptr;   // verify_hit_plan's arguments; plan null: no plan
     const unsigned long long* slot_ptr = nullptr;
     int32_t* plan = nullptr;
-    int cap = 0, ptr_off = 0;
+    int cap = 0;                               // the plan block's entries (PlanLayout)
     unsigned* counter = nullptr;               // device, zero before the first launch (each launch leaves it so)
     int n_tok = 0, n_embd = 0, n_expert = 0;   // 1..8 tokens, a routing's experts, n_embd a multiple of 512
     int k = 10;                                // a token's picks

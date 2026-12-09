@@ -25,7 +25,9 @@ __pycache__/
 *.occ1
 td.log
 
-# llama.cpp as the build downloads it (cmake/lamina_llama.cmake), with its lock, zip and unpack folder
+# what the build downloads (cmake/lamina_deps.cmake), with the locks, zips and unpack folders: ggml, llama.cpp's
+# test references, and the llama.cpp folder of earlier builds
+/third_party/ggml-src*
 /third_party/llama.cpp*
 # the tools' Python environment (requirements.txt)
 /.venv/

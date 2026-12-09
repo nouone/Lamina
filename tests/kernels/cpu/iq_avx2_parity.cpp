@@ -6,8 +6,8 @@
 //         IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS gate/up rows, IQ4_NL and Q2_0 down rows: every variant
 //         this CPU runs, 1..8 tokens, each token's rows bit for bit the scalar variant's rows for that token alone (so
 //         also the same at every width, #152); the scalar rows against ggml-cpu's vec_dot (Q2_0: a double
-//         reference), rel <= 1e-5; and where the engine's dispatch (native_gu_rows) takes the multi-token kernel from
-//         one token on (native_gu_mt_min), each token's rows the same alone and in a group.
+//         reference), rel <= 1e-5; and where the engine's dispatch (native_gu_rows) takes one kernel for every group
+//         (NativeFmt::gu_mt_min 1), each token's rows the same alone and in a group.
 //     iq_avx2_parity --bench [--cpu N] [--nt 1,2,3,4] [--mb 256] [--reps 5] [--pairs iq3_s/iq4_nl,...] [--dispatch]
 //         ms per expert on one thread: each variant, ggml-cpu's per-token dot, and the engine's dispatch
 //         (native_gu_rows, native_down_rows / q2_rows_any) over --mb MB of expert blobs - far more than an L3 holds, so
@@ -76,8 +76,9 @@ void iq4nl_rows_v(int, const uint8_t* w, size_t row_bytes, const void* const* hq
     cpu::iq4nl256_down_rows(w, row_bytes, (int) kFF, hq, nt, out, 0, (int) kH);
 }
 void q2_rows_v(int, const uint8_t* w, size_t row_bytes, const cpu::ActQ* const* a, int nt, float* const* out) {
-    cpu::q2_0_gguf_rows_multi_avx2(w, row_bytes, (int) (kFF / 64), a, nt, out, 0, (int) kH);
+    cpu::q2_rows_any(w, row_bytes, (int) (kFF / 64), a, nt, out, 0, (int) kH);
 }
+void q2_act(const float* h, cpu::ActQ& a) { cpu::act_quant_any(h, (int) kFF, a); }
 std::string variant_name(int) { return "dispatch"; }
 #else
 constexpr bool kVariants = true;
@@ -94,10 +95,10 @@ void gate_rows_v(int v, int type, const uint8_t* w, size_t row_bytes, const void
 void iq4nl_rows_v(int v, const uint8_t* w, size_t row_bytes, const void* const* hq, int nt, float* const* out) {
     cpu::iq4nl256_down_rows_v(v, w, row_bytes, (int) kFF, hq, nt, out, 0, (int) kH);
 }
-void q2_rows_v(int v, const uint8_t* w, size_t row_bytes, const cpu::ActQ* const* a, int nt, float* const* out) {
-    cpu::q2_0_gguf_rows_multi_avx2_v((v & cpu::kIq256Vnni) != 0, w, row_bytes, (int) (kFF / 64), a, nt, out, 0,
-                                     (int) kH);
+void q2_rows_v(int, const uint8_t* w, size_t row_bytes, const cpu::ActQ* const* a, int nt, float* const* out) {
+    cpu::q2_0_gguf_rows_multi_avx2(w, row_bytes, (int) (kFF / 64), a, nt, out, 0, (int) kH);
 }
+void q2_act(const float* h, cpu::ActQ& a) { cpu::act_quant_avx2(h, (int) kFF, a); }   // with the rows' image
 std::string variant_name(int v) {
     if (v == 0) return "scalar";
     std::string s;
@@ -162,7 +163,7 @@ struct Acts {
             for (auto& v : h) v = 0.05f * nd(rng);
             cpu::native_quant_act(f, x.data(), gu[(size_t) t].data());
             cpu::native_quant_h(f, h.data(), dn[(size_t) t].data());
-            if (cpu::cpu_avx2_ok()) cpu::act_quant_any(h.data(), (int) kFF, q2[(size_t) t]);
+            if (cpu::cpu_avx2_ok()) q2_act(h.data(), q2[(size_t) t]);
             gup[t] = gu[(size_t) t].data();
             dnp[t] = dn[(size_t) t].data();
             q2p[t] = &q2[(size_t) t];
@@ -256,25 +257,6 @@ int check_gate_up(int type) {
         std::printf("  %-8s MISMATCH against ggml\n", type_name(type));
         ++failures;
     }
-    if (type == 16 || type == 17 || type == 18 || type == 21 || type == 22) {
-        size_t different = 0;
-        std::vector<float> exact(R);
-        const ggml_vec_dot_t dot = traits_cpu(type)->vec_dot;
-        for (int t = 0; t < kMaxT; ++t) {
-            cpu::iq256_gu_rows_exact_one(type, blob.data(), f.gu_row, f.up_off, (int) kH, a.gup[t], exact.data(), 0,
-                                         (int) kFF);
-            for (size_t r = 0; r < R; ++r) {
-                float g = 0.f, u = 0.f;
-                dot((int) kH, &g, 0, blob.data() + r * f.gu_row, 0, a.gup[t], 0, 1);
-                dot((int) kH, &u, 0, blob.data() + f.up_off + r * f.gu_row, 0, a.gup[t], 0, 1);
-                const float want = (g / (1.f + std::exp(-g))) * u;
-                different += std::memcmp(&exact[r], &want, sizeof(float)) != 0;
-            }
-        }
-        std::printf("  %-8s exact singleton vs ggml: %zu of %zu expert outputs differ bitwise\n", type_name(type),
-                    different, (size_t) kMaxT * R);
-        if (different) ++failures;
-    }
     for (int v : subsets(gu_variants())) {
         size_t differ = 0;
         std::vector<float> g(kMaxT * R), ff(kMaxT * R);
@@ -349,7 +331,7 @@ int check_down(int d_type) {
         std::printf("  %-8s MISMATCH against the reference\n", type_name(d_type));
         ++failures;
     }
-    for (int v : subsets(down_variants())) {
+    for (int v : subsets(d_type == 20 ? down_variants() : 0)) {   // Q2_0: one kernel
         size_t differ = 0;
         std::vector<float> o(kMaxT * R);
         for (int nt = 1; nt <= kMaxT; ++nt) {
@@ -358,27 +340,28 @@ int check_down(int d_type) {
             run(v, nt, op);
             for (int t = 0; t < nt; ++t) differ += rows_differ(op[t], &one[t * R], R);
         }
+        const std::string name = d_type == 20 ? variant_name(v) : "bit-plane",
+                          one_name = d_type == 20 ? variant_name(0) : name;
         std::printf("  %-8s %-12s 1..8 tokens: %zu down rows differ from the %s one-token rows\n", type_name(d_type),
-                    variant_name(v).c_str(), differ, variant_name(0).c_str());
+                    name.c_str(), differ, one_name.c_str());
         if (differ) ++failures;
     }
     return failures;
 }
 
 #if !defined(LAMINA_IQ_PARITY_DISPATCH_ONLY)
-// #152 through the engine's dispatch: where native_gu_rows gives a format the multi-token kernel from one token on
-// (native_gu_mt_min 1: IQ3_S where its grid is gathered, or every format under LAMINA_IQ_MT_MIN=1), each token's
-// gate/up rows must be the same alone and in any group.
+// #152 through the engine's dispatch: where native_gu_rows takes one kernel for every group (NativeFmt::gu_mt_min 1:
+// ggml's dot where no multi-token kernel runs the format, IQ3_S where its grid is gathered, or every format under
+// LAMINA_IQ_MT_MIN=1), each token's gate/up rows must be the same alone and in any group.
 int check_engine_width(int type) {
-    const int mt = cpu::native_gu_mt_min(type);
-    if (mt != 1) {
-        std::printf("  %-8s engine: ggml's dot below %d tokens, its one-token rows round differently (#152)\n",
-                    type_name(type), mt);
-        return 0;
-    }
     cpu::NativeFmt f;
     std::string err;
     if (!cpu::native_fmt(type, 20, kH, kFF, f, err)) return 1;
+    if (f.gu_mt_min != 1) {
+        std::printf("  %-8s engine: ggml's dot below %d tokens, its one-token rows round differently (#152)\n",
+                    type_name(type), f.gu_mt_min);
+        return 0;
+    }
     std::vector<uint8_t> blob(f.bytes);
     uint64_t seed = 0xe9900000ull + (uint64_t) type;
     fill_blob(blob.data(), f, seed);
@@ -396,7 +379,7 @@ int check_engine_width(int type) {
         cpu::native_gu_rows(f, blob.data(), a.gup, nt, fp, 0, (int) kFF);
         for (int t = 0; t < nt; ++t) differ += rows_differ(fp[t], &one[t * R], R);
     }
-    std::printf("  %-8s engine: multi-token from one token on, 2..8 tokens: %zu gate/up rows differ from the one-token "
+    std::printf("  %-8s engine: one kernel for every group, 2..8 tokens: %zu gate/up rows differ from the one-token "
                 "rows\n",
                 type_name(type), differ);
     return differ ? 1 : 0;
@@ -493,14 +476,6 @@ int bench(const std::vector<std::string>& pairs, const std::vector<int>& nts, in
                                   ddot((int) kFF, &out[t][r], 0, blob + f.down_off + (size_t) r * f.d_row, 0, a.dnp[t],
                                        0, 1);
                       }});
-        if (gt == 16 || gt == 17 || gt == 18 || gt == 21 || gt == 22)
-            ms.push_back({"exact1",
-                          [&, gt](const uint8_t* blob, int nt) {
-                              for (int t = 0; t < nt; ++t)
-                                  cpu::iq256_gu_rows_exact_one(gt, blob, f.gu_row, f.up_off, (int) kH, a.gup[t], ff[t],
-                                                               0, (int) kFF);
-                          },
-                          down_v(0)});
         ms.push_back({"engine",   // what the pool calls: native_gu_rows, native_down_rows or (Q2_0) q2_rows_any
                       [&](const uint8_t* blob, int nt) { cpu::native_gu_rows(f, blob, a.gup, nt, ff, 0, (int) kFF); },
                       [&, dt](const uint8_t* blob, int nt) {

@@ -1121,8 +1121,7 @@ static json param_value(const std::string& value, const json& decl) {
                 if (t.is_string() && t.get_ref<const std::string&>() == type) return true;
         return false;
     };
-    std::string low(strip(value));
-    for (char& c : low) c = (char) std::tolower((unsigned char) c);
+    const std::string low = lower(strip(value));
     if (declares("boolean") && (low == "true" || low == "false")) return json(low == "true");
     if (declares("null") && (low == "none" || low == "null")) return json(nullptr);
     return json(value);

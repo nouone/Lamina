@@ -4,6 +4,7 @@
 #include "serve_loop.hpp"
 
 #include "lamina/core/cuda_fault.hpp"
+#include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/prompt_marks.hpp"
@@ -122,8 +123,7 @@ int ServeLoop::start() {
         home.quiesce = [&] {
             drive.join_adapt();
             cudaDeviceSynchronize();
-            tier.apply_pending(true);
-            for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
+            land_moves();
             cudaDeviceSynchronize();
         };
         if (!kvg.init(home, top, (int64_t) pin1.size(), rv.max_context, rv.vram_reserve_mib, o.max_context_fit))
@@ -151,8 +151,7 @@ int ServeLoop::start() {
     std::vector<lamina::core::QsaState*> kv_states;
     for (int64_t i = 0; i < g.n_qsa_layers(); ++i) kv_states.push_back(&ss.qsa_states[i]);
     if (use_mtp) kv_states.push_back(&mtp.kv_state());
-    pcache.emplace(g, ss, kv_states, main_cs, o.cache.chain, (uint64_t) o.cache.park_mib << 20,
-                   (size_t) o.cache.park_slots, o.cache.min_tokens);
+    pcache.emplace(g, ss, kv_states, main_cs, o.cache);
     // ---- the persistent snapshot tier under the park: the conversations the RAM park evicts or refuses, and the
     // live ones at shutdown, are written as versioned snapshots and read back across restarts.  The fingerprint
     // covers what changes the bytes of a checkpoint or a K/V cell: the model's shards, the KV format, the context,
@@ -179,20 +178,7 @@ int ServeLoop::start() {
     if (kvg.on) pcache->ensure_kv = [&](int64_t cells) { return kvg.ensure(cells + 256); };
     // --ram-reserve-mib: the expert arena is pinned, so the parked conversations are what the RAM gives way to.
     // A 16 GiB park beside a 101 GiB arena on a 125 GiB PC swapped the rest of the system to a halt for hours.
-    uint64_t ram_now = 0;
-    const bool ram_known = pcache->reserve_ram(o.cache.ram_reserve_mib, &ram_now);
-    if (pcache->enabled())
-        std::fprintf(stderr,
-                     "lamina serve: prompt cache on: up to %d checkpoints of %.1f MiB per conversation, "
-                     "%lld MiB for the conversations requests replace%s%s\n",
-                     o.cache.chain, (double) pcache->ckpt_bytes() / kMiB, (long long) o.cache.park_mib,
-                     o.cache.park_slots > 0 ? (", at most " + std::to_string(o.cache.park_slots) + " of them").c_str()
-                                            : "",
-                     ram_known ? (", above a RAM reserve of " + std::to_string(o.cache.ram_reserve_mib) + " MiB (" +
-                                  std::to_string(ram_now >> 20) + " MiB available now)")
-                                     .c_str()
-                               : "");
-    pcache->open_disk(o.cache.spill_dir, o.cache.spill_mib);   // the disk tier below the park
+    pcache->open(o.cache);
     in.emplace(true);
     const char* replace_env = std::getenv("LAMINA_ARENA_REPLACE");   // =0: the A/B arm without it
     replace = o.arena_place && srcp == &arena_src && !profile_rank.empty() &&
@@ -205,8 +191,7 @@ int ServeLoop::start() {
         const Clock::time_point w0 = Clock::now();
         const int64_t wn = std::min<int64_t>(2048, rv.prefill_chunk);
         const std::vector<int64_t> wtok((size_t) wn, 198);   // newlines: any token does
-        tier.apply_pending(true);
-        for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
+        land_moves();
         pbuf.use_helper(true);
         if ((kvg.on && !kvg.ensure(wn + 256)) || !pbuf.take(wn, err) || !prefill.run(wtok.data(), wn, 0, err) ||
             !pbuf.give_back(*srcp, err)) {
@@ -215,7 +200,7 @@ int ServeLoop::start() {
             return 1;
         }
         prefill.clear_routed();
-        lamina::core::session_zero(ss, g, nullptr, main_cs);
+        lamina::core::session_zero(ss, g, main_cs);
         cudaStreamSynchronize((cudaStream_t) main_cs);
         std::fprintf(stderr, "lamina serve: warmed up in %.0f ms (a prompt part of %lld tokens)\n",
                      std::chrono::duration<double, std::milli>(Clock::now() - w0).count(), (long long) wn);
@@ -252,12 +237,13 @@ int ServeLoop::start() {
         lamina::core::device_mem_info(&free_b, &total_b);
         std::string others;
         for (int t = 0; t < n_tiers; ++t) {
-            size_t free_t = 0;
-            cudaSetDevice(rv.tier_gpus[(size_t) t]);
-            lamina::core::device_mem_info(&free_t, &total_b);
+            size_t free_t = 0, total_t = 0;
+            {
+                const lamina::core::OnDevice on(rv.tier_gpus[(size_t) t]);
+                lamina::core::device_mem_info(&free_t, &total_t);
+            }
             others += ", " + std::to_string(free_t >> 20) + " MiB on the " + kTierName[t] + " GPU";
         }
-        cudaSetDevice(rv.main_gpu);
         std::fprintf(stderr, "lamina serve: %lld MiB of VRAM free with everything loaded%s%s\n",
                      (long long) (free_b >> 20), others.c_str(),
                      free_b < ((size_t) 128 << 20)
@@ -265,8 +251,7 @@ int ServeLoop::start() {
                          : "");
     }
     constexpr size_t kHistSlots = (size_t) lamina::program::kPenaltyWindow * (size_t) lamina::kernels::kVerifyMaxT;
-    hist_stage.assign(kHistSlots, -1);
-    if (!hist_buf.alloc(kHistSlots * sizeof(int32_t))) {
+    if (!hist_buf.alloc(kHistSlots * sizeof(int32_t)) || !hist_rows.alloc(kHistSlots * sizeof(int32_t))) {
         std::fprintf(stderr, "lamina serve: the penalty-history allocation failed\n");
         return 1;
     }
@@ -321,17 +306,16 @@ void ServeLoop::save_profile(const char* why) {
 
 void ServeLoop::print_cache() {
     if (!pcache->enabled()) return;
-    serve_print("%s\n", pcache->cache_line(1).c_str());
+    serve_print("%s\n", pcache->cache_line().c_str());
 }
 
 void ServeLoop::replan() {
-    cudaSetDevice(rv.main_gpu);
-    cudaDeviceSynchronize();
-    for (const int d : rv.tier_gpus) {
-        cudaSetDevice(d);
+    const auto sync_on = [](int dev) {
+        const lamina::core::OnDevice on(dev);
         cudaDeviceSynchronize();
-    }
-    cudaSetDevice(rv.main_gpu);
+    };
+    sync_on(rv.main_gpu);
+    for (const int d : rv.tier_gpus) sync_on(d);
     // the CPU's experts the most routed lately first (the tiers' counts), the profile's order between equals
     const size_t n = profile_rank.size();
     std::vector<int32_t> order(n), rank(n);
@@ -356,6 +340,8 @@ bool ServeLoop::next_line(std::string& out) {
     if (replace_left > 0)
         std::fprintf(stderr, "lamina serve: --arena-place: %zu of %zu swaps made before the request\n",
                      replace_planned - replace_left, replace_planned);
+    // the parked conversations the next park would evict, written to the disk tier ahead
+    while (!in->ready() && pcache->write_ahead()) {}
     // the learned profile, while no request waits, once its interval has passed since the last save
     const bool periodic = !prompt_heat.empty() && o.expert_profile_save_min > 0;
     const auto every =
@@ -372,6 +358,11 @@ void ServeLoop::pp_line(int64_t done) {
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
     serve_print("PP %lld %lld %.0f %.1f\n", (long long) (done - pp_from), (long long) pp_total, ms,
                 ms > 0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0);
+}
+
+void ServeLoop::land_moves() {
+    tier.apply_pending(true);
+    for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
 }
 
 void ServeLoop::tr(const char* what, long long a, long long b) {
@@ -443,8 +434,7 @@ bool ServeLoop::loan_line(const std::string& line) {
             if (l.cache == nullptr) {
                 why = "the engine has no expert cache on GPU " + std::to_string(dev);
             } else {
-                tier.apply_pending(true);   // no copy may still land in a lent slot
-                for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
+                land_moves();
                 if (!l.plan((bytes + 255) & ~255ull)) {
                     why = "GPU " + std::to_string(dev) + "'s expert cache cannot spare " + std::to_string(bytes >> 20) +
                           " MiB";
@@ -517,15 +507,15 @@ int ServeLoop::request(const std::string& line) {
             return 1;
         }
     }
-    in->stop.store(false);   // a STOP that arrived between requests is stale
-    err.clear();             // and so is a stopped request's "cancelled"
+    in->start_request();   // a STOP that arrived between requests is stale; one after the line is this request's
+    err.clear();           // a stopped request's "cancelled" is stale
     const bool geni = proto::has_fields(line, proto::kGenI);
     if (!geni && !proto::has_fields(line, proto::kGen)) {
         serve_print("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
         return 0;
     }
     // optional keys between max_new and the ids: the sampler's (temperature=F, top_p=F, top_k=N, min_p=F,
-    // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N), img_keys (each
+    // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N, bias=ID:F,...), img_keys (each
     // picture's key from the server, its normalized bytes' hash, in prompt order: the conversation cache then
     // matches a picture by key and grid, not by its embedding floats), and this path's spec_min_p=F (this
     // request's draft floor) and score=ID:ID:... (an `LP` line with those ids' log-probabilities after the
@@ -534,19 +524,8 @@ int ServeLoop::request(const std::string& line) {
     rq.spec_min_p = o.spec_min_p;
     std::string bad =
         lamina::program::parse_gen(line.c_str() + (geni ? 5 : 4), geni, gq, [&](const std::string& key, const char* v) {
-            if (key == "spec_min_p") {
-                rq.spec_min_p = std::clamp((double) std::strtof(v, nullptr), 0.0, 1.0);
-            } else if (key == "score") {
-                for (const char* q = v; *q != '\0';) {
-                    char* qe = nullptr;
-                    const long id = std::strtol(q, &qe, 10);
-                    if (qe == q) break;
-                    rq.score.push_back((int32_t) id);
-                    q = (*qe == ':') ? qe + 1 : qe;
-                }
-            } else if (key == "lamina_conversation_id") {
-                rq.chat_label = v;   // the client's own id, for the persistent tier's file names
-            }
+            if (key == "spec_min_p") rq.spec_min_p = std::clamp((double) std::strtof(v, nullptr), 0.0, 1.0);
+            else if (key == "lamina_conversation_id") rq.chat_label = v;   // the client's own id, for the tier's file names
         });
     // the room: before a cell's position is written (the image path's table holds max_context + 64 of them)
     if (bad.empty()) bad = lamina::program::gen_fits(gq, n_vocab, rv.max_context - 8);
@@ -555,6 +534,7 @@ int ServeLoop::request(const std::string& line) {
         return 0;
     }
     rq.max_new = gq.max_new;
+    rq.score = std::move(gq.score);
     const lamina::program::Sampling& req_smp = gq.smp;   // the sampler's keys
     const std::vector<uint64_t>& req_img_keys = gq.img_keys;
     const std::string& emb_path = gq.emb;
@@ -614,11 +594,16 @@ int ServeLoop::request(const std::string& line) {
         serve_print("ERR %s\n", no);
         return 1;
     }
-    const lamina::kernels::SamplerParams req_sp = lamina::program::sampler_params(req_smp);
+    lamina::kernels::SamplerParams req_sp = lamina::program::sampler_params(req_smp);
+    if (const lamina::core::OnDevice on(rv.main_gpu);   // the head's GPU, the verifier's sampling
+        !bias_row.set(req_smp.bias, n_vocab, req_sp.logit_bias, err)) {
+        serve_print("ERR %s\n", err.c_str());
+        return 0;
+    }
     ver.set_sampling(req_sp);
     mtp.set_sampling(req_sp);            // a sampled request's drafts are kept by their chance to pass
     rq.hist_n = req_sp.penalty_last_n;   // (kPenaltyWindow at most)
-    ver.set_history(rq.hist_n > 0 ? d_hist : nullptr, rq.hist_n);
+    ver.set_history(hist_rows.d, d_hist, rq.hist_n);
     req_tiers = tier_counters();
     rq.r0 = Clock::now();
     // ---- the prompt cache: continue from the longest prefix it holds (or start from an empty sequence).
@@ -627,10 +612,6 @@ int ServeLoop::request(const std::string& line) {
     // identity lands, no cells or checkpoints are recorded and no snapshot is queued for this request - by the
     // flag itself, not by the prompt's size, the start it matched or the identity it happens to carry
     rq.track = pcache->enabled() && !gq.utility;
-    if (poisoned) {
-        pcache->clear();
-        poisoned = false;
-    }
     // the conversation's identity for the persistent tier, set BEFORE begin(): begin stamps the session with
     // exactly this request's identity, so a capture (or a spill at shutdown) never carries the PREVIOUS request's
     // chat - the late-set_identity ordering that forked one conversation into two snapshots on 2026-12-05.  The
@@ -661,7 +642,7 @@ int ServeLoop::request(const std::string& line) {
                 ddump.put_meta((int32_t) (p0 + t), (int32_t) rq.ids[(size_t) (p0 + t)], -1, nullptr, 0);
         };
     }
-    mtp.set_prompt_len(rq.n);
+    if (use_mtp) mtp.set_prompt(rq.reuse, rq.n);
     // ---- the rest of the prompt, [reuse, n - 1): its batched part, the checkpoints on the way
     // (prompt_plan.hpp)
     rq.plan = plan_prompt(
@@ -680,8 +661,7 @@ int ServeLoop::request(const std::string& line) {
 int ServeLoop::prompt_part(Request& rq) {
     if (rq.batched_end > rq.reuse) {
         tr("prompt tiers", rq.batched_end - rq.reuse);
-        tier.apply_pending(true);   // no copy may still land in a lent slot
-        for (TierSlot& ts : tiers) ts.adapt.apply_pending(true);
+        land_moves();
         tr("prompt tiers landed");
         // --prompt-split: a prompt of more than one chunk, when the stages' caches can lend the split's bytes.
         // The checkpoints every --prompt-cache-every cells fall at the chunks' ends.
@@ -893,9 +873,8 @@ int ServeLoop::prompt_part(Request& rq) {
 int ServeLoop::feed_prompt(Request& rq) {
     DecodeRound& dr = rq.dr;
     // prompt tokens through verify windows as wide as the verifier's: each window is committed whole, and the
-    // draft layer catches up on the same cells (its drafts are not used, so its chain stops at the first)
+    // draft layer catches up on the same cells (its front alone: no draft, the prompt's own tokens come next)
     auto feed = [&](int64_t from, int64_t to) -> bool {
-        mtp.set_max_drafts(1);
         for (int64_t j = from; j < to;) {
             const int T = (int) std::min<int64_t>(W, to - j);
             for (int i = 0; i < T; ++i) dr.window[(size_t) i] = (int32_t) rq.ids[(size_t) (j + i)];
@@ -909,10 +888,7 @@ int ServeLoop::feed_prompt(Request& rq) {
             }
             if (!ver.commit(T, err, false)) return false;   // beside the draft
             for (int i = 0; i < T; ++i) dr.outv[(size_t) i] = (int32_t) rq.ids[(size_t) (j + i + 1)];
-            if ((use_mtp && !mtp.draft(T, dr.outv.data(), j, T - 1, dr.drafts.data(), err, rq.dprob.data(),
-                                       (float) o.spec_min_p)) ||
-                !ver.wait_commit(err))
-                return false;
+            if ((use_mtp && !mtp.catch_up(dr.outv.data(), j, T, err)) || !ver.wait_commit(err)) return false;
             if (rq.track) pcache->set(j, rq.ids.data() + j, T);
             j += T;
         }
@@ -970,9 +946,11 @@ int ServeLoop::decode(Request& rq) {
     // feed window was full, or none ran)
     rq.finish = rq.poison_at >= 0 ? proto::kFinishNonfinite : proto::kFinishLength;
     rq.d0 = Clock::now();
-    // the expert-cache hits of the decode: rows either GPU computes from its VRAM cache, of all routed rows
-    rq.hits0 = drive.d.cache_hits + drive.d.tier_entries;
-    rq.look0 = rq.hits0 + drive.d.cache_refused;
+    // the expert-cache hits of the decode: rows a GPU computes from its VRAM cache, of all routed rows, and those
+    // the main GPU read over PCIe
+    rq.hits0 = drive.d.vram_entries();
+    rq.look0 = drive.d.routed_entries();
+    rq.pcie0 = drive.d.pcie_entries;
     std::vector<int32_t> consumed;   // what the state has read, for the penalties
     if (rq.hist_n > 0)
         for (int64_t i = 0; i < rq.merge_from; ++i) consumed.push_back((int32_t) rq.ids[(size_t) i]);
@@ -998,13 +976,9 @@ int ServeLoop::decode(Request& rq) {
             e = "the K/V cannot grow: no VRAM is left";
             return false;
         }
-        if (rq.hist_n > 0) {
-            // row t counts what plain decode would have: the state's tokens, then window[0..t]
+        if (rq.hist_n > 0)   // row t counts what plain decode would have: the state's tokens, then window[0..t]
             lamina::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), dr.window.data(), T, rq.hist_n,
-                                          hist_stage.data());
-            cudaMemcpy(d_hist, hist_stage.data(), (size_t) T * (size_t) rq.hist_n * sizeof(int32_t),
-                       cudaMemcpyHostToDevice);
-        }
+                                          hist_rows.h);
         tr("window", dr.p, T);
         return true;
     };
@@ -1013,12 +987,10 @@ int ServeLoop::decode(Request& rq) {
         // log-probabilities go out as one `LP id:logprob ...` line before the first `T` (an `LP` alone when
         // the row cannot be read: the request fails, the engine goes on)
         if (dr.first_window && !rq.score.empty()) {
-            std::vector<float> lp(rq.score.size());
-            serve_print("LP");
-            if (ver.candidate_logprobs(rq.score.data(), (int) rq.score.size(), lp.data(), e))
-                for (size_t i = 0; i < rq.score.size(); ++i) serve_print(" %d:%.6g", (int) rq.score[i], lp[i]);
-            else std::fprintf(stderr, "lamina serve: score=: %s\n", e.c_str());
-            serve_print("\n");
+            std::vector<float> row((size_t) n_vocab);
+            const bool read = ver.copy_logits(1, row.data(), e);
+            if (!read) std::fprintf(stderr, "lamina serve: score=: %s\n", e.c_str());
+            lamina::program::print_logprobs(rq.score, read ? row.data() : nullptr, n_vocab);
             ver.set_logits_wanted(false);
         }
         return true;
@@ -1062,7 +1034,7 @@ int ServeLoop::decode(Request& rq) {
         if (s == DecodeRound::Step::Go) continue;
         if (s == DecodeRound::Step::Failed) {
             using Fail = DecodeRound::Fail;
-            if (dr.fail == Fail::Adapt) report("an adaptive refill failed");
+            if (dr.fail == Fail::Adapt) report("an adaptive refill failed: " + drive.adapt_err);
             else if ((dr.fail == Fail::Run || dr.fail == Fail::Pool) && drive.d.failed && drive.d.fail)
                 report(drive.d.fail);
             else report(err);
@@ -1092,14 +1064,14 @@ int ServeLoop::decode(Request& rq) {
                      "lamina serve: non-finite logits at position %lld: the request ends, and the next "
                      "one reads its prompt from the start\n",
                      (long long) rq.poison_at);
-        poisoned = true;
+        pcache->poison(0);
     }
     return 0;
 }
 
 void ServeLoop::answer(Request& rq) {
     const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - rq.d0).count();
-    const int64_t hits1 = drive.d.cache_hits + drive.d.tier_entries, look1 = hits1 + drive.d.cache_refused;
+    const int64_t hits1 = drive.d.vram_entries(), look1 = drive.d.routed_entries(), pcie1 = drive.d.pcie_entries;
     const TierCounters t1 = tier_counters(), &t0 = req_tiers;
     std::string per_tier;
     for (int t = 0; t < std::max(n_tiers, 1); ++t) {   // the first tier's fields even without one
@@ -1137,15 +1109,15 @@ void ServeLoop::answer(Request& rq) {
     lamina::program::print_done({(long long) rq.dr.produced, (size_t) rq.n, rq.prompt_ms, decode_ms, rq.finish,
                                  (long long) rq.draft_accepted, (long long) rq.draft_offered, (size_t) rq.reuse,
                                  (long long) (hits1 - rq.hits0), (long long) (look1 - rq.look0),
-                                 (long long) (rq.n - rq.reuse)});
+                                 (long long) (rq.n - rq.reuse), (long long) (pcie1 - rq.pcie0)});
     clocks.release_after(o.clocks_hold);
     lamina::program::print_request_line((size_t) rq.n, (size_t) rq.reuse, rq.prompt_ms, (long long) rq.dr.produced,
                                         decode_ms, rq.finish, "");
     if (pcache->enabled()) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", pcache->summary().c_str());
     pcache->spare();   // (the next run's checkpoint buffers, pinned, after the answer)
     if (pcache->spill_enabled()) pcache->recapture_grown();   // (the tier's copy of a grown conversation)
-    check_stack_limit(rv.main_gpu, rv.main_gpu);
-    for (const int d : rv.tier_gpus) check_stack_limit(d, rv.main_gpu);
+    check_stack_limit(rv.main_gpu);
+    for (const int d : rv.tier_gpus) check_stack_limit(d);
     if (replace) replan();
     profile_dirty = true;
 }

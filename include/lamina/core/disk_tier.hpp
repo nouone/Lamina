@@ -1,4 +1,4 @@
-// include/lamina/core/disk_tier.hpp - the prompt caches' disk tier (SequenceCache's, Hy4-flash's park): parked
+// include/lamina/core/disk_tier.hpp - the prompt caches' disk tier (SequenceCache's park, every path's): parked
 // conversations in files of a folder of this process's own, within a budget, read and written past the file cache
 // through a pinned stage of two halves.
 //
@@ -11,6 +11,7 @@
 
 #include "lamina/platform/spill.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -41,6 +42,23 @@ struct DiskFile {
             if (k == key) return &s;
         return nullptr;
     }
+    /// Where the next block goes once the blocks from cell `lo` on go (they hold cells the sequence rewrote).
+    uint64_t end_at(int64_t lo) const {
+        uint64_t end = kv_end;
+        for (size_t b = blocks.size(); b-- > 0 && blocks[b].lo >= lo;) end = blocks[b].off;
+        return end;
+    }
+    /// The records whose key `held` keeps stay; the others go, their slots free for the next ones in slot order.
+    template <class Held> void retain(Held held) {
+        for (size_t i = 0; i < slots.size();) {
+            if (held(slots[i].first)) {
+                ++i;
+                continue;
+            }
+            free_slots.push_back(slots[i].second);
+            slots.erase(slots.begin() + (std::ptrdiff_t) i);
+        }
+    }
     /// The record `key` goes: its slot is free for the next one.
     void forget(int64_t key) {
         for (size_t i = 0; i < slots.size(); ++i)
@@ -63,18 +81,6 @@ public:
     using Bytes = std::function<uint64_t(int64_t lo, int64_t held)>;
     /// Cells [lo, hi) of a copy in RAM into `out`, laid out as Copy lays out [lo, hi).
     using Pack = std::function<void(int64_t lo, int64_t hi, uint8_t* out)>;
-    /// A record's pieces, back to back in its slot.  `fits`: the buffer has room for n rounded up to whole pages, so
-    /// a page-aligned one alone is read or written as it is; else through the stage.
-    struct Piece {
-        const void* p;
-        uint64_t n;
-        bool fits = false;
-    };
-    struct Into {
-        void* p;
-        uint64_t n;
-        bool fits = false;
-    };
     static constexpr uint64_t kFloor = uint64_t(4) << 30;   ///< the disk's free bytes the tier never takes
 
     DiskTier() = default;
@@ -106,19 +112,35 @@ public:
 
     /// The bytes put_cells takes in a file for cells [lo, hi): its blocks, each in whole pages.
     uint64_t size_of(int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes) const;
+    /// The bytes `f` grows by with a block of `block` bytes from cell `lo` on and `records` new records (its free
+    /// slots taken first).
+    uint64_t growth(const DiskFile& f, int64_t lo, uint64_t block, size_t records) const {
+        const uint64_t end = f.end_at(lo), slots = f.free_slots.size();
+        return (end + block > f.kv_size ? end + block - f.kv_size : 0) +
+               (records > slots ? records - slots : 0) * slot_;
+    }
     /// Cells [lo, hi) from the device to the end of `f`, in blocks of whole `unit`s of cells (the last may be short);
-    /// `f.cells` is then hi.  `lo` a multiple of `unit`.
+    /// `f.cells` is then hi.  `lo` a multiple of `unit`, at most `f.cells` (else refused: the file would claim cells
+    /// it never held).
     bool put_cells(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes, const Copy& copy);
-    /// A copy in RAM of cells [0, held) to the end of `f`, as put_cells lays them out.
-    bool put_copy(DiskFile& f, int64_t held, int64_t unit, const Bytes& bytes, const Pack& pack);
-    /// The first `cells` cells of `f`'s blocks to the device, in order (each block up to where the next one starts).
+    /// Cells [lo, hi) of a copy in RAM to the end of `f`, as put_cells lays them out (`pack` reads them from the copy).
+    bool put_copy(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes, const Pack& pack);
+    /// The cells of a block from `lo` on: whole units whose layout fits a stage half (put_cells' and put_copy's
+    /// blocks; fewer where [lo, hi) holds fewer).
+    int64_t block_cells(int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes) const {
+        return std::min(hi - lo, step(lo, hi, unit, bytes));
+    }
+    /// The first `cells` cells of `f`'s blocks to the device, in order (each block up to where the next one starts);
+    /// more than `f.cells` refused.
     bool get_cells(const DiskFile& f, int64_t cells, const Copy& copy);
-    /// A record of `key` from its pieces (at most slot_bytes() in all), in a slot of `f`'s own; and back.
-    bool put_record(DiskFile& f, int64_t key, const std::vector<Piece>& pieces);
-    bool get_record(const DiskFile& f, int64_t key, const std::vector<Into>& pieces);
+    /// A record of `key`, the `n` bytes at `p` (slot_bytes() at most), in a slot of `f`'s own; and back.  `fits`: the
+    /// buffer has room for n rounded up to whole pages, so a page-aligned one is written or read as it is; else
+    /// through the stage.
+    bool put_record(DiskFile& f, int64_t key, const void* p, uint64_t n, bool fits = false);
+    bool get_record(const DiskFile& f, int64_t key, void* p, uint64_t n, bool fits = false);
 
 private:
-    /// Cells per block: whole units whose layout fits a stage half.
+    /// Cells per block: whole units whose layout fits a stage half (one block where [lo, hi) fits whole).
     int64_t step(int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes) const;
     bool append(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes,
                 const std::function<bool(int64_t lo, int64_t hi, uint8_t* host)>& fill);

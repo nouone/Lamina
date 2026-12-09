@@ -4,6 +4,7 @@
 
 #include "base64.hpp"
 #include "config.hpp"
+#include "lamina/platform/whole_file.hpp"
 #include "log.hpp"
 
 #include <algorithm>
@@ -326,12 +327,6 @@ fs::path make_temp_dir(const fs::path& parent, const std::string& prefix) {
 #endif
     }
     throw std::runtime_error("No usable temporary directory name found");
-}
-
-std::string read_file(const fs::path& p) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f) throw std::runtime_error("cannot read " + u8_str(p));
-    return std::string(std::istreambuf_iterator<char>(f), {});
 }
 
 /// the stored images' names: ^[0-9a-f]{32}\.png$ (re's $ also takes a last "\n")
@@ -863,7 +858,11 @@ std::pair<std::vector<std::string>, json> ImageGen::run(const Job& job, Cancel* 
         throw ImageJobFailed(what + "; the end of its log:\n" + tail);
     }
     std::vector<std::string> images;
-    for (const auto& p : outs) images.push_back(read_file(p));
+    for (const auto& p : outs) {
+        std::string png;
+        if (!lamina::platform::read_whole_file(p, png)) throw std::runtime_error("cannot read " + u8_str(p));
+        images.push_back(std::move(png));
+    }
     json figures = {{"seconds", round2(secs)},
                     {"steps", job.steps},
                     {"n", job.n},

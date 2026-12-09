@@ -3,10 +3,10 @@
 #include "lamina/kernels/cpu/expert_layout.hpp"
 
 #include "lamina/platform/cpu_arch.hpp"
+#include "swiglu.hpp"
 
 #include <algorithm>
 #include <chrono>
-#include <cmath>
 #if LAMINA_X86 && defined(_MSC_VER)
 #include <intrin.h>
 #elif LAMINA_X86
@@ -204,9 +204,9 @@ std::vector<uint64_t> interrupt_times() {
     }
     return t;
 }
-#endif
 
-constexpr double kBusy = 0.05;    // a processor over this share of a second in interrupts and DPCs takes them
+constexpr double kBusy = 0.05;   // a processor over this share of a second in interrupts and DPCs takes them
+#endif
 constexpr double kQuiet = 0.02;   // one below it may take a thread
 
 }   // namespace
@@ -261,7 +261,8 @@ std::string CorePlacement::tick(ExpertPool& pool) {
 #if defined(_WIN32)
     const auto now = std::chrono::steady_clock::now();
     const double s = std::chrono::duration<double>(now - at_).count();
-    if (!busy_.empty() && s < 1.0) return {};
+    // once a second after the first sample, a failed query too (it answers nothing: busy_ stays empty)
+    if (at_ != std::chrono::steady_clock::time_point{} && s < 1.0) return {};
     std::vector<uint64_t> cur = interrupt_times();
     // a first sample, or the engine idle since the last one (between requests): a new start, nothing to judge
     const bool fresh = busy_.empty() || s > 3.0 || cur.size() != busy_.size();
@@ -275,7 +276,8 @@ std::string CorePlacement::tick(ExpertPool& pool) {
     std::string moved;
     for (int t = -1; t < (int) workers_.size(); ++t) {   // the host, then the workers
         int& at = t < 0 ? host_ : workers_[(size_t) t];
-        if (at >= (int) hot_.size() || hot_[(size_t) at] < 2) continue;
+        // (-1: no processor known for the host, which HostPin leaves unpinned)
+        if (at < 0 || at >= (int) hot_.size() || hot_[(size_t) at] < 2) continue;
         const int to = quiet_processor(at, load);
         if (to < 0) continue;
         if (t < 0) pin_current_thread(to);
@@ -317,18 +319,25 @@ GROUP_AFFINITY group_affinity(int core) {
 #endif
 
 // MONITORX arms a monitor on `word`'s cache line; MWAITX then waits, in C1, until a store to that line, an interrupt
-// or `ticks` of the TSC (ECX bit 1: EBX is a timer).  Only where cpu_mwaitx_ok(), which arm64 never is.
+// or `ticks` of the TSC (ECX bit 1: EBX is a timer).  Only where cpu_mwaitx_ok(), which arm64 never is.  MSVC takes
+// the intrinsics; GCC and clang, clang-cl too (_MSC_VER, but its intrinsics want a non-const pointer and a function of
+// their target), the instructions' bytes.
 #if LAMINA_X86
+#if defined(_MSC_VER) && !defined(__clang__)
+#define LAMINA_WAIT_INTRINSICS 1
+#else
+#define LAMINA_WAIT_INTRINSICS 0
+#endif
 inline uint64_t tsc() { return __rdtsc(); }
 inline void monitorx(const void* word) {
-#if defined(_MSC_VER)
+#if LAMINA_WAIT_INTRINSICS
     _mm_monitorx(word, 0, 0);
 #else
     __asm__ volatile(".byte 0x0f, 0x01, 0xfa" : : "a"(word), "c"(0u), "d"(0u));
 #endif
 }
 inline void mwaitx(uint32_t ticks) {
-#if defined(_MSC_VER)
+#if LAMINA_WAIT_INTRINSICS
     _mm_mwaitx(2, 0, ticks);
 #else
     __asm__ volatile(".byte 0x0f, 0x01, 0xfb" : : "a"(0u), "b"(ticks), "c"(2u));
@@ -338,14 +347,14 @@ inline void mwaitx(uint32_t ticks) {
 // 0) until a store to the line, an interrupt, the TSC reaching `deadline` or the OS's limit (IA32_UMWAIT_CONTROL).
 // Only where cpu_waitpkg_ok().
 inline void umonitor(const void* word) {
-#if defined(_MSC_VER)
+#if LAMINA_WAIT_INTRINSICS
     _umonitor(const_cast<void*>(word));
 #else
     __asm__ volatile(".byte 0xf3, 0x0f, 0xae, 0xf0" : : "a"(word));   // umonitor %rax
 #endif
 }
 inline void umwait(uint64_t deadline) {
-#if defined(_MSC_VER)
+#if LAMINA_WAIT_INTRINSICS
     (void) _umwait(1, deadline);
 #else
     __asm__ volatile(".byte 0xf2, 0x0f, 0xae, 0xf1"   // umwait %ecx, the deadline in edx:eax
@@ -374,6 +383,11 @@ void pin_this_thread(int core) {
     CPU_SET(core, &set);
     pthread_setaffinity_np(pthread_self(), sizeof set, &set);
 #endif
+}
+
+// every job a group its parts' arrays hold, checked on the host before a worker reads one
+void check_jobs(const ExpertJobMulti* jobs, int n) {
+    for (int e = 0; e < n; ++e) check_group(jobs[e].nt, "a pool job");
 }
 
 }   // namespace
@@ -417,24 +431,22 @@ void restore_thread_affinity(const ThreadAffinity& previous) {
 #endif
 }
 
-ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, std::vector<int> cores)
-    : host_works_(host_works), wait_(cpu_mwaitx_ok()    ? ParkWait::Mwaitx
-                                     : cpu_waitpkg_ok() ? ParkWait::Umwait
-                                                        : ParkWait::Spin) {
+ExpertPool::ExpertPool(int n_workers, std::vector<int> cores)
+    : wait_(cpu_mwaitx_ok()    ? ParkWait::Mwaitx
+            : cpu_waitpkg_ok() ? ParkWait::Umwait
+                               : ParkWait::Spin) {
     if (cores.empty()) cores = CorePlacement(false).workers();
     n_ = n_workers > 0 ? n_workers : (int) cores.size();
     if (n_ < 1) n_ = 1;
     state_.store(kClosed | (uint64_t) n_, std::memory_order_relaxed);   // epoch 0, closed, everyone parked
-    scratch_.resize((size_t) n_);
-    split_.resize((size_t) kMaxSplit);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fstate_.reset(new FusedState[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
-        const int core = pin ? (i < (int) cores.size() ? cores[(size_t) i] : -1) : -1;
-        threads_.emplace_back([this, i, core] {
+        const int core = i < (int) cores.size() ? cores[(size_t) i] : -1;
+        threads_.emplace_back([this, core] {
             pin_this_thread(core);
-            worker(i);
+            worker();
         });
     }
 }
@@ -460,7 +472,7 @@ ExpertPool::~ExpertPool() {
     for (auto& t : threads_) t.join();
 }
 
-void ExpertPool::worker(int id) {
+void ExpertPool::worker() {
     uint32_t seen = 0;   // the last epoch this worker joined
     for (;;) {
         // Park: wait for an open phase this worker has not joined.  `cpu_relax` (PAUSE) rather than a bare spin
@@ -505,9 +517,9 @@ void ExpertPool::worker(int id) {
         }
         seen = (uint32_t) (s >> 32);
 
-        // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more.
-        // Every job is the same size (all experts are 1,382,400 bytes), so there is nothing to schedule.
-        drain(id, scratch_[(size_t) id]);
+        // Drain: one claim per iteration, so a slow worker takes fewer tasks and a fast one takes more.
+        // A phase's tasks are row ranges of about the same size, so there is nothing to schedule.
+        drain();
         state_.fetch_add(1, std::memory_order_release);   // parked again
     }
 }
@@ -529,29 +541,11 @@ void ExpertPool::close_phase() {
         cpu_relax();
 }
 
-void ExpertPool::drain(int id, ExpertScratch& scratch) {
-    (void) id;
-#if !LAMINA_X86
-    (void) scratch;
-#endif
+void ExpertPool::drain() {
     for (;;) {
         const uint32_t i = head_.fetch_add(1, std::memory_order_relaxed);
         if (i >= (uint32_t) njobs_) break;
-#if LAMINA_X86   // the Q2_0 pack's whole experts and rows (run, run_split): expert.cpp's kernels, x86-64 only
-        if (mode_ == 0) {
-            const ExpertJob& j = jobs_[i];
-            s2_expert_vnni_q(j.blob, *j.act, j.out, scratch);
-        } else if (mode_ == 1) {
-            const int e = (int) i / parts_a_, part = (int) i % parts_a_;
-            const int r0 = FF * part / parts_a_, r1 = FF * (part + 1) / parts_a_;
-            s2_expert_gu_rows(jobs_[e].blob, *jobs_[e].act, split_[(size_t) e].ff, r0, r1);
-        } else if (mode_ == 2) {
-            const int e = (int) i / parts_b_, part = (int) i % parts_b_;
-            const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
-            s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
-        } else
-#endif
-            if (mode_ == 7) {
+        if (mode_ == 7) {
             // the fused native layer (run_fused_native): every expert's gate/up parts, then every expert's down
             // parts, claimed in that order; a down part waits (spins) for its expert's h, which the thread that
             // finishes the expert's last gate/up part quantizes.  Every gate/up part is claimed before any down
@@ -569,7 +563,7 @@ void ExpertPool::drain(int id, ExpertScratch& scratch) {
                 while (fstate_[(size_t) e].ready.load(std::memory_order_acquire) == 0) cpu_relax();
                 native_down_part(e, he * part / fb_, he * (part + 1) / fb_);
             }
-        } else if (mode_ >= 5) {
+        } else {
             // native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
             // FF / H, or Qwen3.6's smaller expert)
             const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
@@ -591,36 +585,15 @@ void ExpertPool::run_phase(int mode, int n_tasks, void (*first)(void*), void* ct
     njobs_ = n_tasks;
     head_.store(0, std::memory_order_relaxed);
     done_.store(0, std::memory_order_relaxed);
+    // The host claims through the same `head_` as the workers (pool.hpp: the constructor), so a thread that arrives
+    // late simply claims nothing; `done_` stays the completion signal, a release from whichever thread ran a task,
+    // since the outputs are read after the phase.
     open_phase();
     if (first != nullptr) first(ctx);
-    if (host_works_) drain(-1, host_scratch_);
+    drain();
     while (done_.load(std::memory_order_acquire) != (uint32_t) n_tasks) cpu_relax();
+    // Closed, not only done: see pool.hpp's phase protocol.
     close_phase();
-}
-
-void ExpertPool::run_split(ExpertJob* jobs, int n) {
-#if !LAMINA_X86
-    (void) jobs;
-    (void) n;
-    std::abort();   // the Q2_0 pack's kernels (expert.cpp) are x86-64 only: nothing on arm64 makes these jobs
-#else
-    if (n <= 0) return;
-    if (n > kMaxSplit || n_ == 1) {
-        run(jobs, n);
-        return;
-    }
-    const auto t0 = std::chrono::steady_clock::now();
-    jobs_ = jobs;
-    const int threads = n_ + (host_works_ ? 1 : 0);
-    // about three tasks per thread in each phase, so the tail is short
-    parts_a_ = std::max(1, (3 * threads + n - 1) / n);
-    parts_b_ = parts_a_;
-    run_phase(1, n * parts_a_);
-    for (int e = 0; e < n; ++e) act_quant_q8_1(split_[(size_t) e].ff, FF, split_[(size_t) e].a2);
-    run_phase(2, n * parts_b_);
-    mode_ = 0;
-    ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-#endif
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*),
@@ -629,23 +602,19 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         if (first != nullptr) first(ctx);
         return;
     }
+    check_jobs(jobs, n);
     const auto t0 = std::chrono::steady_clock::now();
     // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = std::min(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
         nfmt_ = &f;
-        const int threads = n_ + (host_works_ ? 1 : 0);
-        mtasks_ = 3 * threads;
+        mtasks_ = 3 * threads();
         mrows_ = (int64_t) nb * f.n_ff;
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_, b0 == 0 ? first : nullptr, ctx);
         const auto b = std::chrono::steady_clock::now();
-        for (int e = 0; e < nb; ++e)
-            for (int t = 0; t < mjobs_[e].nt; ++t)
-                if (q2_native_kernels(f.d_type))
-                    act_quant_any(split_multi_[(size_t) e].ff[t], (int) f.n_ff, split_multi_[(size_t) e].a2[t]);
-                else native_quant_h(f, split_multi_[(size_t) e].ff[t], split_multi_[(size_t) e].hq[t]);
+        for (int e = 0; e < nb; ++e) native_quant_part(e);
         const auto c = std::chrono::steady_clock::now();
         mrows_ = (int64_t) nb * f.n_embd;
         run_phase(6, mtasks_);
@@ -655,26 +624,28 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         ms_multi_down += std::chrono::duration<double, std::milli>(d - c).count();
     }
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
-    mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 void ExpertPool::native_gu_part(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (q2_native_kernels(nfmt_->gu_type) && nfmt_->act == 0) {
-        // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
-        thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
+    if (q2_native_kernels(nfmt_->gu_type, nfmt_->n_embd) && nfmt_->act == 0 && mjobs_[e].act[0] != nullptr) {
+        // a native Q2_0 pack whose jobs carry the Q2_0 kernels' activations (expert_source's): gate and up rows on
+        // the Q2_0 kernels, the gate rows into the expert's intermediate and the up rows beside them, as wide as
+        // native_fmt lets a layer be, then SwiGLU.  Jobs with the native activations alone (MissJobs': the qwen35
+        // path, Hy4-flash) take ggml-cpu's dot below.
+        thread_local float ubuf[MAXT][kNativeFF];
         float* gp[MAXT];
         float* up[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) {
-            gp[t] = gbuf[t];
+            gp[t] = sb.ff[t];
             up[t] = ubuf[t];
         }
-        const int nbk = (int) (nfmt_->n_embd / 64);
+        const int nbk = (int) (nfmt_->n_embd / QK);
         q2_rows_any(mjobs_[e].blob, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, gp, r0, r1);
         q2_rows_any(mjobs_[e].blob + nfmt_->up_off, nfmt_->gu_row, nbk, mjobs_[e].act, mjobs_[e].nt, up, r0, r1);
         for (int t = 0; t < mjobs_[e].nt; ++t)
-            for (int r = r0; r < r1; ++r) sb.ff[t][r] = (gbuf[t][r] / (1.f + std::exp(-gbuf[t][r]))) * ubuf[t][r];
+            for (int r = r0; r < r1; ++r) sb.ff[t][r] = swiglu(sb.ff[t][r], ubuf[t][r]);
     } else {
         float* ff[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
@@ -684,18 +655,19 @@ void ExpertPool::native_gu_part(int e, int r0, int r1) {
 
 void ExpertPool::native_quant_part(int e) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
+    const bool q2 = q2_native_kernels(nfmt_->d_type, nfmt_->n_ff);
     for (int t = 0; t < mjobs_[e].nt; ++t)
-        if (q2_native_kernels(nfmt_->d_type)) act_quant_any(sb.ff[t], (int) nfmt_->n_ff, sb.a2[t]);
+        if (q2) act_quant_any(sb.ff[t], (int) nfmt_->n_ff, sb.a2[t]);
         else native_quant_h(*nfmt_, sb.ff[t], sb.hq[t]);
 }
 
 void ExpertPool::native_down_part(int e, int r0, int r1) {
     SplitBufMulti& sb = split_multi_[(size_t) e];
-    if (q2_native_kernels(nfmt_->d_type)) {
-        // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
+    if (q2_native_kernels(nfmt_->d_type, nfmt_->n_ff)) {
+        // Q2_0 down (most IQ layers): Lamina's Q2_0 rows (q2_rows_any), ggml-cpu has only a scalar one on x86
         const ActQ* a2[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
-        q2_rows_any(mjobs_[e].blob + nfmt_->down_off, nfmt_->d_row, (int) (nfmt_->n_ff / 64), a2, mjobs_[e].nt,
+        q2_rows_any(mjobs_[e].blob + nfmt_->down_off, nfmt_->d_row, (int) (nfmt_->n_ff / QK), a2, mjobs_[e].nt,
                     mjobs_[e].out, r0, r1);
     } else {
         const void* hq[MAXT];
@@ -709,13 +681,13 @@ void ExpertPool::run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int 
         run_split_multi_native(f, jobs, n, first, ctx);
         return;
     }
+    check_jobs(jobs, n);
     const auto t0 = std::chrono::steady_clock::now();
     mjobs_ = jobs;
     nfmt_ = &f;
     fn_ = n;
-    const int threads = n_ + (host_works_ ? 1 : 0);
     // about three parts per thread over the layer's experts in each half, as the two-phase path cuts them
-    fa_ = std::max(1, (3 * threads + n - 1) / n);
+    fa_ = std::max(1, (3 * threads() + n - 1) / n);
     fb_ = fa_;
     for (int e = 0; e < n; ++e) {   // every worker is parked (the previous phase closed): published by open_phase
         fstate_[(size_t) e].gu_done.store(0, std::memory_order_relaxed);
@@ -724,67 +696,16 @@ void ExpertPool::run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int 
     run_phase(7, n * fa_ + n * fb_, first, ctx);
     ms_multi_fused += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     multi_bytes += (int64_t) n * (int64_t) f.bytes;
-    mode_ = 0;
     ms_drain_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
-void ExpertPool::run(ExpertJob* jobs, int n) {
-#if !LAMINA_X86
-    (void) jobs;
-    (void) n;
-    std::abort();   // the Q2_0 pack's kernel (expert.cpp) is x86-64 only: nothing on arm64 makes these jobs
-#else
-    if (n <= 0) return;
-    if (n_ == 1) {   // no workers: run inline, so a single-core machine still produces a token
-        for (int i = 0; i < n; ++i) s2_expert_vnni_q(jobs[i].blob, *jobs[i].act, jobs[i].out, scratch_[0]);
-        return;
-    }
-    // The previous phase is closed, so no worker can be in the drain loop while the batch is written.
-    //
-    // THE PHASES ARE TIMED SEPARATELY.  They were one number, which cannot distinguish a pool that is slow at
-    // the WORK from one that is slow at the SYNCHRONISATION - and those need opposite fixes.
-    const auto t_b = std::chrono::steady_clock::now();
-    jobs_ = jobs;
-    njobs_ = n;
-    mode_ = 0;
-    head_.store(0, std::memory_order_relaxed);
-    done_.store(0, std::memory_order_relaxed);
-    open_phase();   // seq_cst: jobs_/njobs_ are visible to a worker that joins
-
-    // ---- **THE HOST DRAINS TOO, INSTEAD OF SPINNING ON `done_`.**
-    //
-    // The loop below used to be `while (done_ != n) _mm_pause();`.  The host is pinned to its own core - the
-    // one `CorePlacement` deliberately keeps the workers off - so for the whole drain that core was
-    // idle while five cores did six cores' worth of work.  Measured before the change: 33.7 GB/s against
-    // 5/6 x 44.14 = 36.8 for five workers and 44.14 for six.
-    //
-    // The host claims through the SAME `head_` counter, so this is not a second scheduler and nothing about
-    // the ordering changes: `head_` is a single `fetch_add`, every job is the same size, and a thread that
-    // arrives late simply claims nothing.  `done_` is still the completion signal and the host still waits for
-    // it - what changed is only that the host arrives at that wait having done a share of the work.
-    //
-    // The host's `done_.fetch_add` is a release for the same reason a worker's is: `j.out` is read by the
-    // device after `run()` returns, so the write must be published, not merely performed.
-    if (host_works_) {
-        for (;;) {
-            const uint32_t i = head_.fetch_add(1, std::memory_order_relaxed);
-            if (i >= (uint32_t) n) break;
-            const ExpertJob& j = jobs_[i];
-            s2_expert_vnni_q(j.blob, *j.act, j.out, host_scratch_);
-            done_.fetch_add(1, std::memory_order_release);
-        }
-    }
-
-    while (done_.load(std::memory_order_acquire) != (uint32_t) n) cpu_relax();
-    // And close the phase, so the next `run` starts from a known state.  See the header for why `done` alone
-    // is not enough.
-    const auto t_c = std::chrono::steady_clock::now();
-    close_phase();
-    const auto t_d = std::chrono::steady_clock::now();
-
-    ms_drain_ += std::chrono::duration<double, std::milli>(t_c - t_b).count();
-    ms_close_ += std::chrono::duration<double, std::milli>(t_d - t_c).count();
-#endif
+void ExpertPool::run_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*), void* ctx) {
+    static const bool fused = [] {
+        const char* v = std::getenv("LAMINA_POOL_FUSED");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (fused) run_fused_native(f, jobs, n, first, ctx);
+    else run_split_multi_native(f, jobs, n, first, ctx);
 }
 
 }   // namespace lamina::kernels::cpu

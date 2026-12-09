@@ -18,6 +18,8 @@
 #error "Lamina builds for x86-64 and arm64 CPUs"
 #endif
 
+#include <atomic>
+
 namespace lamina::platform {
 
 /// One wait of a spin loop: PAUSE on x86-64 (it yields the pipeline to the sibling hyperthread), YIELD on arm64.
@@ -40,6 +42,19 @@ inline void device_store_fence() {
     __dmb(0x2);   // OSHST
 #else
     __asm__ __volatile__("dmb oshst" ::: "memory");
+#endif
+}
+
+/// Orders the loads before it ahead of the loads after it for what a device writes to host memory (the data behind a
+/// flag a GPU raised, read once the flag is seen): the compiler's alone on x86-64, whose loads keep their order, DMB
+/// OSHLD on arm64 (Linux's dma_rmb).
+inline void device_load_fence() {
+#if LAMINA_X86
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#elif defined(_MSC_VER)
+    __dmb(0x1);   // OSHLD
+#else
+    __asm__ __volatile__("dmb oshld" ::: "memory");
 #endif
 }
 

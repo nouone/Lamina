@@ -13,13 +13,12 @@ published quantizer in gguf-py (it dequantizes only), so each block combines san
 (written at the layout's scale offsets, see SCALE_OFFSETS below) with seeded index/sub-scale bytes - the
 dequantized reference covers real codebook values either way, which is what the parity compares.
 
-Dependencies: python3 and numpy, plus the repository's VENDORED gguf-py (third_party/llama.cpp/gguf-py -
-no pip install; it is put on sys.path relative to this file).  Q2_0 is this repository's own format
-(GGML type 42, which gguf-py does not carry): its codec comes from tools/gguf_writer.py.
+Dependencies: python3 and numpy, plus llama.cpp's gguf-py (third_party/gguf-py, tools/_paths.py - no pip
+install).  Q2_0 (GGML type 42) is quantized and dequantized by tools/gguf_writer.py's codec, the repository's own.
 
 The kernel ids in the .bin headers are the repo's i-quant dispatch table (iq_kernels.cu is_iq /
-iq_row_bytes) and match the vendored gguf-py's enum ids one for one - the layout table below is the
-same GGML_QUANT_SIZES both sides compile in.
+iq_row_bytes) and match gguf-py's enum ids one for one - the layout table below is the same
+GGML_QUANT_SIZES both sides compile in.
 """
 from __future__ import annotations
 
@@ -31,18 +30,17 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "third_party" / "llama.cpp" / "gguf-py"))
 sys.path.insert(0, str(ROOT / "tools"))
+from _paths import add_gguf_py  # noqa: E402
+add_gguf_py()
 
 try:
     import gguf
     from gguf.quants import dequantize as gguf_dequantize
     from gguf_writer import dequantize_q2_0, quantize_q2_0
-except ImportError as e:  # a missing numpy or vendored gguf-py must be explicit, not a traceback
+except ImportError as e:  # a missing numpy or gguf-py must be explicit, not a traceback
     sys.stderr.write(f"iq_fixture: missing dependency: {e}\n"
-                     "numpy and the repository's vendored gguf-py (third_party/llama.cpp/gguf-py) are "
-                     "required.  The vendored copy comes with the build's llama.cpp download (its first "
-                     "configure, build.bat or build.sh, unpacks the pinned commit there).\n")
+                     "numpy (requirements.txt) and gguf-py (third_party/gguf-py, or $LAMINA_GGUF_PY) are required.\n")
     sys.exit(3)
 
 QT = gguf.GGMLQuantizationType
@@ -90,7 +88,7 @@ def build(name: str, rows: int, cols: int, seed: int):
     kernel_type = KERNEL_IDS[name]
     n = rows * cols
     rng = np.random.RandomState((seed, hash(name) & 0xFFFF) if False else (seed, KERNEL_IDS[name]))
-    if name == "Q2_0":                                 # the repository's own codec, gguf-py has no type 42
+    if name == "Q2_0":                                 # the repository's own codec (gguf_writer.py)
         w = rng.standard_normal(n).astype(np.float32)
         raw = np.frombuffer(quantize_q2_0(w), dtype=np.uint8)
         ref = dequantize_q2_0(raw.tobytes()).astype(np.float32)

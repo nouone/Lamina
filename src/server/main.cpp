@@ -31,9 +31,12 @@
 #include "vision.hpp"
 
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/peer_link.hpp"
+#include "lamina/platform/env.hpp"
 #include "lamina/platform/notice.hpp"
+#include "lamina/platform/whole_file.hpp"
 #include "lamina/program/engine.hpp"
 #include "lamina/program/serve_io.hpp"
 
@@ -294,10 +297,10 @@ void settle_vision_gpu(json& cfg, std::vector<GpuInfo>& gpus, const std::string&
     const bool lend_asked = truthy(jget(v, "lend"));
     if (named) {
         const std::string spec(strip(dev.is_string() ? dev.get<std::string>() : py_dumps(dev)));
-        if (std::all_of(spec.begin(), spec.end(), ::isdigit)) {
+        if (const std::optional<int> k = lamina::core::card_number(spec)) {
             if (gpus.empty()) gpus = nvidia_gpus();
             for (const GpuInfo& g : gpus)
-                if (g.index == std::stoi(spec) && !g.uuid.empty()) cfg["vision"]["cuda_device"] = g.uuid;
+                if (g.index == *k && !g.uuid.empty()) cfg["vision"]["cuda_device"] = g.uuid;
         }
         if (lend_asked) lend_no = no_lending(cfg, arch, gpus);
         return;
@@ -1199,9 +1202,9 @@ void settings_view(Service& svc, const json& cfg, const json& preset_base, const
     sp.replace_extension("");
     svc.opt.shared_path = u8_str(sp) + ".shared-settings.json";
     try {
-        std::ifstream f(u8_path(svc.opt.shared_path), std::ios::binary);
+        std::string text;
         json saved;
-        if (f && py_loads(std::string(std::istreambuf_iterator<char>(f), {}), saved)) {
+        if (lamina::platform::read_whole_file(u8_path(svc.opt.shared_path), text) && py_loads(text, saved)) {
             const json shared = svc.set_shared(saved, false);
             if (!shared.empty()) log_line("other apps use the Chat settings: " + items(shared));
         }
@@ -1328,11 +1331,10 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
     }
     stop_all();
     if (!so.ready_path.empty()) {   // only this instance's own record
-        std::ifstream f(u8_path(so.ready_path), std::ios::binary);
+        std::string text;
         json rec;
-        if (f && py_loads(std::string(std::istreambuf_iterator<char>(f), {}), rec) &&
+        if (lamina::platform::read_whole_file(u8_path(so.ready_path), text) && py_loads(text, rec) &&
             jstr(rec, "instance_id") == svc.instance_id && jget(rec, "pid") == self_pid()) {
-            f.close();
             std::error_code ec;
             std::filesystem::remove(u8_path(so.ready_path), ec);
         }
@@ -1518,12 +1520,12 @@ int run(int argc, char** argv) {
     }
     if (const std::string file = jstr(cfg, "chat_template_file"); !file.empty()) {   // in place of the GGUF's
         const std::filesystem::path path = u8_path(config_path(cfg, file));
-        std::ifstream f(path, std::ios::binary);
-        if (!f) {
+        std::string text;
+        if (!lamina::platform::read_whole_file(path, text)) {
             log_err("config \"chat_template_file\": cannot read " + u8_str(path));
             return 1;
         }
-        tok->set_chat_template(std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()));
+        tok->set_chat_template(text);
         log_line("chat template: " + u8_str(path));
     }
     auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->form);
@@ -1555,13 +1557,7 @@ int main(int argc, char** argv) {
     // the GPUs numbered as nvidia-smi numbers them (the configs' cards, --gpu, the image encoder's), before any CUDA
     // call in this process: the engine runs in it, and an image encoder on a GPU starts CUDA before the engine would
     // set the order (CUDA's own, fastest first, then held for both)
-    if (std::getenv("CUDA_DEVICE_ORDER") == nullptr) {
-#ifdef _WIN32
-        _putenv_s("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
-#else
-        setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID", 0);
-#endif
-    }
+    lamina::platform::set_env("CUDA_DEVICE_ORDER", "PCI_BUS_ID", false);
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
 #endif

@@ -1,11 +1,12 @@
 #include "json.hpp"
 
-#include "jinja/value.h"   // py_float_repr
-#include "unicode.hpp"     // code point classes (str.isprintable)
+#include "unicode.hpp"   // code point classes (str.isprintable)
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <random>
 #include <sstream>
 
@@ -18,6 +19,45 @@
 
 namespace lamina {
 namespace {
+
+// A float as Python's repr writes it (the shortest digits that read back the same; fixed notation from 1e-4 to below
+// 1e16, with ".0" when whole, else 1e-05 / 1.5e+16), as json.dumps writes it too (`dumps`: NaN and Infinity as it
+// spells them)
+std::string py_float_repr(double v, bool dumps = false) {
+    if (std::isnan(v)) return dumps ? "NaN" : "nan";
+    if (std::isinf(v)) return v < 0 ? (dumps ? "-Infinity" : "-inf") : (dumps ? "Infinity" : "inf");
+    char buf[64];
+    const auto r = std::to_chars(buf, buf + sizeof buf, v, std::chars_format::scientific);
+    std::string s(buf, r.ptr);   // -?d[.ddd]e[+-]XX, the shortest round trip
+    std::string sign;
+    if (!s.empty() && s[0] == '-') {
+        sign = "-";
+        s.erase(0, 1);
+    }
+    const size_t e = s.find('e');
+    std::string digits = s.substr(0, e);
+    digits.erase(std::remove(digits.begin(), digits.end(), '.'), digits.end());
+    const int exp10 = std::atoi(s.c_str() + e + 1);
+    const int decpt = exp10 + 1;   // where the point goes, counted from the first digit
+    std::string out;
+    if (decpt > -4 && decpt <= 16) {
+        if (decpt <= 0) {
+            out = "0." + std::string((size_t) -decpt, '0') + digits;
+        } else if ((size_t) decpt >= digits.size()) {
+            out = digits + std::string((size_t) decpt - digits.size(), '0') + ".0";
+        } else {
+            out = digits.substr(0, (size_t) decpt) + "." + digits.substr((size_t) decpt);
+        }
+    } else {
+        out = digits.substr(0, 1);
+        if (digits.size() > 1) out += "." + digits.substr(1);
+        const int x = decpt - 1;
+        char eb[16];
+        std::snprintf(eb, sizeof eb, "e%c%02d", x < 0 ? '-' : '+', x < 0 ? -x : x);
+        out += eb;
+    }
+    return sign + out;
+}
 
 void dump_string(std::string& out, std::string_view s, bool ensure_ascii) {
     out += '"';
@@ -68,7 +108,7 @@ void dump(std::string& out, const json& v, bool ensure_ascii, bool compact, int 
         case json::value_t::boolean: out += v.get<bool>() ? "true" : "false"; return;
         case json::value_t::number_integer: out += std::to_string(v.get<int64_t>()); return;
         case json::value_t::number_unsigned: out += std::to_string(v.get<uint64_t>()); return;
-        case json::value_t::number_float: out += jinja::py_float_repr(v.get<double>(), true); return;
+        case json::value_t::number_float: out += py_float_repr(v.get<double>(), true); return;
         case json::value_t::string: dump_string(out, v.get_ref<const std::string&>(), ensure_ascii); return;
         case json::value_t::array: {
             if (v.empty()) {
@@ -167,7 +207,7 @@ bool py_loads(std::string_view text, json& out, std::string* err) {
     }
 }
 
-std::string py_repr(double v) { return jinja::py_float_repr(v); }
+std::string py_repr(double v) { return py_float_repr(v); }
 
 double py_round(double x, int n) {
     if (!std::isfinite(x)) return x;

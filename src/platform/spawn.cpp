@@ -95,6 +95,8 @@ std::string self_program() {
     return narrow(buf);
 }
 
+unsigned long self_process_id() { return (unsigned long) GetCurrentProcessId(); }
+
 int run_capture(const std::string& program, const std::vector<std::string>& args, double timeout_s, std::string& out,
                 std::string& why) {
     out.clear();
@@ -167,6 +169,8 @@ std::string self_program() {
     const std::filesystem::path p = std::filesystem::read_symlink("/proc/self/exe", ec);
     return ec ? std::string() : p.string();
 }
+
+unsigned long self_process_id() { return (unsigned long) ::getpid(); }
 
 int run_capture(const std::string& program, const std::vector<std::string>& args, double timeout_s, std::string& out,
                 std::string& why) {

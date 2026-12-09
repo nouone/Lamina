@@ -315,9 +315,11 @@ int main(int argc, char** argv) {
     }
     int bad = 0, cases = 0;
     for (const Fmt& f : kFmts) {
+        // 6144 -> 5120: 320 CTAs of the 1-tile kernel, which a card of 70 SMs runs held (native_mma.cu's held_pays);
+        // the last: a head's class
         const std::pair<Act*, int> shapes[] = {{&a2560, 10240}, {&a2560, 6144}, {&a6144, 2560}, {&a2560, 12288},
                                                {&a2560, 2050},  {&a2560, 4097}, {&a2560, 8192}, {&a2560, 512},
-                                               {&a2560, 640},   {&a2560, 65541}};   // the last: a head's class
+                                               {&a2560, 640},   {&a6144, 5120}, {&a2560, 65541}};
         for (const auto& sh : shapes) {
             bad += check_shape(f, *sh.first, sh.second);
             ++cases;

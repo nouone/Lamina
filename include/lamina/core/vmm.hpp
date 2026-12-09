@@ -19,12 +19,14 @@ using VmmChunk = unsigned long long;
 /// cards through host memory).  LAMINA_P2P_VMM=0 (an A/B): the card alone, as before.
 void vmm_peer(int owner, int reader, bool on);
 
-/// The device current at the first call supports it and the entry points resolved.
+/// The current device supports it (each card asked once) and the driver's entry points resolved, the first call's
+/// card supporting it too.
 bool vmm_available();
-/// The chunk size (0 when not available): that device's (the cards of one PC have had one size).
+/// The chunk size (0 when not available): the first call's card's (the cards of one PC have had one size).
 uint64_t vmm_granularity();
-/// A new physical chunk on the current device (0: out of memory), and its release.
-VmmChunk vmm_chunk_new();
+/// A new physical chunk on card `device` (-1: the current one; 0: out of memory), and its release (none once a fault
+/// lost the contexts: the process's end frees them).
+VmmChunk vmm_chunk_new(int device = -1);
 void vmm_chunk_free(VmmChunk h);
 
 class VmmRange {
@@ -34,8 +36,9 @@ public:
     VmmRange(const VmmRange&) = delete;
     VmmRange& operator=(const VmmRange&) = delete;
 
-    /// Reserves `bytes` (rounded up to whole chunks) of addresses, nothing mapped.  A range is the device's that is
-    /// current when it is reserved: its chunks are mapped, unmapped and released with that device current.
+    /// Reserves `bytes` (rounded up to whole chunks) of addresses, nothing mapped.  A range is the card's that is
+    /// current when it is reserved: its chunks are made on that card and opened to it (and to its readers, vmm_peer)
+    /// whichever card is current when they are mapped.
     bool reserve(uint64_t bytes);
     /// Unmaps and frees every chunk, then the addresses.
     void release();
@@ -117,7 +120,7 @@ template <class Take> bool VmmRange::map_range(int64_t lo, int64_t hi, Take take
             continue;
         }
         VmmChunk h = take();
-        if (h == 0) h = vmm_chunk_new();
+        if (h == 0) h = vmm_chunk_new(dev_);
         if (h == 0 || !map_one(i, h)) {
             if (h != 0) vmm_chunk_free(h);
             if (run >= 0) commit_run(run, i);

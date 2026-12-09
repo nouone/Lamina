@@ -8,11 +8,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <string_view>
 
 namespace lamina::core {
 
@@ -47,24 +49,38 @@ bool parse_control_vectors(const std::string& list, bool scaled, std::vector<Con
     }
 }
 
+namespace {
+constexpr std::string_view kDirection = "direction.";
+
+// the layer a tensor named "direction.<l>" is for, -1 for another name (or a layer below 1)
+long direction_layer(const std::string& name) {
+    if (name.rfind(kDirection, 0) != 0 || name.size() == kDirection.size() ||
+        !std::isdigit((unsigned char) name[kDirection.size()]))
+        return -1;
+    char* end = nullptr;
+    const long l = std::strtol(name.c_str() + kDirection.size(), &end, 10);
+    return *end == '\0' && l >= 1 ? l : -1;
+}
+}   // namespace
+
 std::string control_vector_problem(const lamina::GgufFile& gguf, int64_t n_embd) {
     int found = 0;
     for (const lamina::TensorInfo& t : gguf.tensors()) {
-        long l = -1;
-        char* end = nullptr;
-        if (t.name.rfind("direction.", 0) == 0 && t.name[10] >= '0' && t.name[10] <= '9')
-            l = std::strtol(t.name.c_str() + 10, &end, 10);
-        if (l < 1 || end == nullptr || *end != '\0')
-            return t.name + " is not a direction.<layer> tensor of a layer from 1 on";
+        if (direction_layer(t.name) < 0) return t.name + " is not a direction.<layer> tensor of a layer from 1 on";
         if (t.type != GgmlType::F32 || t.n_dims() != 1 || t.shape[0] != (uint64_t) n_embd)
             return t.name + " must be " + std::to_string((long long) n_embd) + " F32 values (the model's n_embd)";
-        const uint64_t bytes = (uint64_t) n_embd * 4;
-        if (t.offset > gguf.file_size() || gguf.data_start() + t.offset + bytes > gguf.file_size())
-            return t.name + " lies past the end of the file";
+        if (!gguf.in_bounds(t)) return t.name + " lies past the end of the file";
         ++found;
     }
     if (found == 0) return "no direction.<layer> tensors (not a control vector)";
     return {};
+}
+
+int control_vector_shape(const lamina::GgufFile& gguf, std::string& why) {
+    const std::vector<lamina::TensorInfo>& ts = gguf.tensors();
+    const int s = ts.empty() || ts.front().n_dims() != 1 ? -1 : shape_of_width((int64_t) ts.front().shape[0]);
+    why = control_vector_problem(gguf, kCompiledShapes[s < 0 ? kShapeFlashNext : s].n_embd);
+    return why.empty() ? s : -1;
 }
 
 bool control_vector_tables(const ControlVectorSpec& spec, int64_t n_layers, int64_t n_embd, ControlVectorTables& out,
@@ -89,7 +105,7 @@ bool control_vector_tables(const ControlVectorSpec& spec, int64_t n_layers, int6
                 return false;
             }
             for (const lamina::TensorInfo& t : gguf.tensors()) {
-                const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
+                const long l = direction_layer(t.name);   // (the check above held every name to it)
                 const uint64_t bytes = (uint64_t) n_embd * 4;
                 if (l >= n_layers) continue;   // past the model's layers: llama.cpp ignores it too
                 std::vector<float> v((size_t) n_embd);
@@ -145,10 +161,6 @@ bool control_vector_tables(const ControlVectorSpec& spec, int64_t n_layers, int6
     return true;
 }
 
-ControlVector::~ControlVector() {
-    if (dev_ != nullptr) cudaFree(dev_);
-}
-
 bool ControlVector::load(const ControlVectorSpec& spec, const ModelGeometry& g, WeightTable& table, std::string& err) {
     if (!lamina::kernels::cvec_supported(g.n_embd)) {
         err = "control vector: no kernel for n_embd " + std::to_string((long long) g.n_embd);
@@ -156,18 +168,16 @@ bool ControlVector::load(const ControlVectorSpec& spec, const ModelGeometry& g, 
     }
     if (!control_vector_tables(spec, g.n_layers, g.n_embd, t_, err)) return false;
     const size_t bytes = t_.rows.size() * sizeof(float);
-    if (cudaMalloc(&dev_, bytes) != cudaSuccess ||
-        cudaMemcpy(dev_, t_.rows.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+    if (!dev_.alloc(bytes) || cudaMemcpy(dev_, t_.rows.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "control vector: cannot place its " + std::to_string(bytes) + " bytes on the GPU";
         return false;
     }
     for (size_t i = 0; i < t_.layers.size(); ++i) {
         WeightRef r;
-        r.data = (const float*) dev_ + i * (size_t) (2 * g.n_embd);
+        r.data = dev_.as<const float>() + i * (size_t) (2 * g.n_embd);
         r.bytes = (uint64_t) (2 * g.n_embd) * sizeof(float);
         r.ne0 = g.n_embd;
         r.ne1 = 2;
-        r.elements = 2 * g.n_embd;
         r.kind = WeightKind::F32;
         table.put("blk." + std::to_string((long long) t_.layers[i]) + ".cvec", r);
     }

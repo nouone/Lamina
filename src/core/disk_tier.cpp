@@ -111,7 +111,7 @@ int64_t DiskTier::step(int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes)
 }
 
 uint64_t DiskTier::size_of(int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes) const {
-    if (lo >= hi) return 0;
+    if (lo >= hi || unit <= 0) return 0;   // (put_cells refuses such a unit)
     const int64_t n = step(lo, hi, unit, bytes);
     uint64_t total = 0;
     for (int64_t c0 = lo; c0 < hi; c0 += n) total += spill_align_up(bytes(c0, std::min(c0 + n, hi)));
@@ -120,11 +120,13 @@ uint64_t DiskTier::size_of(int64_t lo, int64_t hi, int64_t unit, const Bytes& by
 
 bool DiskTier::append(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes,
                       const std::function<bool(int64_t lo, int64_t hi, uint8_t* host)>& fill) {
+    // cells from where the file holds its sequence or before (no gap the file would claim), on the unit's grid
+    if (unit <= 0 || lo < 0 || hi < lo || lo % unit != 0 || lo > f.cells)
+        return failed("cells [" + std::to_string(lo) + ", " + std::to_string(hi) + ") in units of " +
+                      std::to_string(unit) + " cannot follow a file of " + std::to_string(f.cells));
     // the blocks from `lo` on hold cells the sequence has rewritten since: the new ones go in their place
-    while (!f.blocks.empty() && f.blocks.back().lo >= lo) {
-        f.kv_end = f.blocks.back().off;
-        f.blocks.pop_back();
-    }
+    f.kv_end = f.end_at(lo);
+    while (!f.blocks.empty() && f.blocks.back().lo >= lo) f.blocks.pop_back();
     f.cells = std::min(f.cells, lo);
     if (lo >= hi) {
         f.cells = std::max(f.cells, hi);
@@ -165,14 +167,16 @@ bool DiskTier::put_cells(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, cons
                   [&](int64_t c0, int64_t c1, uint8_t* host) { return copy(c0, c1, c1, host, true); });
 }
 
-bool DiskTier::put_copy(DiskFile& f, int64_t held, int64_t unit, const Bytes& bytes, const Pack& pack) {
-    return append(f, 0, held, unit, bytes, [&](int64_t c0, int64_t c1, uint8_t* host) {
+bool DiskTier::put_copy(DiskFile& f, int64_t lo, int64_t hi, int64_t unit, const Bytes& bytes, const Pack& pack) {
+    return append(f, lo, hi, unit, bytes, [&](int64_t c0, int64_t c1, uint8_t* host) {
         pack(c0, c1, host);
         return true;
     });
 }
 
 bool DiskTier::get_cells(const DiskFile& f, int64_t cells, const Copy& copy) {
+    if (cells < 0 || cells > f.cells)
+        return failed(std::to_string(cells) + " cells asked of a file of " + std::to_string(f.cells));
     size_t n = 0;
     while (n < f.blocks.size() && f.blocks[n].lo < cells) ++n;
     if (n == 0) return true;
@@ -200,36 +204,23 @@ bool DiskTier::get_cells(const DiskFile& f, int64_t cells, const Copy& copy) {
     return true;
 }
 
-bool DiskTier::put_record(DiskFile& f, int64_t key, const std::vector<Piece>& pieces) {
-    uint64_t total = 0;
-    for (const Piece& p : pieces) total += p.n;
-    if (total > slot_) return failed("a record of " + std::to_string(total) + " bytes is past its slot");
+bool DiskTier::put_record(DiskFile& f, int64_t key, const void* p, uint64_t n, bool fits) {
+    if (n > slot_) return failed("a record of " + std::to_string(n) + " bytes is past its slot");
     const bool reuse = !f.free_slots.empty();
     const uint32_t s = reuse ? f.free_slots.back() : f.n_slots;
-    const uint64_t at = (uint64_t) s * slot_, len = spill_align_up(total);
+    const uint64_t at = (uint64_t) s * slot_, len = spill_align_up(n);
     lamina::platform::SpillFile file;
     std::string err;
     if (!file.open(f.ck_path, true, err)) return failed(err);
+    const uint8_t* const b = static_cast<const uint8_t*>(p);
     bool ok = true;
-    if (pieces.size() == 1 && pieces[0].fits && (uintptr_t) pieces[0].p % kSpillAlign == 0) {
-        ok = file.write(at, pieces[0].p, len, err);   // (a buffer of whole pages: as it is)
-    } else {                                          // through the stage, a half at a time
-        size_t pi = 0;
-        uint64_t in_piece = 0;
+    if (fits && (uintptr_t) p % kSpillAlign == 0) {
+        ok = file.write(at, p, len, err);   // (a buffer of whole pages: as it is)
+    } else {                                // through the stage, a half at a time
         for (uint64_t w0 = 0; ok && w0 < len; w0 += half_) {
-            const uint64_t w = std::min(half_, len - w0);
-            uint64_t got = 0;
-            while (got < w && pi < pieces.size()) {
-                const uint64_t k = std::min(w - got, pieces[pi].n - in_piece);
-                std::memcpy(stage_[0] + got, static_cast<const uint8_t*>(pieces[pi].p) + in_piece, (size_t) k);
-                got += k;
-                in_piece += k;
-                if (in_piece == pieces[pi].n) {
-                    ++pi;
-                    in_piece = 0;
-                }
-            }
-            if (got < w) std::memset(stage_[0] + got, 0, (size_t) (w - got));
+            const uint64_t w = std::min(half_, len - w0), k = std::min(w, n - w0);
+            std::memcpy(stage_[0], b + w0, (size_t) k);
+            std::memset(stage_[0] + k, 0, (size_t) (w - k));
             ok = file.write(at + w0, stage_[0], w, err);
         }
     }
@@ -240,35 +231,22 @@ bool DiskTier::put_record(DiskFile& f, int64_t key, const std::vector<Piece>& pi
     return true;
 }
 
-bool DiskTier::get_record(const DiskFile& f, int64_t key, const std::vector<Into>& pieces) {
+bool DiskTier::get_record(const DiskFile& f, int64_t key, void* p, uint64_t n, bool fits) {
     const uint32_t* s = f.slot(key);
     if (s == nullptr) return failed("no record " + std::to_string(key) + " in its file");
-    uint64_t total = 0;
-    for (const Into& p : pieces) total += p.n;
-    const uint64_t at = (uint64_t) *s * slot_, len = spill_align_up(total);
+    const uint64_t at = (uint64_t) *s * slot_, len = spill_align_up(n);
     lamina::platform::SpillFile file;
     std::string err;
     if (!file.open(f.ck_path, false, err)) return failed(err);
+    uint8_t* const b = static_cast<uint8_t*>(p);
     bool ok = true;
-    if (pieces.size() == 1 && pieces[0].fits && (uintptr_t) pieces[0].p % kSpillAlign == 0) {
-        ok = file.read(at, pieces[0].p, len, err);
+    if (fits && (uintptr_t) p % kSpillAlign == 0) {
+        ok = file.read(at, p, len, err);
     } else {
-        size_t pi = 0;
-        uint64_t in_piece = 0;
         for (uint64_t w0 = 0; ok && w0 < len; w0 += half_) {
             const uint64_t w = std::min(half_, len - w0);
             ok = file.read(at + w0, stage_[0], w, err);
-            uint64_t put = 0;
-            while (ok && put < w && pi < pieces.size()) {
-                const uint64_t k = std::min(w - put, pieces[pi].n - in_piece);
-                std::memcpy(static_cast<uint8_t*>(pieces[pi].p) + in_piece, stage_[0] + put, (size_t) k);
-                put += k;
-                in_piece += k;
-                if (in_piece == pieces[pi].n) {
-                    ++pi;
-                    in_piece = 0;
-                }
-            }
+            if (ok) std::memcpy(b + w0, stage_[0], (size_t) std::min(w, n - w0));
         }
     }
     return ok || failed(err);

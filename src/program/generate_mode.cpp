@@ -201,6 +201,11 @@ int GenerateMode::decode() {
     mem_mark("the verifier and the drafter's binding");
     ver.set_host_rows(!o.window_hashes.empty());
     eng.hook_verifier(ver);
+    // every window's graph and the draft layer's, captured before the decode's clock runs
+    if (!ver.capture_all(err) || (use_mtp && !mtp.capture_all(err))) {
+        std::fprintf(stderr, "lamina: %s\n", err.c_str());
+        return 1;
+    }
     const int64_t pcie0 = drive.d.pcie_experts;
     if (rv.prefill_chunk > 0 && n_prompt > 1) add_prompt_usage(drive.d.usage, prefill.routed(), g.n_expert);
     const int W = o.max_window();
@@ -397,9 +402,9 @@ int GenerateMode::decode() {
         serve_print("  (top-N experts' share of %.0f routed entries)\n", total);
     }
     if (rounds > 0 && drive.d.pcie_num > 0)
-        serve_print("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
+        serve_print("%-24s %.2f distinct experts per layer read over PCIe (share %d/%d of the misses)\n",
                     "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
-                    drive.d.pcie_num);
+                    drive.d.pcie_num, lamina::core::kPcieShareOne);
     (void) pool_ms0;
     if (use_mtp && rounds > 0)
         serve_print("%-24s %.3f ms/round drafting (%lld rounds), %.0f MiB of VRAM\n", "mtp",
@@ -442,29 +447,22 @@ void GenerateMode::report() {
         serve_print("%-24s %.3f ms/token over %lld layers (%.0f positions, %lld dispatches)\n", "  the CPU expert pool",
                     pool_positions > 0.0 ? drive.cpu_ms / pool_positions : 0.0, (long long) g.n_layers, pool_positions,
                     (long long) drive.calls);
-        // **AND WHERE INSIDE `run()` IT WENT.**  They were one number, which cannot tell a pool that is slow at
-        // the WORK from one that is slow at the SYNCHRONISATION - opposite fixes: the drain, or the barrier that
-        // closes the phase.
-        if (pool_positions > 0.0) {
-            double dr = 0, cl = 0;
-            pool.phase_ms(dr, cl);
-            const double per = pool_positions;
-            serve_print("%-24s   drain %.3f  close %.3f  ms/token\n", "  pool phases", dr / per, cl / per);
-        }
+        // and the pool's own share of it: its phases and the host's work between them
+        if (pool_positions > 0.0)
+            serve_print("%-24s   drain %.3f  ms/token\n", "  pool phases", pool.drain_ms() / pool_positions);
         serve_print("%-24s %lld blobs read\n", "  expert blobs", (long long) srcp->reads());
         // ---- **THE DISPATCH MEASUREMENT: h, ON THE ENGINE'S OWN ROUTING.**  No offline trace, no corpus
-        // question, no k-fold - these are the ids the router actually produced on this run.  Reported as
-        // hits/lookups so it can be read directly as the h the cache would deliver, and alongside `refused`
-        // so a full cache is visible rather than silently capping the rate.
+        // question, no k-fold - these are the ids the router actually produced on this run: the routed entries a
+        // GPU's VRAM held (the main GPU's cache, the tiers'), of all of them (a DONE's hits and lookups).
         if (rv.expert_cache > 0) {
-            const int64_t look = drive.d.cache_hits + drive.d.cache_refused;
-            serve_print("%-24s %lld of %lld = %.4f\n", "  expert-cache hits", (long long) drive.d.cache_hits,
-                        (long long) look, look > 0 ? (double) drive.d.cache_hits / (double) look : 0.0);
+            const int64_t hits = drive.d.vram_entries(), look = drive.d.routed_entries();
+            serve_print("%-24s %lld of %lld = %.4f\n", "  expert-cache hits", (long long) hits, (long long) look,
+                        look > 0 ? (double) hits / (double) look : 0.0);
         }
     }
 
-    check_stack_limit(rv.main_gpu, rv.main_gpu);
-    for (const int d : rv.tier_gpus) check_stack_limit(d, rv.main_gpu);
+    check_stack_limit(rv.main_gpu);
+    for (const int d : rv.tier_gpus) check_stack_limit(d);
 }
 
 }   // namespace lamina::program

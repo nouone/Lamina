@@ -7,11 +7,17 @@
 //   2. a long conversation whose chain holds them: its checkpoints from before the request give theirs up, the ones
 //      the request took itself (a split prompt's stages may still be writing them) do not, and the states stay;
 //   3. between requests (SequenceCache::spare): two pinned buffers ready for the next run, pinned anew while the cache
-//      may pin more, then given up by a parked conversation's checkpoints, and prepare() takes a pinned one where the
-//      free list's last is pageable;
+//      may pin more, then given up by a parked conversation's checkpoints, and prepare() takes a pinned one where a
+//      pageable one is idle too; a buffer past the pinned ones and spare() leave another call's CUDA error as it was
+//      (no allocation of theirs failed);
 //   4. an engine that cuts its live state a few cells back without a checkpoint (SequenceCache::free_rewind): a
 //      prompt that leaves the live conversation within them continues there through state_rewind, one that leaves
-//      it further back from its checkpoint.
+//      it further back from its checkpoint;
+//   5. the parked copies' kv_drop: clear() tells the engine of each one, the cache's end of none (the engine ends
+//      with it);
+//   6. a buffer whose checkpoint the engine lost inside a run (copies into it may still be queued): the next prepare()
+//      gives it back once the engine's copies have ended (kv_settle), and one with nothing to give back settles
+//      nothing.
 // Needs a CUDA device for the pinned buffers (exit 77 without one).
 #include "lamina/core/prompt_cache.hpp"
 
@@ -42,7 +48,10 @@ class Fake : public SequenceCache {
 public:
     explicit Fake(int chain_cap) : SequenceCache(chain_cap, kBytes, 1ull << 30, 0, 0), state(kBytes), kv(kCells * 8) {}
     std::vector<uint8_t> state, kv;
-    int64_t rewound = -1;   // the last state_rewind's position
+    int64_t rewound = -1;     // the last state_rewind's position
+    int* drops = nullptr;     // kv_drop's calls, counted where it points (it outlives the cache)
+    void* queued = nullptr;   // a buffer the stand-in still copies into, until kv_settle
+    int settles = 0;
     void fill(uint8_t v) { std::fill(state.begin(), state.end(), v); }
     // a run's checkpoint: the state into a prepared buffer, as the prompt path copies it in
     void filled(void* host) { std::memcpy(host, state.data(), kBytes); }
@@ -67,7 +76,13 @@ protected:
         else std::memcpy(kv.data(), host, (size_t) cells * 8);
         return true;
     }
-    void kv_settle() override {}
+    void kv_settle() override {
+        queued = nullptr;
+        ++settles;
+    }
+    void kv_drop(const uint8_t*) override {
+        if (drops != nullptr) ++*drops;
+    }
 };
 
 bool pinned(const void* p) {
@@ -202,8 +217,11 @@ int main() {
         c.checkpoint(400, h3);
         c.fill(0xB2);
         c.set(400, b.data() + 400, 400);
-        c.checkpoint(800);   // (copied now, into a pageable buffer: no more may be pinned)
+        (void) cudaSetDevice(-1);   // another call's error, pending
+        c.checkpoint(800);          // (copied now, into a pageable buffer: no more may be pinned)
         c.spare();
+        check(cudaGetLastError() == cudaErrorInvalidDevice,
+              "a pageable buffer and spare() past the pinned ones leave another call's error pending");
         std::vector<int64_t> b2 = tokens(100000, 400);
         const std::vector<int64_t> tail = tokens(800000, 300);
         b2.insert(b2.end(), tail.begin(), tail.end());
@@ -211,8 +229,7 @@ int main() {
         void* e = c.prepare();
         void* m = c.prepare_more();
         check(pinned(e) && pinned(m) && e != m,
-              "the run's buffers: the two A's checkpoints gave up between the requests (the free list's last is "
-              "pageable)");
+              "the run's buffers: the two A's checkpoints gave up between the requests (a pageable one idle too)");
         check(all(c.state, 0xB1), "... B's state from its checkpoint");
         std::vector<int64_t> a2 = tokens(1, 1000);
         const std::vector<int64_t> more = tokens(500000, 300);
@@ -248,6 +265,50 @@ int main() {
         check(c.begin(far, none) == 1000 && c.rewound == 1995,
               "one that leaves it 20 cells before its end continues from the checkpoint at 1,000");
         check(all(c.state, 0xD1), "... with the state saved there");
+    }
+    // 5. the parked copies' kv_drop
+    {
+        int drops = 0;
+        {
+            Fake c(2);
+            c.drops = &drops;
+            auto talk = [&](int64_t first) {   // a conversation of 1,000 cells, a checkpoint at its end
+                const std::vector<int64_t> t = tokens(first, 1000);
+                c.begin(t, none);
+                c.set(0, t.data(), 1000);
+                c.checkpoint(1000);
+            };
+            talk(1);
+            talk(100000);
+            talk(200000);
+            check(c.SequenceCache::state().parked == 2 && drops == 0, "two conversations parked");
+            c.clear();
+            check(drops == 2, "clear(): kv_drop for each parked copy");
+            talk(300000);
+            talk(400000);
+            check(c.SequenceCache::state().parked == 1, "one parked again");
+            drops = 0;
+        }
+        check(drops == 0, "the cache's end: no kv_drop (its engine ends with it)");
+    }
+    // 6. a lost checkpoint's buffer
+    {
+        Fake c(2);
+        const std::vector<int64_t> a = tokens(1, 1200);
+        check(c.begin(a, none) == 0, "the conversation starts empty");
+        const int settled = c.settles;
+        void* e = c.prepare();
+        void* m = c.prepare_more();
+        check(e != nullptr && m != nullptr && c.settles == settled,
+              "a prepare() with nothing to give back settles nothing");
+        c.queued = m;   // the run loses the checkpoint m was for, a part of its copies still queued
+        c.fill(0xF1);
+        c.filled(e);
+        c.set(0, a.data(), 400);
+        c.checkpoint(400, e);
+        c.prepare();
+        check(c.queued == nullptr && c.settles == settled + 1,
+              "the next prepare() gives m back once the engine's copies have ended");
     }
     std::printf(g_fail ? "FAILED: %d\n" : "all ok\n", g_fail);
     return g_fail ? 1 : 0;

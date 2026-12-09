@@ -96,7 +96,7 @@ struct Layer {
     Mat ffn_gate, ffn_up, ffn_down;       // the dense FFN of a qwen35 layer (no router, no experts)
     K::NativeExpertLayout L;
     uint8_t* blobs = nullptr;   // n_expert blobs, `stride` bytes apart (L.bytes rounded up to whole blocks of every
-    size_t stride = 0;          // part's type, so MMQ can step over them by blocks), then kMmqTail zero bytes
+    size_t stride = 0;          // part's type, so MMQ can step over them by blocks), then kWeightPad zero bytes
                                 // (hybrid mode: n_slots slots, see place_experts)
     // the GGUF's expert tensors in the mapped file, until place_experts has built the blobs from them
     const uint8_t *src_g = nullptr, *src_u = nullptr, *src_d = nullptr;
@@ -106,6 +106,9 @@ struct Layer {
 };
 
 struct Model {
+    /// its weights on each GPU (the dense ones, the experts' blocks, the adapters' pairs) in one range: the first
+    /// member, the last to go
+    lamina::core::WeightArena weights;
     lamina::core::ModelGeometry g;
     bool moe = true;                           // qwen35moe: the routed and shared experts; qwen35: a dense FFN
     std::shared_ptr<lamina::GgufModel> file;   // mapped until the experts are placed (after the engine's buffers)
@@ -120,8 +123,9 @@ struct Model {
     Mat eh_proj;
     const float *mtp_enorm = nullptr, *mtp_hnorm = nullptr, *mtp_shnorm = nullptr;
     int64_t top_k = 8;
-    std::vector<int64_t> end_ids;   // the tokens an answer ends with (GgufFile::end_ids)
-    lamina::ChatTokens chat;        // the chat grammar's tokens: the checkpoints' turns, the pictures' pads
+    std::vector<int64_t> end_ids;       // the tokens an answer ends with (GgufFile::end_ids)
+    lamina::ChatTokens chat;            // the chat grammar's tokens: the checkpoints' turns, the pictures' pads
+    std::vector<int32_t> special_ids;   // the control and user-defined tokens, ascending (the draft head's tail)
     float eps = 1e-6f, rope_base = 1e7f;
     int n_rot = 64;
     std::vector<Layer> layers;
@@ -145,8 +149,6 @@ struct Model {
         return stage_dev.back();   // the MTP block (index n_layers)
     }
 };
-
-constexpr size_t kMmqTail = 4096;   // zeroed bytes after the last expert (MMQ reads a little past a matrix)
 
 /// --lora / --lora-scaled: a file and its scale at the start
 struct LoraSpec {

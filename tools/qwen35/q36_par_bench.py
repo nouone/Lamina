@@ -9,7 +9,7 @@ sent to the last answer (prompt reading included); tok/s = tokens produced / wal
 only, after the last admission."""
 from pathlib import Path
 import argparse, json, os, shlex, subprocess, sys, threading, time, urllib.request
-sys.path.insert(0, __file__.rsplit("/", 1)[0] if "/" in __file__ else ".")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from q36_harness import Eng, load_prompts
 
 ORDER = [0, 1, 2, 3, 5, 8, 0, 1]   # the prompts that run the full 128 tokens, repeated to fill 8 slots

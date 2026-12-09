@@ -49,7 +49,7 @@ public:
     PromptSplit(const PromptSplit&) = delete;
     PromptSplit& operator=(const PromptSplit&) = delete;
 
-    /// A stage after the main GPU's: the layers from `first` (a GDN or QSA layer past the PLE's, 2 .. n_layers - 1) to
+    /// A stage after the main GPU's: the layers from `first` (past the PLE block's: ple_layer + 1 .. n_layers - 1) to
     /// the next stage's first, the last stage's to the model's end, on `device` with its cache `cache` and residency
     /// `res` (n_layers x n_expert).  `offload`: a runner on another GPU for the experts its cache lacks (initialized by
     /// the caller with `device` as its caller's, bound before each prompt), or null: they stream to it over its own
@@ -69,6 +69,10 @@ public:
         uint64_t bytes = 0;
     };
 
+    /// Why `init` refuses `stages` for a model of geometry `g` ("": it takes them): one or two, in the layers' order,
+    /// each starting past the PLE block's layer (the main GPU's prompt path runs the block; a later stage's session
+    /// has no PLE state) and before the model's last.
+    static std::string stages_problem(const std::vector<Stage>& stages, const core::ModelGeometry& g);
     /// Once, with the main GPU current: `first` is the main GPU's prompt path (its session `ss`, weights `wt`), which
     /// runs the layers before the first of `stages` (one or two, in the layers' order); they stream what they stream
     /// from `src`.  `mtp`: the draft layer, whose prompt K/V the last stage computes (or null).
@@ -91,7 +95,6 @@ public:
     /// a run() call (`ran` says when it has decided).
     bool begin(const std::vector<Region>& regions, int64_t chunk, int64_t pos0, int64_t cells, bool checkpoints,
                std::string& err);
-    bool active() const;
     /// Before the first stage's run() with marks (Prefill::set_marks): the same positions and buffers.  Each stage
     /// saves its layers' state at one as it passes it: a mark inside its chunk as its prompt path's, one at its
     /// chunk's end after that chunk.  false: a stage's GPU has no VRAM for them (Prefill::reserve_marks): none taken.

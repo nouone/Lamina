@@ -28,16 +28,19 @@
 
 #include "lamina/artifact/dequant.hpp"
 #include "lamina/artifact/drafter.hpp"
+#include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
-#include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/kernels/bf16_bits.hpp"
+#include "lamina/kernels/cpu/miss_jobs.hpp"
+#include "lamina/kernels/cpu/native_expert.hpp"
+#include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fused_gdn.hpp"
 #include "lamina/kernels/gemm.hpp"
@@ -46,6 +49,7 @@
 #include "lamina/kernels/native_moe.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/platform/memory.hpp"
+#include "lamina/platform/units.hpp"
 #include "lamina/prefill/gemm.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 #include "lamina/program/head_sampler.hpp"
@@ -53,13 +57,6 @@
 #include "lamina/program/serve_io.hpp"
 #include "lamina/qwen35/engine.hpp"
 #include "lamina/spec/suffix_drafter.hpp"
-#if defined(LAMINA_Q36_CPU_POOL)
-#include "lamina/artifact/ggml_type.hpp"
-#include "lamina/kernels/cpu/miss_jobs.hpp"
-#include "lamina/kernels/cpu/native_expert.hpp"
-#include "lamina/kernels/cpu/pool.hpp"
-#include "lamina/platform/units.hpp"
-#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -101,7 +98,7 @@ using lamina::core::dmalloc;
 using lamina::core::dzero;
 using lamina::core::event_new;
 using lamina::core::Fatal;
-using lamina::core::graph_new;
+using lamina::core::graph_capture;
 using lamina::core::heap_new;
 using lamina::core::hmalloc;
 using lamina::core::soft;
@@ -149,21 +146,28 @@ struct Engine {
     float *pacc, *pm, *pl, *amv;
     int32_t* ami;
     int n_chunk = 0, att_rows = 0;   // the decode attention's partials: att_rows query rows x n_chunk chunks
-    std::vector<float*> conv, S;     // per layer: the CURRENT session's (select)
-    std::vector<__half*> kc, vc;     // per layer, FP16; the MTP block's K / V at index n_layers
+    // the prompt attention's parts (q36a::parts_for): the blocks the device runs at once, and the scratch of their
+    // outputs, a buffer the layer leaves free while its attention runs (the experts' rows, or the dense FFN's)
+    int fa_slots = 0;
+    float* fa_scratch = nullptr;
+    size_t fa_scratch_n = 0;       // floats
+    std::vector<float*> conv, S;   // per layer: the CURRENT session's (select)
+    std::vector<__half*> kc, vc;   // per layer, FP16; the MTP block's K / V at index n_layers
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
     lamina::program::HeadSampler sampler{kVerify};   // a sampled request's picks from the head's rows (the last
                                                      // stage's)
+    lamina::program::BiasRow logit_bias;             // a request's logit_bias (the last stage's)
     // the MTP block (when loaded)
     float *mtp_cat = nullptr, *hmtp = nullptr, *logits_m = nullptr;
     int32_t *tok_m = nullptr, *pos0_m = nullptr, *pick_m = nullptr;
-    // graphs: [0] the decode step, [T] a verify window of T rows, mtp1 the MTP draft step
+    // graphs: [0] the decode step, [T] a verify window of T rows, gm1 the MTP draft step (gm1w: its head over the whole
+    // vocabulary)
     // (the graphs hold the current session's state pointers as kernel arguments: one set per session, and one more for
     // the passes that apply an adapter, whose LoRA kernels read the rows' scales from the device)
     struct GSet {
-        cudaGraphExec_t g1 = nullptr, gv[kVerify + 1] = {}, gm1 = nullptr;
+        cudaGraphExec_t g1 = nullptr, gv[kVerify + 1] = {}, gm1 = nullptr, gm1w = nullptr;
     };
     std::vector<GSet> gsets;
     GSet& gs() { return gsets[(size_t) cur * 2 + (lora_live ? 1 : 0)]; }
@@ -210,6 +214,18 @@ struct Engine {
     // other; the stage before's ev_out: filled, this one's ev_free: copied into x (each recorded on its own GPU)
     float* x_in[2] = {nullptr, nullptr};
     cudaEvent_t ev_out[2] = {nullptr, nullptr}, ev_free[2] = {nullptr, nullptr};
+    // A prompt's first chunk runs on the stages before the slowest one alone; where that one comes later, the first
+    // chunks are small and grow, so it starts sooner and never waits: each chunk at most g times the one before (g: the
+    // slowest stage's time over the slowest's before it), in whole tiles, up to tmax, from the smallest chunk that
+    // grows by a tile (kRampFirst at least: a smaller first chunk was no faster).  ramp[i]: chunk i's rows (past its
+    // end, and when empty: tmax) - plan_ramp, from the stages' times of the warm-up's second chunk (ev_tb, ev_te:
+    // recorded while `timing`).
+    static constexpr int kRampTile = 128;   // the prompt GEMMs' widest tile
+    static constexpr int kRampFirst = 2 * kRampTile;
+    std::vector<int> ramp;   // stage 0's
+    cudaEvent_t ev_tb = nullptr, ev_te = nullptr;
+    bool timing = false;                            // stage 0's
+    void plan_ramp(const std::vector<float>& ms);   // from each stage's ms of one chunk, and its line on stderr
     // ---- the conversation cache's checkpoints: the state's image and the marks inside a chunk
     // The conversation cache's checkpoints leave through an image of the recurrent state on this stage's GPU (`snap`,
     // state_bytes_own: each GDN layer's conv history and state, then hlast): written as a chunk passes row snap_row
@@ -333,9 +349,7 @@ struct Engine {
         std::vector<int> slot_of, exp_in_slot;
         std::vector<double> score;   // routing counts, halved at each rebalance
         int32_t* slot_of_d = nullptr;
-#if defined(LAMINA_Q36_CPU_POOL)
         lamina::kernels::cpu::NativeFmt fmt;
-#endif
     };
     std::vector<Hy> hy;
     int hybrid_t = 32;
@@ -343,11 +357,9 @@ struct Engine {
     bool mtp_graph = true;      // the MTP draft step may be a graph (not when its layer is hybrid)
     /// state index li's layer runs hybrid (its experts not all in VRAM)
     bool lhy(size_t li) const;
-#if defined(LAMINA_Q36_CPU_POOL)
     std::unique_ptr<lamina::kernels::cpu::ExpertPool> pool;
     std::unique_ptr<lamina::kernels::cpu::HostPin> host_pin;   // the host loop on the core the pool's workers leave
     lamina::kernels::cpu::MissJobs miss;                       // the CPU pool's jobs a layer
-#endif
     float *h_h = nullptr, *cpu_out = nullptr, *cpu_out_d = nullptr;   // (the CPU's rows, mapped: their device view)
     int32_t *h_ids = nullptr, *h_miss = nullptr, *h_miss_d = nullptr, *h_cnt = nullptr;
     uint8_t* acts = nullptr;   // per token: its quantized activation (kNativeActBytes)
@@ -448,6 +460,9 @@ struct Engine {
     static bool il_pays(int type, int T);
     // ---- decode kernels of this engine (q36_kernels.cuh), each the old kernel's bits (tests/kernels/q36k_parity.cu)
     bool fast_k = std::getenv("LAMINA_Q36_OLD_KERNELS") == nullptr;
+    /// the compiled shape whose GDN the model's is (core::gdn_shape): a prompt chunk's recurrence runs chunkwise on its
+    /// kernel (prefill::gdn_scan); -1, a GDN of no compiled shape: column-split (k_gdn_seq_cols)
+    int gdn_sh = -1;
     // ---- the q8_1 images produced by the norm kernels themselves (fast_k, T <= kGemmT): xq_ready = the layer's input
     // h is already quantized in xq (k_moe_out_small of the layer before), xq_post = the MoE input h is (k_add_rms_q)
     bool xq_ready = false, xq_post = false;
@@ -539,11 +554,27 @@ struct Engine {
     /// logits [n][V] = W_out hn rows, and each row's greedy pick.
     void head_rows(const float* hn, int n, float* lg, int32_t* pk);
 
-    /// The draft head: the MTP block's pick over the first `draft_n` rows of the output matrix only (the lowest token
-    /// ids are the most frequent ones).  A draft only proposes: the verify window decides, so a token outside the
-    /// subset is a rejected draft and nothing else - the answer is the
-    /// plain greedy answer whatever draft_n is.  0 = the whole vocabulary.
+    /// The draft head: the MTP block's pick over a subset of the vocabulary - the first `draft_n` rows of the output
+    /// matrix (the lowest token ids are the most frequent ones) and the special tokens past them (the chat's turns,
+    /// thinking and tool-call tags, which an agent's answers write: dtail, their rows gathered) - while none of the
+    /// text's last kWideSpan tokens lies outside it; else (a text in another script: Korean holds about half its tokens
+    /// past 98,304), and with draft_n 0, over the whole vocabulary.  A draft only proposes: the verify window decides,
+    /// so a token outside the subset is a rejected draft and nothing else - the answer is the plain greedy answer
+    /// whatever the head drafts over.
     int draft_n = 0;
+    Mat dtail;                      // the special tokens' rows past draft_n (the last stage's; d null: none)
+    int32_t* dtail_ids = nullptr;   // their ids
+    static constexpr int kWideSpan = 32;
+    int since_out = kWideSpan;   // the text's tokens since the last one outside the subset (stage 0's)
+    bool draft_wide = false;     // this step's drafts over the whole vocabulary (the last stage's)
+    /// The subset's tail on the last stage: the model's special tokens past draft_n, their rows of the head gathered
+    void draft_tail();
+    /// Whether token t is in the draft head's subset
+    bool in_drafts(int32_t t) const;
+    /// Token t joins the text: the subset's window moves (stage 0)
+    void note_token(int32_t t) { since_out = in_drafts(t) ? std::min(since_out + 1, kWideSpan) : 0; }
+    /// A request's text, the window from its last tokens (stage 0)
+    void note_text(const std::vector<int32_t>& text);
     // --spec-min-p: a draft whose probability under the draft head (p_draft, from head_draft) is below this ends the
     // step's drafts before it (0: every step makes --drafts-per-step drafts)
     float draft_min_p = 0.f;
@@ -585,14 +616,7 @@ struct Engine {
             body();
             return;
         }
-        if (!gx) {
-            cudaGraph_t graph = nullptr;
-            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-            body();
-            CK(cudaStreamEndCapture(st, &graph));
-            gx = graph_new(graph);
-            CK(cudaGraphDestroy(graph));
-        }
+        if (!gx) gx = graph_capture(st, body);
         CK(cudaGraphLaunch(gx, st));
     }
 
@@ -617,9 +641,9 @@ struct Engine {
     /// token's logits stay in `logits` (its greedy pick in `pick`), hlast its normed hidden.  With the MTP block the
     /// prompt also runs through it (its K / V for every position: row q reads h_{q-1} and token q).  on_chunk(done)
     /// runs after every chunk; false ends the read there (a cancelled request): the tokens processed are returned.
-    /// `plan` (the conversation cache's): asked once for the chunk that starts at each token, it gives the chunk's rows
-    /// (tmax at most: a chunk ends where a checkpoint is taken from its callback) and the checkpoints inside it
-    /// (Chunk).
+    /// `plan` (the conversation cache's): asked once for the chunk that starts at each token, with the rows it may hold
+    /// (tmax at most, or the split's ramp), it gives the chunk's rows (a chunk ends where a checkpoint is taken from
+    /// its callback) and the checkpoints inside it (Chunk).
     struct Chunk {
         int T = 0;                 // its rows
         int snap = 0;              // > 0: the state after its first `snap` rows is a checkpoint ...
@@ -628,7 +652,8 @@ struct Engine {
         std::vector<Mark> marks;   // and those after it: rows ascending, 2 or more apart, under T; kMaxMarks at most
     };
     template <class F>
-    int64_t process(const int32_t* toks, int64_t n, F on_chunk_, const std::function<Chunk(int64_t)>* plan = nullptr) {
+    int64_t process(const int32_t* toks, int64_t n, F on_chunk_,
+                    const std::function<Chunk(int64_t, int)>* plan = nullptr) {
         return process_tokens(
             toks, n,
             [&](int64_t done) -> bool {   // a callback returning void never cancels
@@ -643,7 +668,7 @@ struct Engine {
     }
     /// process() past its callback's adapter: on_chunk(done) false ends the read
     int64_t process_tokens(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk,
-                           const std::function<Chunk(int64_t)>* plan);
+                           const std::function<Chunk(int64_t, int)>* plan);
 
     // ---- batch rows: one decode window for the next token of several sessions
     struct Row {
@@ -767,9 +792,12 @@ struct Engine {
     /// (the server's hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
     /// `look` (non-empty): prompt lookup's drafts, in the MTP chain's place (the block's first call still fills its
     /// cache, without its head); without the MTP block (mtp_d 0) the window of x and those drafts alone.
+    /// `follow` (generate mode's --spec-follow): the text's D + 1 tokens after x, the rows' picks in place of the
+    /// window's, so that the drafts are judged against one text whatever the settings.
     int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
                   const std::atomic<bool>* cancel = nullptr, const lamina::kernels::SamplerParams* sp = nullptr,
-                  const std::vector<int32_t>* hist = nullptr, const std::vector<int32_t>* look = nullptr);
+                  const std::vector<int32_t>* hist = nullptr, const std::vector<int32_t>* look = nullptr,
+                  const int32_t* follow = nullptr);
 
     /// The first prompt after load ran at about half speed (pp4096 rep 0: ~1770 tok/s against ~3290): the GPU's code
     /// objects and the decode graph are made on first use.  A throw-away prompt of one
@@ -782,6 +810,8 @@ struct Engine {
     /// The token after the state's last one by a request's chain `sp`, from the last stage's logits row 0: drawn at the
     /// position it takes, after `hist` (the text the state holds, its last token last); -1 for a non-finite row
     int sampled(const lamina::kernels::SamplerParams& sp, const std::vector<int32_t>& hist);
+    /// A request's logit_bias as the last stage's row (nullptr for none): false where its GPU refuses it (why in err)
+    bool bias_row(const std::vector<lamina::program::TokenBias>& bias, const float*& row, std::string& err);
     void host_logits(std::vector<float>& out);
 };
 

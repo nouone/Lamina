@@ -270,8 +270,8 @@ void run(const Case& c, cudaStream_t st) {
             c.scratch ? "" : " no scratch", form, worst, bad, touched, same ? "the same bits" : "DIFFER");
 }
 
-// gemm16_grouped: n problems of one N and K, their rows side by side in one buffer
-void run_grouped(int kind, const std::vector<int>& rows, int N, int K, cudaStream_t st) {
+// gemm16_grouped: n problems of one N and K in halves, their rows side by side in one buffer
+void run_grouped(const std::vector<int>& rows, int N, int K, cudaStream_t st) {
     ++g_cases;
     const int n = (int) rows.size();
     int total = 0;
@@ -279,12 +279,12 @@ void run_grouped(int kind, const std::vector<int>& rows, int N, int K, cudaStrea
     std::vector<float> xf((size_t) total * K), wf((size_t) n * N * K);
     std::vector<uint16_t> xb(xf.size()), wb(wf.size());
     for (size_t i = 0; i < xf.size(); ++i) {
-        xb[i] = kind == 1 ? bf16_bits(value((uint32_t) i * 3u + 17u)) : half_bits(value((uint32_t) i * 3u + 17u));
-        xf[i] = kind == 1 ? bf16_value(xb[i]) : half_value(xb[i]);
+        xb[i] = half_bits(value((uint32_t) i * 3u + 17u));
+        xf[i] = half_value(xb[i]);
     }
     for (size_t i = 0; i < wf.size(); ++i) {
-        wb[i] = kind == 1 ? bf16_bits(value((uint32_t) i * 5u + 29u)) : half_bits(value((uint32_t) i * 5u + 29u));
-        wf[i] = kind == 1 ? bf16_value(wb[i]) : half_value(wb[i]);
+        wb[i] = half_bits(value((uint32_t) i * 5u + 29u));
+        wf[i] = half_value(wb[i]);
     }
     cudaMemcpyAsync(g_dx, xb.data(), xb.size() * 2, cudaMemcpyHostToDevice, st);
     cudaMemcpyAsync(g_dw, wb.data(), wb.size() * 2, cudaMemcpyHostToDevice, st);
@@ -306,7 +306,7 @@ void run_grouped(int kind, const std::vector<int>& rows, int N, int K, cudaStrea
     std::vector<float> got[2];
     for (int rep = 0; rep < 2; ++rep) {
         cudaMemsetAsync(g_dy, 0xff, (size_t) total * N * 4, st);
-        lamina::kernels::gemm16_grouped(dpx, dpw, dpy, rows.data(), n, N, K, kind == 1, st);
+        lamina::kernels::gemm16_grouped(dpx, dpw, dpy, rows.data(), n, N, K, st);
         if (!ck(cudaStreamSynchronize(st), "a grouped product")) {
             ++g_fail;
             return;
@@ -341,8 +341,7 @@ void run_grouped(int kind, const std::vector<int>& rows, int N, int K, cudaStrea
         std::printf(
             "%s grouped %s, %d problems of %d rows in all, N=%d K=%d: worst |error| / sum of magnitudes %.2e, %zu "
             "outputs off, two runs %s\n",
-            ok ? "ok  " : "FAIL", kind == 1 ? "bf16" : "f16 ", n, total, N, K, worst, bad,
-            same ? "the same bits" : "DIFFER");
+            ok ? "ok  " : "FAIL", "f16 ", n, total, N, K, worst, bad, same ? "the same bits" : "DIFFER");
     cudaFree(dpx);
     cudaFree(dpw);
     cudaFree(dpy);
@@ -495,13 +494,11 @@ int main(int argc, char** argv) {
                 c.beta = 1.0f;
                 run(c, st);
             }
-    for (int kind = 0; kind < 2; ++kind) {
-        run_grouped(kind, {1, 37, 64, 0, 200, 65}, 96, 64, st);
-        run_grouped(kind, {300, 2, 129}, 320, 136, st);
-        std::vector<int> many(40);
-        for (int i = 0; i < 40; ++i) many[(size_t) i] = 1 + (i * 7) % 23;
-        run_grouped(kind, many, 130, 40, st);
-    }
+    run_grouped({1, 37, 64, 0, 200, 65}, 96, 64, st);
+    run_grouped({300, 2, 129}, 320, 136, st);
+    std::vector<int> many(40);
+    for (int i = 0; i < 40; ++i) many[(size_t) i] = 1 + (i * 7) % 23;
+    run_grouped(many, 130, 40, st);
     std::printf("gemm_parity: %d cases, %d failures\n", g_cases, g_fail);
     return g_fail ? 1 : 0;
 }

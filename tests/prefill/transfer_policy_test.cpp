@@ -31,15 +31,16 @@ int main() {
     check(TransferPolicy{1e300}.piece_bytes() == (64ull << 20), "piece upper bound");
     check(TransferPolicy{1e-100}.piece_bytes() == (256ull << 10), "piece lower bound");
     check(TransferPolicy{1e300}.area_cap(INT64_MAX, 5) == UINT64_MAX / 2, "area overflow bound");
+    const int64_t full = 2048;   // a sub-chunk's tokens
     TransferWindow window;
-    window.observe(10, 256);
-    window.observe(-1, 2048);
+    window.observe(10, 256, full);
+    window.observe(-1, full, full);
     check(!window.finish(), "short or invalid observations do not calibrate");
-    for (double ms : {8.0, 10.0, 12.0, 400.0}) window.observe(ms, 2048);
-    check(window.finish() && window.calibrated && window.us_per_token == 12000.0 / 2048,
+    for (double ms : {8.0, 10.0, 12.0, 400.0}) window.observe(ms, full, full);
+    check(window.finish() && window.calibrated && window.us_per_token == 12000.0 / full,
           "median rejects a cold-kernel outlier");
     const double frozen = window.us_per_token;
-    window.observe(1000, 2048);
+    window.observe(1000, full, full);
     check(!window.finish() && window.us_per_token == frozen, "calibration is fixed for the runner's lifetime");
     TransferWindow small;   // a card whose chunks were halved to 1,024 tokens: its whole chunks calibrate
     for (double ms : {5.0, 6.0, 7.0, 6.5}) small.observe(ms, 1024, 1024);

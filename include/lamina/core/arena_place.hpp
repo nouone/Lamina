@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <utility>
@@ -25,6 +26,13 @@ struct PlaceRates {
 /// second time
 PlaceRates time_places(size_t n, const std::function<const uint8_t*(size_t)>& addr,
                        const std::function<uint64_t(size_t)>& bytes);
+
+/// Trades the `bytes` at `a` and at `b` through `tmp` (room for `bytes`)
+inline void swap_blobs(uint8_t* a, uint8_t* b, size_t bytes, uint8_t* tmp) {
+    std::memcpy(tmp, a, bytes);
+    std::memcpy(a, b, bytes);
+    std::memcpy(b, tmp, bytes);
+}
 
 /// The swaps that give the fast places to the experts that deserve them: in each class of places (those one swap may
 /// trade), the places ordered by their experts' keys (each one's own: the lowest deserves most), the first as many as

@@ -108,6 +108,52 @@ struct Layout {
     uint64_t alignment = 32;
 };
 
+/// A model's dimensions as its GGUF metadata carries them (qwen35moe's and qwen4exp's keys)
+struct Dims {
+    uint64_t block_count, embd, heads, heads_kv, key_len, experts, used, ff, ff_sh, conv, state, groups, v_heads, inner,
+        interval, nextn, hc, hc_lr, idx_heads, idx_key;
+};
+// Qwen3.6-35B-A3B (unsloth/Qwen3.6-35B-A3B-MTP-GGUF, every quant) and Qwen3.8-Flash-Next, as their files say
+inline constexpr Dims kQwen36 = {41, 2048, 16, 2, 256, 256, 8, 512, 512, 4, 128, 16, 32, 4096, 4, 1, 0, 0, 0, 0};
+inline constexpr Dims kFlashNext = {48,  2560, 24, 2,    256, 512, 10, 640, 640, 4,
+                                    128, 16,   48, 6144, 4,   0,   4,  320, 4,   128};
+// a `nextn` the metadata does not carry (qwen35moe: no nextn_predict_layers key)
+inline constexpr uint64_t kNoKey = ~0ull;
+
+/// `arch`'s metadata of `d` and a vocabulary of `vocab` tokens
+inline std::vector<Kv> metadata(const char* arch, const Dims& d, uint64_t vocab) {
+    const std::string p = std::string(arch) + ".";
+    std::vector<Kv> kv = {str("general.architecture", arch),
+                          u32(p + "block_count", d.block_count),
+                          u32(p + "embedding_length", d.embd),
+                          u32(p + "attention.head_count", d.heads),
+                          u32(p + "attention.head_count_kv", d.heads_kv),
+                          u32(p + "attention.key_length", d.key_len),
+                          u32(p + "attention.value_length", d.key_len),
+                          u32(p + "expert_count", d.experts),
+                          u32(p + "expert_used_count", d.used),
+                          u32(p + "expert_feed_forward_length", d.ff),
+                          u32(p + "expert_shared_feed_forward_length", d.ff_sh),
+                          u32(p + "ssm.conv_kernel", d.conv),
+                          u32(p + "ssm.state_size", d.state),
+                          u32(p + "ssm.group_count", d.groups),
+                          u32(p + "ssm.time_step_rank", d.v_heads),
+                          u32(p + "ssm.inner_size", d.inner),
+                          u32(p + "full_attention_interval", d.interval)};
+    if (std::string(arch) == "qwen35moe") {
+        if (d.nextn != kNoKey) kv.push_back(u32(p + "nextn_predict_layers", d.nextn));
+    } else {
+        kv.push_back(u32(p + "hyper_connection.count", d.hc));
+        kv.push_back(u32(p + "hyper_connection.low_rank", d.hc_lr));
+        kv.push_back(u32(p + "attention.indexer.head_count", d.idx_heads));
+        kv.push_back(u32(p + "attention.indexer.key_length", d.idx_key));
+    }
+    std::vector<std::string> tokens;
+    for (uint64_t i = 0; i < vocab; ++i) tokens.push_back("t" + std::to_string(i));
+    kv.push_back(str_array("tokenizer.ggml.tokens", tokens));
+    return kv;
+}
+
 /// Writes `path`; `cut` bytes are dropped from the end (a truncated download).
 inline Written write(const std::filesystem::path& path, const std::vector<Kv>& kv, const std::vector<Tensor>& ts,
                      uint64_t cut = 0, const Layout& layout = {}) {
@@ -155,7 +201,8 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
         info.shape = t.shape.empty() ? std::vector<uint64_t>{1} : t.shape;   // no dimensions: a scalar, one value
         info.type = t.type;
         const uint64_t n = layout.sizes.empty() ? lamina::tensor_payload_bytes(info) : layout.sizes[i];
-        if (n == 0) throw std::runtime_error("fixture: " + t.name + " has no whole-block byte count");
+        const bool none = std::find(info.shape.begin(), info.shape.end(), 0) != info.shape.end();   // no values
+        if (n == 0 && !none) throw std::runtime_error("fixture: " + t.name + " has no whole-block byte count");
         const uint64_t off = layout.offsets.empty() ? at : layout.offsets[i];
         puts(t.name);
         put32((uint32_t) t.shape.size());

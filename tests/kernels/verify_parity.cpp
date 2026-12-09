@@ -10,12 +10,12 @@
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
 #include "lamina/kernels/cpu/native_expert.hpp"
-#include "lamina/kernels/elementwise.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fused_gr.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
+#include "lamina/kernels/mapped_copy.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_moe.hpp"
 #include "lamina/kernels/native_ple_postops.hpp"
@@ -24,7 +24,6 @@
 #include "lamina/kernels/native_rope.hpp"
 #include "lamina/kernels/native_router.hpp"
 #include "lamina/kernels/qsa_decode_attn.hpp"
-#include "lamina/kernels/s2_expert_grouped.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/kernels/shared_expert.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
@@ -73,6 +72,26 @@ float edgy(std::mt19937& rng) {
     return u(rng);
 }
 
+// the bytes in which n bytes at device addresses a and b differ
+size_t bytes_differ(const void* a, const void* b, size_t n) {
+    const std::vector<uint8_t> x = down(static_cast<const uint8_t*>(a), n), y = down(static_cast<const uint8_t*>(b), n);
+    size_t d = 0;
+    for (size_t i = 0; i < n; ++i) d += x[i] != y[i];
+    return d;
+}
+
+// a kernel's q8_1 rows of `cols` columns of n_in floats at x (xq, with 2+ columns its copy xil) against
+// native_quantize_q8_1(_il)'s of x (into rq, ril): the bytes that differ
+size_t q8_1_rows_differ(const float* x, int n_in, int cols, const void* xq, const void* xil, void* rq, void* ril,
+                        cudaStream_t s) {
+    if (cols >= 2) lamina::kernels::native_quantize_q8_1_il(x, rq, ril, n_in, cols, s);
+    else lamina::kernels::native_quantize_q8_1(x, rq, n_in, 1, s);
+    check(cudaStreamSynchronize(s), "q8_1 rows");
+    size_t d = bytes_differ(xq, rq, lamina::kernels::native_q8_1_bytes(n_in, cols));
+    if (cols >= 2) d += bytes_differ(xil, ril, lamina::kernels::native_q8_1_il_bytes(n_in, cols));
+    return d;
+}
+
 int bitwise_diff(const std::vector<float>& a, const std::vector<float>& b, const char* what) {
     int bad = 0;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -88,9 +107,9 @@ int bitwise_diff(const std::vector<float>& a, const std::vector<float>& b, const
     return bad;
 }
 
-// ---- the MoE combine: copy all rows + add the hits + one combine per token  vs  the GPU tiers' rows taken into VRAM
-// (fetch_listed_rows, whole or in each tier's part) and native_moe_gather_combine; from rep 2 on the shared rows gated
-// by shared_expert_gate_rows vs the gather-combine gating them
+// ---- the MoE combine: the GPU's hits added to their rows (on the host), all rows copied, one combine per token  vs
+// the GPU tiers' rows taken into VRAM (fetch_listed_rows, whole or in each tier's part) and native_moe_gather_combine;
+// from rep 2 on the shared rows gated by shared_expert_gate_rows vs the gather-combine gating them
 int test_gather_combine(std::mt19937& rng, cudaStream_t s) {
     const int64_t N = 2560, K = 10;
     int bad = 0;
@@ -138,7 +157,6 @@ int test_gather_combine(std::mt19937& rng, cudaStream_t s) {
                   *d_g = dev<float>(glog.size()), *d_glog = dev<float>(glog.size());
             int32_t *d_dst = dev<int32_t>(std::max<size_t>(1, dst.size()) + 64), *d_count = dev<int32_t>(3),
                     *d_list = dev<int32_t>((size_t) (4 + rows));
-            up(d_hit, hit);
             up(d_w, w);
             up(d_sh, shared);
             up(d_shg, shared);
@@ -165,10 +183,11 @@ int test_gather_combine(std::mt19937& rng, cudaStream_t s) {
                 h_list[3] = (int32_t) raw.size();
             }
 
-            // old: copy all rows, add the hits, combine per token
+            // old: the GPU's hits added to their zeroed rows, all rows copied, combined per token
+            for (int32_t r : dst)
+                for (int64_t i = r * N; i < (r + 1) * N; ++i) host_zeroed[(size_t) i] += hit[(size_t) i];
             std::memcpy(h_map, host_zeroed.data(), host.size() * sizeof(float));
             lamina::kernels::copy_from_mapped(d_parts, m_map, rows * N, s);
-            lamina::kernels::moe_hit_add(d_parts, d_hit, d_dst, d_count, rows, N, s);
             if (gated) lamina::kernels::shared_expert_gate_rows(d_shg, d_g, N, n_tok, s);
             for (int t = 0; t < n_tok; ++t)
                 lamina::kernels::native_moe_combine(d_parts + t * K * N, d_w + t * K, (gated ? d_shg : d_sh) + t * N,
@@ -221,7 +240,8 @@ int test_gather_combine(std::mt19937& rng, cudaStream_t s) {
 // resident ones as groups of their entries in routing order
 int test_hit_plan(std::mt19937& rng, cudaStream_t s) {
     const int NE = 512, K = 10, slots = 300;
-    const int64_t cap = 8 * K, ptr_off = ((4 + (cap + 1) + 2 * cap) + 1) & ~1ll, words = ptr_off + 2 * cap;
+    const lamina::kernels::PlanLayout at{8 * K};
+    const int64_t cap = at.cap, words = at.ptr2();
     std::vector<unsigned long long> slot_ptr(slots);
     for (int i = 0; i < slots; ++i) slot_ptr[(size_t) i] = 0x700000000ull + (unsigned long long) i * 1382400ull;
     unsigned long long* d_sp = dev<unsigned long long>(slots);
@@ -272,20 +292,19 @@ int test_hit_plan(std::mt19937& rng, cudaStream_t s) {
             up(d_ids, ids);
             up(d_res, res);
             check(cudaMemset(d_plan, 0xff, (size_t) words * 4), "memset");
-            lamina::kernels::verify_hit_plan(d_ids, n, K, d_res, NE, d_sp, d_plan, cap, ptr_off, s);
+            lamina::kernels::verify_hit_plan(d_ids, n, K, d_res, NE, d_sp, d_plan, cap, s);
             check(cudaStreamSynchronize(s), "hit plan");
             const std::vector<int32_t> pl = down(d_plan, (size_t) words);
             const int groups = (int) ptr.size(), entries = (int) dst.size();
             bool ok = pl[0] == groups && pl[1] == entries;
-            for (int q = 0; ok && q <= groups; ++q) ok = pl[(size_t) (4 + q)] == start[(size_t) q];
+            for (int q = 0; ok && q <= groups; ++q) ok = pl[(size_t) (at.start() + q)] == start[(size_t) q];
             for (int q = 0; ok && q < groups; ++q) {
                 unsigned long long p;
-                std::memcpy(&p, &pl[(size_t) (ptr_off + 2 * q)], 8);
+                std::memcpy(&p, &pl[(size_t) (at.ptr() + 2 * q)], 8);
                 ok = p == ptr[(size_t) q];
             }
             for (int q = 0; ok && q < entries; ++q)
-                ok = pl[(size_t) (4 + cap + 1 + q)] == dst[(size_t) q] &&
-                     pl[(size_t) (4 + 2 * cap + 1 + q)] == tok[(size_t) q];
+                ok = pl[(size_t) (at.dst() + q)] == dst[(size_t) q] && pl[(size_t) (at.tok() + q)] == tok[(size_t) q];
             if (!ok) {
                 std::fprintf(stderr, "hit_plan: n_tok %d rep %d: groups %d/%d entries %d/%d\n", n_tok, rep, pl[0],
                              groups, pl[1], entries);
@@ -381,7 +400,8 @@ int test_router_multi(std::mt19937& rng, cudaStream_t s) {
 // qwen35 path's native_router_topk (256 / 8), native_router_route_multi (another)
 int test_verify_router(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 512, int K = 10) {
     const int slots = 300;
-    const int64_t cap = 8 * K, ptr_off = ((4 + (cap + 1) + 2 * cap) + 1) & ~1ll, words = ptr_off + 4 * cap + 2;
+    const lamina::kernels::PlanLayout at{8 * K};
+    const int64_t cap = at.cap, words = at.words();
     std::vector<uint16_t> w((size_t) NE * N);
     std::normal_distribution<float> nd(0.0f, 0.05f);
     for (auto& v : w) {
@@ -440,7 +460,7 @@ int test_verify_router(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE =
             else lamina::kernels::native_router_route_multi(d_logits[0], d_ids[0], d_wts[0], NE, K, n_tok, s);
             lamina::kernels::doorbell_publish(d_x, d_ids[0], d_wts[0], (int64_t) n_tok * N, (int64_t) n_tok * K, m_x[0],
                                               m_ids[0], m_w[0], m_seq[0], s);
-            lamina::kernels::verify_hit_plan(d_ids[0], n_tok * K, K, d_res, NE, d_sp, d_plan[0], cap, ptr_off, s);
+            lamina::kernels::verify_hit_plan(d_ids[0], n_tok * K, K, d_res, NE, d_sp, d_plan[0], cap, s);
             lamina::kernels::VerifyRouterArgs a;
             a.x = d_x;
             a.w = d_w;
@@ -456,7 +476,6 @@ int test_verify_router(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE =
             a.slot_ptr = d_sp;
             a.plan = d_plan[1];
             a.cap = (int) cap;
-            a.ptr_off = (int) ptr_off;
             a.counter = d_counter;
             a.n_tok = n_tok;
             a.n_embd = N;
@@ -1026,7 +1045,7 @@ int test_norm_rope(std::mt19937& rng, cudaStream_t s) {
     return bad;
 }
 
-// ---- the int8 KV append: kv_append_q8_step per token  vs  kv_append_q8_steps
+// ---- the int8 KV append: kv_append_q8_steps a token a launch  vs  all of them in one
 int test_kv_append(std::mt19937& rng, cudaStream_t s) {
     const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_real_shapes();
     const int cells = 4096, pages = cells / (int) sh.page_size, per_tok = (int) (sh.n_head_kv * sh.head_dim);
@@ -1059,9 +1078,9 @@ int test_kv_append(std::mt19937& rng, cudaStream_t s) {
                 check(cudaMemset(sc[p][kv], 0, scales * 2), "memset");
             }
         for (int t = 0; t < n_tok; ++t)
-            lamina::kernels::kv_append_q8_step(q[0][0], q[0][1], sc[0][0], sc[0][1], d_table,
-                                               d_steps + t * lamina::kernels::kStepCount, d_k + (size_t) t * per_tok,
-                                               d_v + (size_t) t * per_tok, sh, s);
+            lamina::kernels::kv_append_q8_steps(q[0][0], q[0][1], sc[0][0], sc[0][1], d_table,
+                                                d_steps + t * lamina::kernels::kStepCount, 0,
+                                                d_k + (size_t) t * per_tok, d_v + (size_t) t * per_tok, 1, sh, s);
         lamina::kernels::kv_append_q8_steps(q[1][0], q[1][1], sc[1][0], sc[1][1], d_table, d_steps,
                                             lamina::kernels::kStepCount, d_k, d_v, n_tok, sh, s);
         check(cudaStreamSynchronize(s), "kv append");
@@ -1256,19 +1275,16 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
                 up(d_raw, raw);
                 up(d_pos, pos);
                 float* bufs[2][3];
-                int32_t* bp[2];
                 for (int p = 0; p < 2; ++p) {
                     bufs[p][0] = dev<float>(tail.size());
                     bufs[p][1] = dev<float>(dead.size());
                     bufs[p][2] = dev<float>(pooled.size());
-                    bp[p] = dev<int32_t>(1);
                     up(bufs[p][0], tail);
                     up(bufs[p][1], dead);
                     up(bufs[p][2], pooled);
-                    up(bp[p], std::vector<int32_t>{-7});
                 }
-                const lamina::kernels::QsaIndexerBuffers ib0{bufs[0][0], bufs[0][1], bufs[0][2], bp[0]};
-                const lamina::kernels::QsaIndexerBuffers ib1{bufs[1][0], bufs[1][1], bufs[1][2], bp[1]};
+                const lamina::kernels::QsaIndexerBuffers ib0{bufs[0][0], bufs[0][1], bufs[0][2]};
+                const lamina::kernels::QsaIndexerBuffers ib1{bufs[1][0], bufs[1][1], bufs[1][2]};
                 for (int t = 0; t < n_tok; ++t)
                     lamina::kernels::native_qsa_indexer_append(d_raw + (size_t) t * D, d_pos + t, 0, d_gamma, 1e-6f,
                                                                ib0, sh, max_cells, kTestRope, s);
@@ -1290,13 +1306,8 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
                                      rejected, names[o]);
                     bad += b;
                 }
-                if (down(bp[0], 1) != down(bp[1], 1)) {
-                    std::fprintf(stderr, "indexer: n_tok %d start %d: block_pos differs\n", n_tok, start);
-                    ++bad;
-                }
                 for (int p = 0; p < 2; ++p) {
                     for (float* q : bufs[p]) cudaFree(q);
-                    cudaFree(bp[p]);
                 }
                 cudaFree(d_raw);
                 cudaFree(d_pos);
@@ -1391,7 +1402,7 @@ int test_decode_attn(std::mt19937& rng, cudaStream_t s, int shape = lamina::core
     sh.n_head = lamina::core::kCompiledShapes[shape].n_head;
     const int HD = (int) sh.head_dim, NH = (int) sh.n_head, NKV = (int) sh.n_head_kv;
     const int cells = 4096, pages = cells / (int) sh.page_size;
-    const int64_t cap = lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, sh);
+    const int64_t cap = lamina::kernels::qsa_max_selection_width(sh);
     const size_t n_codes = (size_t) cells * NKV * HD, n_scales = n_codes / lamina::kernels::KV_Q8_GROUP;
     std::vector<int32_t> table((size_t) pages);
     for (int i = 0; i < pages; ++i) table[(size_t) i] = (i * 3 + 1) % pages;   // a permuted page table
@@ -1601,6 +1612,57 @@ int test_decode_attn(std::mt19937& rng, cudaStream_t s, int shape = lamina::core
     return bad + gate_bad + ref_bad;
 }
 
+// ---- the GDN output norm's q8_1 rows: gdn_step_norm_multi's y rows of tokens [t_out_begin, n) (verify windows of 1-8
+// tokens, with and without a first group's tokens before them) bitwise native_quantize_q8_1(_il)'s of them
+int test_gdn_q8(std::mt19937& rng, cudaStream_t s, int shape = lamina::core::kShapeFlashNext) {
+    const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[shape];
+    const int C = (int) g.ssm_conv_channels, HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, S = 128, ZV = HV * S;
+    const int MT = lamina::kernels::kVerifyMaxT;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    auto randv = [&](size_t n, float a, float b) {
+        std::vector<float> v(n);
+        for (auto& x : v) x = std::uniform_real_distribution<float>(a, b)(rng);
+        return v;
+    };
+    std::vector<float> h((size_t) MT * C), state((size_t) S * HV * S), z((size_t) MT * ZV);
+    for (auto& x : h) x = nd(rng);
+    for (auto& x : state) x = 0.1f * nd(rng);
+    for (auto& x : z) x = nd(rng);
+    const std::vector<float> gate = randv((size_t) MT * HV, -2.0f, 0.0f), beta = randv((size_t) MT * HV, 0.0f, 1.0f),
+                             gamma = randv((size_t) S, 0.5f, 1.5f);
+    float *d_h = dev<float>(h.size()), *d_state = dev<float>(state.size()), *d_z = dev<float>(z.size());
+    float *d_gate = dev<float>(gate.size()), *d_beta = dev<float>(beta.size()), *d_gamma = dev<float>(gamma.size());
+    float* d_y = dev<float>(z.size());
+    up(d_h, h);
+    up(d_state, state);
+    up(d_z, z);
+    up(d_gate, gate);
+    up(d_beta, beta);
+    up(d_gamma, gamma);
+    const size_t qb = lamina::kernels::native_q8_1_bytes(ZV, MT), ib = lamina::kernels::native_q8_1_il_bytes(ZV, MT);
+    uint8_t *d_xq = dev<uint8_t>(qb), *d_xil = dev<uint8_t>(ib), *d_rq = dev<uint8_t>(qb), *d_ril = dev<uint8_t>(ib);
+    int bad = 0;
+    for (int n = 1; n <= MT; ++n)
+        for (int tb : {0, n / 2}) {
+            if (tb == n / 2 && n < 2) continue;
+            for (uint8_t* p : {d_xq, d_xil, d_rq, d_ril})
+                check(cudaMemset(p, 0, p == d_xq || p == d_rq ? qb : ib), "memset");   // (the copies' padding)
+            lamina::kernels::gdn_step_norm_multi(d_state, d_h, C, d_gate, d_beta, d_z, d_gamma, 1e-6f, d_y, HK, HV, n,
+                                                 nullptr, s, tb, d_xq, d_xil);
+            if (const size_t d = q8_1_rows_differ(d_y + (size_t) tb * ZV, ZV, n - tb, d_xq, d_xil, d_rq, d_ril, s)) {
+                std::fprintf(stderr, "gdn q8_1 rows: %d tokens from %d: %zu bytes differ\n", n, tb, d);
+                ++bad;
+            }
+        }
+    for (void* p : {(void*) d_h, (void*) d_state, (void*) d_z, (void*) d_gate, (void*) d_beta, (void*) d_gamma,
+                    (void*) d_y, (void*) d_xq, (void*) d_xil, (void*) d_rq, (void*) d_ril})
+        cudaFree(p);
+    std::printf("gdn_q8 (%d value heads): %s\n", HV,
+                bad ? "MISMATCH"
+                    : "the output norm's q8_1 rows the quantizer's (1-8 tokens, with and without a first group)");
+    return bad;
+}
+
 // ---- K and V appended in each format, then both attention forms, against FP64 attention over the unquantized values:
 // the formats' own rounding is all that is left (each format's error, and INT8's for scale)
 int test_kv_roundtrip(std::mt19937& rng, cudaStream_t s, int shape = lamina::core::kShapeFlashNext) {
@@ -1608,7 +1670,7 @@ int test_kv_roundtrip(std::mt19937& rng, cudaStream_t s, int shape = lamina::cor
     sh.n_head = lamina::core::kCompiledShapes[shape].n_head;
     const int HD = (int) sh.head_dim, NH = (int) sh.n_head, NKV = (int) sh.n_head_kv, cells = 2048;
     const int pages = cells / (int) sh.page_size, per_tok = NKV * HD;
-    const int64_t cap = lamina::kernels::qsa_selection_width(lamina::kernels::kTopkMaxCells, sh);
+    const int64_t cap = lamina::kernels::qsa_max_selection_width(sh);
     const size_t rows = (size_t) cells * NKV;
     std::vector<int32_t> table((size_t) pages);
     for (int i = 0; i < pages; ++i) table[(size_t) i] = i;
@@ -1851,7 +1913,6 @@ int test_shared_bf16(std::mt19937& rng, cudaStream_t s, int shape = lamina::core
         up(d, w);
         return (const void*) d;
     };
-    lamina::kernels::shared_expert_set_native_bf16(true);
     const int BF = 30, Q8 = 8;   // GgmlType::BF16, Q8_0
     struct Case {
         int gu, d;
@@ -2068,6 +2129,7 @@ int main(int argc, char** argv) {
     bad += test_decode_attn(rng, s);
     bad += test_kv_roundtrip(rng, s);
     bad += test_prefill_gdn(rng, s);
+    bad += test_gdn_q8(rng, s);
     bad += test_argmax(rng, s);
     // the other routings and compiled shapes: Flash-Next's pruned files (256 experts, 10 a token), Qwen4-35B-A3B's
     std::mt19937 rng2(20261204);
@@ -2084,6 +2146,7 @@ int main(int argc, char** argv) {
         bad += test_decode_attn(rng2, s, shape);
         bad += test_kv_roundtrip(rng2, s, shape);
         bad += test_prefill_gdn(rng2, s, shape);
+        bad += test_gdn_q8(rng2, s, shape);
     }
     // the BF16 projections (a stream of its own: the tests above keep their inputs)
     std::mt19937 rng3(20261205);

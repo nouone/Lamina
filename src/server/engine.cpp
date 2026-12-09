@@ -9,6 +9,7 @@
 #include "lamina/program/serve_protocol.hpp"
 #include "log.hpp"
 
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -45,6 +46,24 @@ constexpr int64_t kContextUntilReady = 4096;   // the context before READY says 
 
 /// Python's repr of a float, as the keys of a GEN line write it
 std::string fr(double v) { return py_repr(v); }
+
+/// A logit_bias ({"<id>": bias}: http_openai.cpp's) as the bias key's value, "<id>:<bias>,..." with -100 the engine's
+/// -inf; "" where an entry is not an id and a number (a client's own lamina_logit_bias: its keys reach the line only as
+/// the integers they parse to)
+std::string bias_list(const json& lb) {
+    std::string list;
+    if (!lb.is_object()) return list;
+    for (auto it = lb.begin(); it != lb.end(); ++it) {
+        const std::string& k = it.key();
+        int32_t id = -1;
+        const std::from_chars_result r = std::from_chars(k.data(), k.data() + k.size(), id);
+        if (r.ec != std::errc{} || r.ptr != k.data() + k.size() || id < 0 || !it.value().is_number()) return "";
+        const double b = it.value().get<double>();
+        list += (list.empty() ? "" : ",") + std::to_string(id) + ":" +
+                (b <= -LaminaEngine::kBiasMax ? std::string("-inf") : fr(b));
+    }
+    return list;
+}
 
 }   // namespace
 
@@ -699,6 +718,7 @@ std::string LaminaEngine::sampling_keys(const json& s) {
     }
     if (const json& seed = jget(s, "seed"); is_int(seed) && seed.get<int64_t>() > 0)
         keys += " seed=" + std::to_string(seed.get<int64_t>());
+    if (const std::string lb = bias_list(jget(s, kBiasKey)); !lb.empty()) keys += " bias=" + lb;
     if (const json& score = jget(s, "score"); truthy(score)) {   // POST /v1/choose: the engine's LP line for these ids
         keys += " score=";
         for (size_t k = 0; k < score.size(); ++k) keys += (k ? ":" : "") + std::to_string(score[k].get<int64_t>());

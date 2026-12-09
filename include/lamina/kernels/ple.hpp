@@ -32,11 +32,7 @@ namespace lamina::kernels {
 
 /// Weights of the single PLE layer (`ple.layers = [1]`).  `blk.1.*` in the pack.
 ///
-///   key_codes / key_scales   `ple_key.weight`   S2, [n_embd, hc_dim], code_bias -1, group 64.
-///                            The pack stores `scales_fp16: true`, and every S-form kernel in this project
-///                            (including `s2_gemv_q8`) takes scales as F32 - so the LOADER widens them once,
-///                            as it already must for the experts.  Recorded because "the manifest says fp16"
-///                            and "the kernel wants float" is a silent 2x-read if nobody says which wins.
+///   key                      `ple_key.weight` [n_embd, hc_dim]: its GGUF blocks (key_native_*) or BF16 (key_bf16)
 ///   value_bf16               `ple_value.weight` BF16 as raw bits, [n_embd, n_embd]
 ///   norm_key/query/conv      F32 [hc_dim], NO (1+w) folding - the same as `ssm_norm`
 ///   conv1d_f16               `ple_conv1d.weight` F16, GGML-NATIVE `kW[k + kern*c]`
@@ -47,16 +43,11 @@ struct PleWeights {
     const float* norm_conv = nullptr;       // hc_dim
     const uint16_t* conv1d_f16 = nullptr;   // PLE_CONV_KERNEL * hc_dim, flat index k + 4*c
 
-    /// Optional unchanged GGUF Q2_0 [2560,10240] key projection. Nonnull data
-    /// requires type 42 and caller-owned native_q8_1_bytes(2560) device scratch,
-    /// disjoint from the PLE workspace, inputs, weights and exported outputs.
-    /// Use an explicit ordered stream and retain both buffers through graph
-    /// execution. Null data preserves the canonical key projection.
+    /// The key projection's GGUF blocks [n_embd, hc_dim] (an MMVQ format), retained through graph execution.
     const void* key_native_data = nullptr;
     int key_native_type = -1;
-    void* key_native_q8_1 = nullptr;
-    /// The IQ model files keep `ple_key` in BF16 ([n_embd, hc_dim], `w[o*n_embd+i]`); when set it
-    /// replaces both key paths above.
+    /// The IQ model files keep `ple_key` in BF16 ([n_embd, hc_dim], `w[o*n_embd+i]`); when set it replaces the
+    /// GGUF blocks above.
     const uint16_t* key_bf16 = nullptr;
 };
 

@@ -7,6 +7,7 @@
 #include "http_exchange.hpp"
 #include "images.hpp"
 #include "lamina/embedded.hpp"
+#include "lamina/platform/whole_file.hpp"
 #include "log.hpp"
 #include "mcp.hpp"
 #include "net.hpp"
@@ -864,10 +865,7 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
         // response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
         const auto f = svc.images != nullptr ? svc.images->file(std::string(*image)) : std::nullopt;
         std::string body;
-        if (f) {
-            std::ifstream in(*f, std::ios::binary);
-            body.assign(std::istreambuf_iterator<char>(in), {});
-        }
+        if (f) lamina::platform::read_whole_file(*f, body);
         if (!f || body.empty()) {
             x.reply(404, error_json("not found (the server keeps the newest images only)"));
             return;

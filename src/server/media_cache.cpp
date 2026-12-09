@@ -2,6 +2,7 @@
 #include "media_cache.hpp"
 
 #include "json.hpp"
+#include "lamina/platform/whole_file.hpp"
 #include "process.hpp"
 #include "sha256.hpp"
 
@@ -43,12 +44,6 @@ Kind kind_of(std::string_view name) {
 void touch(const fs::path& p) {
     std::error_code ec;
     fs::last_write_time(p, fs::file_time_type::clock::now(), ec);
-}
-
-std::string read_whole(const fs::path& p) {
-    std::ifstream f(p, std::ios::binary);
-    if (!f) return {};
-    return std::string(std::istreambuf_iterator<char>(f), {});
 }
 
 }   // namespace
@@ -149,7 +144,9 @@ std::string MediaCache::adopt(const std::string& id, const std::string& path, st
 std::optional<MediaCache::UrlRecord> MediaCache::url(const std::string& url) {
     const fs::path p = u8_path(path_of(sha256_hex(url).substr(0, kIdLen) + std::string(kUrlExt)));
     json j;
-    if (!py_loads(read_whole(p), j) || !j.is_object() || !is_id(jstr(j, "key"))) return std::nullopt;
+    std::string text;
+    if (!lamina::platform::read_whole_file(p, text) || !py_loads(text, j) || !j.is_object() || !is_id(jstr(j, "key")))
+        return std::nullopt;
     touch(p);
     UrlRecord r;
     r.key = jstr(j, "key");
