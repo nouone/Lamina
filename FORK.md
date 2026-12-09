@@ -1,7 +1,9 @@
 # This fork
 
-A fork of [eddoursul/Lamina](https://github.com/eddoursul/Lamina) at v0.5 (`d93e756e`). Everything Lamina's own docs
-say holds here; this page lists what the fork adds, one commit each, so each can be read, tried or taken on its own.
+A fork of [eddoursul/Lamina](https://github.com/eddoursul/Lamina), kept in step with its `main`: the fork's work
+started on v0.5 (`d93e756e`), and upstream's `main` was last merged in on 2026-12-09 (`56aa963c`). Everything Lamina's
+own docs say holds here; this page lists what the fork adds, one commit each, so each can be read, tried or taken on its
+own.
 
 | Commit | What it adds | Docs |
 | --- | --- | --- |
@@ -9,7 +11,9 @@ say holds here; this page lists what the fork adds, one commit each, so each can
 | Conversation cache | Conversations that survive a restart, a conversation id per client conversation, titles, and the Monitor's card to see, rename and delete them; the Monitor's glass header restored. | [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md) |
 | Tools | `tools/gguf_audit.py`, which checks a re-uploaded GGUF against its source, and a fix to `tools/ab_engine.py`. | [SETUP.md](docs/SETUP.md#checking-a-re-uploaded-model-file) |
 
-Each commit builds on the one before; the effort commit stands on upstream alone.
+Each commit builds on the one before; the effort commit stands on v0.5 alone. The merge of upstream's `main` that
+follows them carries the conversation cache onto upstream's reworked prompt cache (start functions, pinned-aware
+buffers, a disk tier written ahead); its commit message lists what moved where.
 
 ## Qwen4-35B-A3B: the December 7 MTP update
 
@@ -33,7 +37,7 @@ file downloaded before that date drafts with the old layer. Two ways to the new 
 ### Measured
 
 One PC: RTX 3090 (24 GB) and RTX 5070 Ti (16 GB), Ryzen 9 9950X3D, 192 GB DDR5, Windows 11, driver 610.88, CUDA 13.3,
-at commit `783236a1`. `lamina bench --long`, 3 runs per setting, the model's own sampling (temperature 1.0): short
+at commit `783236a1` (the v0.5-based build, before the upstream merge). `lamina bench --long`, 3 runs per setting, the model's own sampling (temperature 1.0): short
 answers (about 100 tokens) and an agent session's turns (about 60). Decode in tokens per second; "per step" is the
 tokens each verify pass yields.
 

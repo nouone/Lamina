@@ -1,7 +1,7 @@
 # Lamina
 
 > **This fork** (nouone/Lamina) adds a persistent conversation cache, cache-preserving reasoning-effort switching,
-> a GGUF audit tool and Qwen4-35B-A3B MTP notes on top of Lamina v0.5: see [FORK.md](FORK.md).
+> a GGUF audit tool and Qwen4-35B-A3B MTP notes on top of upstream Lamina's `main`: see [FORK.md](FORK.md).
 
 Lamina is an inference engine, meticulously optimized to run on several consumer cards, 5070 Ti + two 3090s in my case. Single card setups benefit from some optimizations as well.
 
