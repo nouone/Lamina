@@ -1018,8 +1018,7 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
     // console's stderr handle, kept when redirect_stderr took the process's).  Registered before the engine's
     // thread starts: the report is written when the engine's loop ends, and redirect_stderr must already have
     // saved the console handle by then.
-    if (!log.empty())
-        lamina::program::set_shutdown_notice([](const std::string& line) { say_err(line); });
+    if (!log.empty()) lamina::program::set_shutdown_notice([](const std::string& line) { say_err(line); });
     // the persistent tier's shutdown report names each conversation by its title: the server owns the conversation
     // metadata (manual name first, generated title second, preview last), so it registers the lookup; the engine
     // binary itself has none and its report shows the conversation's id.  Registered BEFORE the engine's

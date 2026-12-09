@@ -1,9 +1,9 @@
 // src/server/service_run.cpp - Service::prepare, choose and run: a request's prompt, and its generation as events.
+#include "conversation_titles.hpp"
 #include "dialect.hpp"
 #include "keepawake.hpp"
 #include "log.hpp"
 #include "service.hpp"
-#include "conversation_titles.hpp"
 #include "unicode.hpp"
 #include "vision.hpp"
 
@@ -694,8 +694,7 @@ private:
 Service::Generation::Generation(Service& svc, const Prepared& p, const json& tools_, json sampling_, Cancel& cancel_,
                                 std::optional<std::string> force_, const Sink& sink_)
     : s(svc), ids(p.ids), conversation(p.conversation), thinking(p.thinking), max_new(p.max_new),
-      sampling(std::move(sampling_)), cancel(cancel_),
-      force(std::move(force_)), sink(sink_),
+      sampling(std::move(sampling_)), cancel(cancel_), force(std::move(force_)), sink(sink_),
       parser(make_output_parser(svc.tok.form.blocks() != nullptr, p.thinking, tools_, true, svc.opt.tool_call_recovery,
                                 svc.tok.form.compact_think())),
       detok(svc.tok), tr(trace), waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur),
@@ -749,7 +748,8 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
         sampling[LaminaEngine::kImgKeysKey] = img_keys;   // #2228: sent beside the embeddings file
     }
     // the conversation's identity rides the sampling to the engine (its chat= key): without it the GEN line
-    // carries no conversation, the engine's cache never sees this conversation's hash, and the persistent tier has no per-conversation identity
+    // carries no conversation, the engine's cache never sees this conversation's hash, and the persistent tier has no
+    // per-conversation identity
     if (!conversation.empty() && sampling.is_object()) sampling["lamina_conversation_id"] = conversation;
     // the LoRA adapters' scales: the request's "lora", else the server's (every adapter's, in their order)
     if (const std::vector<double> ls = s.lora_for(sampling.is_object() ? sampling : json::object()); !ls.empty()) {
@@ -1337,33 +1337,34 @@ void Service::Generation::reply_end() {
 void Service::Generation::name_conversation() {
     if (conversation.empty() || par || cancel.is_set() || truthy(jget(sampling, "score"))) return;
     // The solo turn is held and the engine is loaded. Publish the title before sending any reply events.
-    complete_conversation_title(conversation, [this](std::string_view instruction, std::string_view opening) -> std::string {
-        json messages = json::array();
-        json message = json::object();
-        message["role"] = "user";
-        // the conversation fenced and the instruction repeated after it, ending where the name goes:
-        // with the opening asked bare, this model answers the conversation's question instead of
-        // naming it (the 2026-12-05 108b788b failure); the fence and the trailing "The name is:" keep
-        // it completing a title - the shape Lumina's own client's title request uses
-        message["content"] = std::string(instruction) + "\n\nHere's the conversation:\n\n```\n" +
-                             std::string(opening.substr(0, 600)) + "\n```\n\nName this conversation. " +
-                             "Use English. Only give the name, nothing else.\n\nThe name is:";
-        messages.push_back(std::move(message));
-        json kwargs = json::object();
-        kwargs["enable_thinking"] = false;   // the title needs no reasoning
-        // store=false: the title's prompt is kept for no later request to continue (#567), and it is no
-        // request of its own anywhere (the monitor, the history)
-        const std::vector<int32_t> title_ids = s.encode_prompt(messages, json::array(), kwargs, false);
-        if (title_ids.empty()) return {};
-        const std::vector<int32_t> tokens = s.engine->title_tokens(title_ids);
-        if (tokens.empty()) return {};
-        std::string text = s.tok.decode(tokens);
-        // the answer ends with a special token (an <|im_end|> or the like), which the engine's own path's
-        // parser drops and a raw decode keeps: the title is the text before the first one
-        const auto lt = text.find('<');
-        if (lt != std::string::npos) text.resize(lt);
-        return text;
-    });
+    complete_conversation_title(
+        conversation, [this](std::string_view instruction, std::string_view opening) -> std::string {
+            json messages = json::array();
+            json message = json::object();
+            message["role"] = "user";
+            // the conversation fenced and the instruction repeated after it, ending where the name goes:
+            // with the opening asked bare, this model answers the conversation's question instead of
+            // naming it (the 2026-12-05 108b788b failure); the fence and the trailing "The name is:" keep
+            // it completing a title - the shape Lumina's own client's title request uses
+            message["content"] = std::string(instruction) + "\n\nHere's the conversation:\n\n```\n" +
+                                 std::string(opening.substr(0, 600)) + "\n```\n\nName this conversation. " +
+                                 "Use English. Only give the name, nothing else.\n\nThe name is:";
+            messages.push_back(std::move(message));
+            json kwargs = json::object();
+            kwargs["enable_thinking"] = false;   // the title needs no reasoning
+            // store=false: the title's prompt is kept for no later request to continue (#567), and it is no
+            // request of its own anywhere (the monitor, the history)
+            const std::vector<int32_t> title_ids = s.encode_prompt(messages, json::array(), kwargs, false);
+            if (title_ids.empty()) return {};
+            const std::vector<int32_t> tokens = s.engine->title_tokens(title_ids);
+            if (tokens.empty()) return {};
+            std::string text = s.tok.decode(tokens);
+            // the answer ends with a special token (an <|im_end|> or the like), which the engine's own path's
+            // parser drops and a raw decode keeps: the title is the text before the first one
+            const auto lt = text.find('<');
+            if (lt != std::string::npos) text.resize(lt);
+            return text;
+        });
 }
 
 void Service::Generation::run() {

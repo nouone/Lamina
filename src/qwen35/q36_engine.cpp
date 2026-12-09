@@ -115,7 +115,8 @@ void Engine::select(int i) {
 std::vector<int32_t> Engine::title_tokens(const std::vector<int32_t>& prompt, int limit) {
     const int capacity = std::min(ctx, 512);
     if (n_sess != 1 || prompt.empty() || limit < 1 || limit > 48 ||
-        prompt.size() + static_cast<size_t>(limit) > static_cast<size_t>(capacity)) return {};
+        prompt.size() + static_cast<size_t>(limit) > static_cast<size_t>(capacity))
+        return {};
     for (Engine* e = this; e != nullptr; e = e->nxt)
         if (e->img_active) return {};
 
@@ -130,8 +131,7 @@ std::vector<int32_t> Engine::title_tokens(const std::vector<int32_t>& prompt, in
         int32_t* pick = nullptr;
     };
     std::vector<Scratch> stages;
-    for (Engine* e = this; e != nullptr; e = e->nxt)
-        stages.push_back({e, e->ctx, e->mtp_d, e->use_clock, false, {}});
+    for (Engine* e = this; e != nullptr; e = e->nxt) stages.push_back({e, e->ctx, e->mtp_d, e->use_clock, false, {}});
     const auto restore = [&] {
         for (auto& scratch : stages) {
             auto& e = *scratch.engine;
@@ -150,10 +150,14 @@ std::vector<int32_t> Engine::title_tokens(const std::vector<int32_t>& prompt, in
                 chat.used = used;
                 e.use_clock = scratch.clock;
             }
-            for (auto* ptr : scratch.state.conv) if (ptr) (void) lamina::core::dfree(ptr);
-            for (auto* ptr : scratch.state.S) if (ptr) (void) lamina::core::dfree(ptr);
-            for (auto* ptr : scratch.state.kc) if (ptr) (void) lamina::core::dfree(ptr);
-            for (auto* ptr : scratch.state.vc) if (ptr) (void) lamina::core::dfree(ptr);
+            for (auto* ptr : scratch.state.conv)
+                if (ptr) (void) lamina::core::dfree(ptr);
+            for (auto* ptr : scratch.state.S)
+                if (ptr) (void) lamina::core::dfree(ptr);
+            for (auto* ptr : scratch.state.kc)
+                if (ptr) (void) lamina::core::dfree(ptr);
+            for (auto* ptr : scratch.state.vc)
+                if (ptr) (void) lamina::core::dfree(ptr);
             if (scratch.state.hlast) (void) lamina::core::dfree(scratch.state.hlast);
             if (scratch.logits) (void) lamina::core::dfree(scratch.logits);
             if (scratch.pick) (void) lamina::core::dfree(scratch.pick);
@@ -202,7 +206,8 @@ std::vector<int32_t> Engine::title_tokens(const std::vector<int32_t>& prompt, in
         for (int i = 0; i < limit; ++i) {
             const int32_t token = greedy();
             if (token < 0 || token >= m->g.n_vocab ||
-                std::find(m->end_ids.begin(), m->end_ids.end(), token) != m->end_ids.end()) break;
+                std::find(m->end_ids.begin(), m->end_ids.end(), token) != m->end_ids.end())
+                break;
             result.push_back(token);
             if (i + 1 < limit) process(&token, 1, [](int64_t) {});
         }

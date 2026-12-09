@@ -14,10 +14,10 @@
 #include <sstream>
 #include <string>
 
-using lamina::json;
 using lamina::ChatForm;
 using lamina::ChatTemplate;
 using lamina::jget;
+using lamina::json;
 using lamina::truthy;
 
 static int g_fail = 0;
@@ -60,24 +60,28 @@ int main() {
     const ChatTemplate tpl(source, ChatForm::of_template(source));   // constructing it parses with the vendored jinja
 
     check(ChatForm::of_template(source).blocks() != nullptr, "the template is a block form's (Inkling 2's native one)");
-    check(truthy(jget(tpl.caps(), "supports_reasoning_effort")),
-          "caps: the template reads reasoning_effort itself");
+    check(truthy(jget(tpl.caps(), "supports_reasoning_effort")), "caps: the template reads reasoning_effort itself");
 
     const json msgs = json::array({
         {{"role", "system"}, {"content", "You are helpful."}},
         {{"role", "user"}, {"content", "hi"}},
         {{"role", "assistant"}, {"content", "Answer one."}, {"reasoning_content", "Thinking one."}},
         {{"role", "user"}, {"content", "use the tool"}},
-        {{"role", "assistant"}, {"content", ""},
-         {"tool_calls", json::array({{{"id", "c1"}, {"type", "function"},
-            {"function", {{"name", "run"}, {"arguments", {{"x", 1}}}}}}})}},
+        {{"role", "assistant"},
+         {"content", ""},
+         {"tool_calls",
+          json::array(
+              {{{"id", "c1"}, {"type", "function"}, {"function", {{"name", "run"}, {"arguments", {{"x", 1}}}}}}})}},
         {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "tool result text"}},
         {{"role", "assistant"}, {"content", "Done."}, {"reasoning_content", "Reasoning two."}},
         {{"role", "user"}, {"content", "latest question"}},
     });
     const json tools = json::array({
-        {{"type", "function"}, {"function", {{"name", "run"}, {"description", "runs"},
-            {"parameters", {{"type", "object"}, {"properties", {{"x", {{"type", "number"}}}}}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "run"},
+           {"description", "runs"},
+           {"parameters", {{"type", "object"}, {"properties", {{"x", {{"type", "number"}}}}}}}}}},
     });
 
     auto render = [&](const char* eff) {
@@ -97,10 +101,11 @@ int main() {
           "the head carries no effort sentence (end mode)");
 
     // ---- end mode: the effort turn is the prompt's last turn, and carries the level
-    const std::pair<std::string, std::string> levels[] = {
-        {high, "Thinking effort level: 0.9"}, {medium, "Thinking effort level: 0.7"},
-        {low, "Thinking effort level: 0.2"}, {none, "Thinking effort level: 0<|end_message|>"},
-        {def, "Thinking effort level: 0.9"}};
+    const std::pair<std::string, std::string> levels[] = {{high, "Thinking effort level: 0.9"},
+                                                          {medium, "Thinking effort level: 0.7"},
+                                                          {low, "Thinking effort level: 0.2"},
+                                                          {none, "Thinking effort level: 0<|end_message|>"},
+                                                          {def, "Thinking effort level: 0.9"}};
     for (const auto& [text, want] : levels) {
         check(tail_of(text).find(want) != std::string::npos, "the trailing turn carries the level (end mode)");
         check(text.size() >= 15 && text.substr(text.size() - 15) == "<|end_message|>",
@@ -112,8 +117,10 @@ int main() {
     check(head_of(high).find("Thinking one.") != std::string::npos &&
               head_of(high).find("Reasoning two.") != std::string::npos,
           "history reasoning blocks survive (end mode)");
-    check(head_of(high).find("tool result text") != std::string::npos, "history tool call and result survive (end mode)");
-    check(head_of(high).find("\"name\":\"run\"") != std::string::npos, "the history's tool invocation survives (end mode)");
+    check(head_of(high).find("tool result text") != std::string::npos,
+          "history tool call and result survive (end mode)");
+    check(head_of(high).find("\"name\":\"run\"") != std::string::npos,
+          "the history's tool invocation survives (end mode)");
 
     // ---- start mode (the default): the effort turn stays inside the history, as before
     auto render_start = [&](const char* eff) {
@@ -123,7 +130,8 @@ int main() {
     };
     const std::string start_def = render_start(nullptr), start_low = render_start("low");
     const std::string user_msg = "<|content_text|>hi<|end_message|>";
-    check(start_def.find("Thinking effort level") != std::string::npos, "start mode renders the effort sentence (default)");
+    check(start_def.find("Thinking effort level") != std::string::npos,
+          "start mode renders the effort sentence (default)");
     check(start_def.find("Thinking effort level") < start_def.find(user_msg),
           "start mode: the effort turn sits before the first user message");
     check(start_def.find("Thinking effort level", start_def.find("latest question")) == std::string::npos,

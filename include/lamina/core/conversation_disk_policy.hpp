@@ -28,12 +28,12 @@ public:
 
     int64_t park_headroom(int64_t spare) const;
     static bool fits_in_ram(uint64_t bytes, int64_t spare);
-    bool admit_live_spill(ConversationSpill& spill, const SpillWriter* writer, int64_t tokens,
-                          uint64_t bytes, uint64_t staging_bytes, int64_t spare) const;
-    WriteDecision admit_parked_spill(ConversationSpill& spill, const SpillWriter& writer,
-                                     const Seq& seq, uint64_t checkpoint_bytes, int64_t spare) const;
-    static bool admit_restore(const ConversationSpill& spill, uint64_t serial,
-                               uint64_t checkpoint_bytes, int64_t spare);
+    bool admit_live_spill(ConversationSpill& spill, const SpillWriter* writer, int64_t tokens, uint64_t bytes,
+                          uint64_t staging_bytes, int64_t spare) const;
+    WriteDecision admit_parked_spill(ConversationSpill& spill, const SpillWriter& writer, const Seq& seq,
+                                     uint64_t checkpoint_bytes, int64_t spare) const;
+    static bool admit_restore(const ConversationSpill& spill, uint64_t serial, uint64_t checkpoint_bytes,
+                              int64_t spare);
 
 private:
     enum class Mode { Legacy, RamOnly, DiskFirst, Hybrid, Automatic };
@@ -41,4 +41,4 @@ private:
     uint64_t write_budget_ = 0;
 };
 
-}  // namespace lamina::core
+}   // namespace lamina::core

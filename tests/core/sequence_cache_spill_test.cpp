@@ -25,16 +25,20 @@ static void check(bool ok, const char* what) {
 
 namespace {
 
-constexpr int64_t kCells = 3072;        // both conversations: same size, different token patterns
-constexpr int64_t kMid = 1024;          // mid-conversation checkpoint: reusable() needs one below the prompt end
-constexpr uint64_t kCkpt = 64;          // one checkpoint's bytes
-constexpr uint64_t kKvPerCell = 16;     // the fake engine's cells
+constexpr int64_t kCells = 3072;      // both conversations: same size, different token patterns
+constexpr int64_t kMid = 1024;        // mid-conversation checkpoint: reusable() needs one below the prompt end
+constexpr uint64_t kCkpt = 64;        // one checkpoint's bytes
+constexpr uint64_t kKvPerCell = 16;   // the fake engine's cells
 
 /// one item of the CACHE line's parked/spill_chat_labels: hash:label:bytes.  The bytes field is this
 /// conversation's own storage - the park's RAM for a parked one, the snapshot file's size for a tier one -
 /// which the card shows in the pill's hover.  A two-field item (an engine before the sizes) reads with
 /// sized=false; a third field that is not a number is not a size, it is part of the label.
-struct LabelItem { std::string hash, label; bool sized = false; uint64_t bytes = 0; };
+struct LabelItem {
+    std::string hash, label;
+    bool sized = false;
+    uint64_t bytes = 0;
+};
 bool split_label(const std::string& item, LabelItem& out) {
     const size_t c1 = item.find(':');
     if (c1 == std::string::npos) return false;
@@ -87,13 +91,12 @@ std::filesystem::path test_dir(const char* name) {
 /// visible (state_save writes the position's fingerprint into the buffer; state_load checks it).
 class Fake final : public SequenceCache {
 public:
-    Fake(uint64_t park_budget, int sessions = 1)
-        : SequenceCache(4, kCkpt, park_budget, 0, 100, sessions) {}
+    Fake(uint64_t park_budget, int sessions = 1) : SequenceCache(4, kCkpt, park_budget, 0, 100, sessions) {}
     ~Fake() override { spill_stop(); }   // as PromptCache and q36's Cache do: persist while hooks dispatch
-    std::vector<uint8_t> device;   // the engine's cells; the park's copies move to/from here
+    std::vector<uint8_t> device;         // the engine's cells; the park's copies move to/from here
     int loads = 0;
-    bool fail_ckpt = false;        // stress: one checkpoint copy fails, the way a full VRAM does
-    int64_t copied = 0;            // cells the to-host copies moved (the park's, and every capture's)
+    bool fail_ckpt = false;   // stress: one checkpoint copy fails, the way a full VRAM does
+    int64_t copied = 0;       // cells the to-host copies moved (the park's, and every capture's)
 
 protected:
     bool state_save(int64_t pos, void* host, bool filled) override {
@@ -114,7 +117,8 @@ protected:
     bool kv_copy(int64_t cells, int64_t, uint8_t* host, bool to_host) override {
         device.resize((size_t) cells * kKvPerCell);
         if (to_host) {
-            if (fail_ckpt) return false;   // the fake's "no room": the capture loses its buffers, the park keeps running
+            if (fail_ckpt)
+                return false;   // the fake's "no room": the capture loses its buffers, the park keeps running
             std::memcpy(host, device.data(), (size_t) cells * kKvPerCell);
             copied += cells;
         } else std::memcpy(device.data(), host, (size_t) cells * kKvPerCell);
@@ -122,7 +126,7 @@ protected:
     }
 };
 
-}  // namespace
+}   // namespace
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
@@ -135,8 +139,7 @@ int main() {
         ConversationDiskPolicy policy;
         int64_t park_mib = kParkBudget >> 20;
         bool prewarm = false;
-        check(policy.configure("hybrid", true, std::nullopt, park_mib, prewarm) == nullptr,
-              "hybrid mode configures");
+        check(policy.configure("hybrid", true, std::nullopt, park_mib, prewarm) == nullptr, "hybrid mode configures");
         c.disk_policy = policy;
         c.spill_fp = fp_of("model-A\nkv=fake\n");
         c.spill_dir = dir;
@@ -147,15 +150,15 @@ int main() {
 
         const auto a = ids_a(), b = ids_b();
         check(c.begin(a, {}) == 0, "conversation A starts fresh");
-        c.set(0, a.data(), kMid);                    // the engine feeds the prompt's cells
-        c.checkpoint(kMid);                          // a mid-conversation checkpoint: reusable() leaves one
-        c.set(kMid, a.data() + kMid, kCells - kMid); // token to read, so the end checkpoint alone serves nothing
-        c.checkpoint(kCells);                        // A's chain: two checkpoints
+        c.set(0, a.data(), kMid);                      // the engine feeds the prompt's cells
+        c.checkpoint(kMid);                            // a mid-conversation checkpoint: reusable() leaves one
+        c.set(kMid, a.data() + kMid, kCells - kMid);   // token to read, so the end checkpoint alone serves nothing
+        c.checkpoint(kCells);                          // A's chain: two checkpoints
         check(c.begin(b, {}) == 0, "conversation B starts fresh (A parks in RAM)");
         c.set(0, b.data(), kMid);
         c.checkpoint(kMid);
         c.set(kMid, b.data() + kMid, kCells - kMid);
-        c.checkpoint(kCells);                        // B's chain
+        c.checkpoint(kCells);   // B's chain
         // C forces the oldest park entry out (the park holds one conversation): the eviction writes A's
         // snapshot; then a prompt continuing A can only come from disk.
         std::vector<int64_t> ids_c;
@@ -189,8 +192,13 @@ int main() {
         // RAM park (the last eviction sent E's predecessor, not A): the restore reports ram and fires no
         // tier read.  Then E is a fresh conversation: no restore, no events - the word must not linger.
         int ups = 0, last_cells = -1, reads = 0;
-        c.gpu_restore_progress = [&](int64_t cells) { ++ups; last_cells = (int) cells; };
-        c.restore_progress = [&](uint64_t read, uint64_t) { if (read == 0) ++reads; };
+        c.gpu_restore_progress = [&](int64_t cells) {
+            ++ups;
+            last_cells = (int) cells;
+        };
+        c.restore_progress = [&](uint64_t read, uint64_t) {
+            if (read == 0) ++reads;
+        };
         check(c.begin(a, {}) == kMid && c.restore_source() == 1 && ups == 2 && last_cells == 0 && reads == 0,
               "a park restore fires the upload events and reports ram as its source");
         std::vector<int64_t> ids_f;
@@ -233,7 +241,13 @@ int main() {
     }   // ~Fake: the writer drains and the live D persists
     {
         Fake c2(kParkBudget);
-        c2.disk_policy = [] { ConversationDiskPolicy p; int64_t m = 0; bool pw = false; p.configure("disk-first", true, std::nullopt, m, pw); return p; }();
+        c2.disk_policy = [] {
+            ConversationDiskPolicy p;
+            int64_t m = 0;
+            bool pw = false;
+            p.configure("disk-first", true, std::nullopt, m, pw);
+            return p;
+        }();
         c2.spill_fp = fp_of("model-A\nkv=fake\n");
         c2.spill_dir = dir;
         c2.spill_cap = 1u << 30;
@@ -270,11 +284,11 @@ int main() {
         check(c.spill_open() == 0, "2b: tier starts empty");
         const auto& a = a2b;
         check(c.begin(a, {}) == 0, "2b: A starts");
-        c.set(0, a.data(), kMid);                            // two checkpoints, both below the end: the
-        c.checkpoint(kMid);                                  // live chain has NO checkpoint at L, so the
-        c.set(kMid, a.data() + kMid, kMid);                  // capture must add it - and add it LAST.
-        c.checkpoint(2 * kMid);                              // (checkpoint() needs pos == the live length:
-        c.set(2 * kMid, a.data() + 2 * kMid, kCells - 2 * kMid);  // feed up to each point before ckpt-ing it;
+        c.set(0, a.data(), kMid);                                  // two checkpoints, both below the end: the
+        c.checkpoint(kMid);                                        // live chain has NO checkpoint at L, so the
+        c.set(kMid, a.data() + kMid, kMid);                        // capture must add it - and add it LAST.
+        c.checkpoint(2 * kMid);                                    // (checkpoint() needs pos == the live length:
+        c.set(2 * kMid, a.data() + 2 * kMid, kCells - 2 * kMid);   // feed up to each point before ckpt-ing it;
         // no checkpoint at kCells: the chain lacks the end, exactly the production shape)
         check(c.begin(ids_b(), {}) == 0, "2b: B starts (A's vacate is a park refusal: capture to tier)");
         bool landed = false;
@@ -303,12 +317,19 @@ int main() {
     }   // dtor: the writer drains; the park is empty, nothing further persists
     {
         Fake c2(kParkBudget);
-        c2.disk_policy = [] { ConversationDiskPolicy p; int64_t m = 0; bool pw = false; p.configure("disk-first", true, std::nullopt, m, pw); return p; }();
+        c2.disk_policy = [] {
+            ConversationDiskPolicy p;
+            int64_t m = 0;
+            bool pw = false;
+            p.configure("disk-first", true, std::nullopt, m, pw);
+            return p;
+        }();
         c2.spill_fp = fp_of("model-2b\nkv=fake\n");
         c2.spill_dir = refusal;
         c2.spill_cap = 1u << 30;
         c2.spill_min_free = 0;
-        check(c2.spill_open() >= 2, "2b: the restart lists the multi-checkpoint snapshot and Z's shutdown one (accepted at open)");
+        check(c2.spill_open() >= 2,
+              "2b: the restart lists the multi-checkpoint snapshot and Z's shutdown one (accepted at open)");
         const int64_t reuse = c2.begin(a2b, {});
         check(reuse == 2 * kMid && c2.restore_source() == 2,
               "2b: A resumes from disk at its deepest checkpoint (2048 of 3072) - the reader accepted the chain");
@@ -319,7 +340,13 @@ int main() {
     const std::string foreign = test_dir("foreign").string();
     {
         Fake c(kParkBudget);   // park on: the cache must be enabled for the tier to serve it
-        c.disk_policy = [] { ConversationDiskPolicy p; int64_t m = 0; bool pw = false; p.configure("disk-first", true, std::nullopt, m, pw); return p; }();
+        c.disk_policy = [] {
+            ConversationDiskPolicy p;
+            int64_t m = 0;
+            bool pw = false;
+            p.configure("disk-first", true, std::nullopt, m, pw);
+            return p;
+        }();
         c.spill_fp = fp_of("model-B\nkv=fake\n");
         c.spill_dir = foreign;
         c.spill_cap = 1u << 30;
@@ -334,7 +361,13 @@ int main() {
     }   // dtor persists into the foreign folder
     {
         Fake c(kParkBudget);   // (park on: enabled() gates the whole cache, tier included)
-        c.disk_policy = [] { ConversationDiskPolicy p; int64_t m = 0; bool pw = false; p.configure("disk-first", true, std::nullopt, m, pw); return p; }();
+        c.disk_policy = [] {
+            ConversationDiskPolicy p;
+            int64_t m = 0;
+            bool pw = false;
+            p.configure("disk-first", true, std::nullopt, m, pw);
+            return p;
+        }();
         c.spill_fp = fp_of("model-A\nkv=fake\n");   // the other engine's identity, same folder
         c.spill_dir = foreign;
         c.spill_cap = 1u << 30;
@@ -380,7 +413,7 @@ int main() {
         {
             LabelItem li;
             check(split_label(c.parked_chat_labels(), li) && li.hash == chat_a && li.label == "alpha-chat" &&
-                  li.sized && li.bytes == (uint64_t) kCells * kKvPerCell + 2 * kCkpt,
+                      li.sized && li.bytes == (uint64_t) kCells * kKvPerCell + 2 * kCkpt,
                   "4: and A's client name plus its park bytes (B is live, not parked)");
         }
         std::vector<int64_t> ids_c;
@@ -400,14 +433,20 @@ int main() {
         // the same bytes the tier's total reports, and the size of the file itself on disk
         {
             LabelItem li;
-            check(split_label(c.spill_chat_labels(), li) && li.hash == chat_a && li.label == "alpha-chat" &&
-                  li.sized && li.bytes > 0 && li.bytes == c.spill_bytes(),
+            check(split_label(c.spill_chat_labels(), li) && li.hash == chat_a && li.label == "alpha-chat" && li.sized &&
+                      li.bytes > 0 && li.bytes == c.spill_bytes(),
                   "4: the tier's label carries the snapshot's client id and its file bytes");
         }
     }   // dtor persists B (parked) and C (live); their identity rides the snapshots
     {
         Fake c2(kParkBudget);
-        c2.disk_policy = [] { ConversationDiskPolicy p; int64_t m = 0; bool pw = false; p.configure("hybrid", true, std::nullopt, m, pw); return p; }();
+        c2.disk_policy = [] {
+            ConversationDiskPolicy p;
+            int64_t m = 0;
+            bool pw = false;
+            p.configure("hybrid", true, std::nullopt, m, pw);
+            return p;
+        }();
         c2.spill_fp = fp_of("model-4\nkv=fake\n");
         c2.spill_dir = ident;
         c2.spill_cap = 1u << 30;
@@ -482,8 +521,8 @@ int main() {
             // shared-prefix restore copies the chain, it does not thin it).  X has no name yet: begin() parks
             // the conversation it was serving, before the new one's client id reaches it.
             LabelItem li;
-            check(split_label(c.parked_chat_labels(), li) && li.hash == chat_b && li.label == "beta" &&
-                  li.sized && li.bytes == (uint64_t) kCells * kKvPerCell + 2 * kCkpt,
+            check(split_label(c.parked_chat_labels(), li) && li.hash == chat_b && li.label == "beta" && li.sized &&
+                      li.bytes == (uint64_t) kCells * kKvPerCell + 2 * kCkpt,
                   "5: the park reports B by its client name and its bytes");
         }
 
@@ -518,8 +557,7 @@ int main() {
         // anonymous one (F) through the same buffers - ownership must not care.
         std::vector<int64_t> ids_f;
         for (int64_t i = 0; i < kCells; ++i) ids_f.push_back(800 + i % 19);
-        check(c.begin(ids_f, {}, 0, 0, nullptr) == 0,
-              "5: F starts fully unnamed (X evicted to the tier)");
+        check(c.begin(ids_f, {}, 0, 0, nullptr) == 0, "5: F starts fully unnamed (X evicted to the tier)");
         check(c.pool_consistent(), "5: pool consistent after the eviction chain");
         // wait for the writer to land the two queued snapshots (the queue drains in order: B, X)
         bool all_landed = false;
@@ -559,7 +597,13 @@ int main() {
     {
         // restart: the tier lists the chats it holds; names survive; no chat is listed twice
         Fake c2(kParkBudget2);
-        c2.disk_policy = [] { ConversationDiskPolicy p; int64_t m = 0; bool pw = false; p.configure("hybrid", true, std::nullopt, m, pw); return p; }();
+        c2.disk_policy = [] {
+            ConversationDiskPolicy p;
+            int64_t m = 0;
+            bool pw = false;
+            p.configure("hybrid", true, std::nullopt, m, pw);
+            return p;
+        }();
         c2.spill_fp = fp_of("model-5\nkv=fake\n");
         c2.spill_dir = dup;
         c2.spill_cap = 1u << 30;
@@ -567,8 +611,8 @@ int main() {
         const size_t listed = c2.spill_open();
         check(listed >= 1, "5: the restarted tier lists the snapshots");
         const std::string l1 = c2.spill_chat_labels();
-        check(l1.find("alpha") != std::string::npos || l1.find("beta") != std::string::npos
-                  || l1.find("gamma") != std::string::npos,
+        check(l1.find("alpha") != std::string::npos || l1.find("beta") != std::string::npos ||
+                  l1.find("gamma") != std::string::npos,
               "5: a name survives the restart");
         check(c2.pool_consistent(), "5: pool consistent on the restarted cache");
     }
@@ -598,11 +642,11 @@ int main() {
         bool all_ok = true;
         size_t expected = 0;   // evictions the stress has caused; the writer lands them asynchronously
         for (int round = 0; round < 16 && all_ok; ++round) {
-            const int64_t spare = (round % 3 == 2) ? (int64_t) -1
-                              : (round % 3 == 1) ? (int64_t) 42000   // below what the park plus a new
-                                                   : (int64_t) 1 << 40;  // conversation needs: the park
-                                                   // refuses, and the refusal capture runs (the shared-
-                                                   // buffer path), while shed() stays quiet
+            const int64_t spare = (round % 3 == 2)   ? (int64_t) -1
+                                  : (round % 3 == 1) ? (int64_t) 42000      // below what the park plus a new
+                                                     : (int64_t) 1 << 40;   // conversation needs: the park
+            // refuses, and the refusal capture runs (the shared-
+            // buffer path), while shed() stays quiet
             c.ram_spare = [spare] { return spare; };
             const int which = round % 2;
             const auto& v = chats[(size_t) which];
@@ -613,12 +657,13 @@ int main() {
             c.set(kMid, v.data() + kMid, kCells - kMid);
             c.checkpoint(kCells);
             if (round == 5) c.fail_ckpt = true;   // this round's park/capture K/V copy fails: buffers go back once
-            c.shed();                                  // below the reserve: idle buffers go back to the OS
+            c.shed();                             // below the reserve: idle buffers go back to the OS
             all_ok = all_ok && c.pool_consistent();
             std::vector<int64_t> other = chats[(size_t) (which + 1) % 2];
-            if (round % 2) for (auto& t : other) t += 1000000;   // half the rounds: a distinct third chat
+            if (round % 2)
+                for (auto& t : other) t += 1000000;                      // half the rounds: a distinct third chat
             all_ok = all_ok && c.begin(other, {}, 0, 0, nullptr) >= 0;   // the vacate copies (or fails) here
-            ++expected;                                  // ... and evicts the park's one entry
+            ++expected;                                                  // ... and evicts the park's one entry
             c.fail_ckpt = false;
             c.set(0, other.data(), kMid);
             c.checkpoint(kMid);
@@ -633,7 +678,8 @@ int main() {
             all_ok = all_ok && c.pool_consistent();
         }
         check(all_ok, "6: 16 rounds of spill/evict/shed/restore kept the pool consistent");
-        check(c.spilled() >= 1, "6: the tier took snapshots through the stress (named chats keep one entry each: dedup)");
+        check(c.spilled() >= 1,
+              "6: the tier took snapshots through the stress (named chats keep one entry each: dedup)");
         // one last roomy round: a restore from the tier must succeed after the sheds (fresh pages)
         c.ram_spare = [] { return (int64_t) 1 << 40; };
         const int64_t r = c.begin(ids_a(), {}, 0, 0, nullptr, std::string(64, '7'), "a");
@@ -652,7 +698,13 @@ int main() {
     std::vector<int64_t> a2;   // A's grown prompt (one more turn), needed by both the capture and the restart
     {
         Fake c(0);   // disk-first: park budget 0, every vacate is a refusal capture
-        c.disk_policy = [] { ConversationDiskPolicy p; int64_t m = 0; bool pw = false; p.configure("disk-first", true, std::nullopt, m, pw); return p; }();
+        c.disk_policy = [] {
+            ConversationDiskPolicy p;
+            int64_t m = 0;
+            bool pw = false;
+            p.configure("disk-first", true, std::nullopt, m, pw);
+            return p;
+        }();
         c.spill_fp = fp_of("model-7\nkv=fake\n");
         c.spill_dir = frozen;
         c.spill_cap = 2u << 30;   // room for both chats' snapshots beside the in-flight replacement
@@ -723,7 +775,13 @@ int main() {
     }   // ~Fake: persist_on_stop captures the live A (named now) and the parked B
     {
         Fake c2(0);
-        c2.disk_policy = [] { ConversationDiskPolicy p; int64_t m = 0; bool pw = false; p.configure("disk-first", true, std::nullopt, m, pw); return p; }();
+        c2.disk_policy = [] {
+            ConversationDiskPolicy p;
+            int64_t m = 0;
+            bool pw = false;
+            p.configure("disk-first", true, std::nullopt, m, pw);
+            return p;
+        }();
         c2.spill_fp = fp_of("model-7\nkv=fake\n");
         c2.spill_dir = frozen;
         c2.spill_cap = 2u << 30;
@@ -747,7 +805,13 @@ int main() {
     const std::string chat8(64, 'c');
     {
         Fake c(0);
-        c.disk_policy = [] { ConversationDiskPolicy p; int64_t m = 0; bool pw = false; p.configure("disk-first", true, std::nullopt, m, pw); return p; }();
+        c.disk_policy = [] {
+            ConversationDiskPolicy p;
+            int64_t m = 0;
+            bool pw = false;
+            p.configure("disk-first", true, std::nullopt, m, pw);
+            return p;
+        }();
         c.spill_fp = fp_of("model-8\nkv=fake\n");
         c.spill_dir = gate;
         c.spill_cap = 2u << 30;
@@ -953,8 +1017,13 @@ int main() {
         {
             // the tier saw nothing from the switches or retirements: they free RAM, they do not write files
             Fake c2(kParkBudget2);
-            c2.disk_policy = [] { ConversationDiskPolicy p; int64_t m = 0; bool pw = false;
-                                   p.configure("hybrid", true, std::nullopt, m, pw); return p; }();
+            c2.disk_policy = [] {
+                ConversationDiskPolicy p;
+                int64_t m = 0;
+                bool pw = false;
+                p.configure("hybrid", true, std::nullopt, m, pw);
+                return p;
+            }();
             c2.spill_fp = fp_of("model-9b\nkv=fake\n");   // 9b's fingerprint: its shutdown saves are listable
             c2.spill_dir = dedup_dir;
             c2.spill_cap = 1u << 30;
@@ -966,7 +1035,10 @@ int main() {
         }
     }
 
-    if (g_fail) { std::printf("FAIL\n"); return 1; }
+    if (g_fail) {
+        std::printf("FAIL\n");
+        return 1;
+    }
     std::printf("PASS\n");
     return 0;
 }

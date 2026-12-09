@@ -7,8 +7,8 @@
 #include "lamina/core/hash.hpp"
 
 #include <algorithm>
-#include <atomic>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -34,9 +34,9 @@
 #endif
 #else
 #include <fcntl.h>
-#include <unistd.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <unistd.h>
 #endif
 
 namespace lamina::core {
@@ -44,7 +44,8 @@ namespace lamina::core {
 namespace {
 
 // File item tags.
-constexpr uint32_t kItemTokens = 1, kItemImgs = 2, kItemCkptPos = 3, kItemCkptBase = 4, kItemKv = 1000, kItemMeta = 1001;
+constexpr uint32_t kItemTokens = 1, kItemImgs = 2, kItemCkptPos = 3, kItemCkptBase = 4, kItemKv = 1000,
+                   kItemMeta = 1001;
 constexpr uint64_t kMaxItem = 1ull << 31;   // one region's sanity bound (a 350K conversation's K/V is far under)
 constexpr uint64_t kMaxFile = 64ull << 30;
 constexpr uint32_t kLegacySpillFormat = 1;
@@ -86,8 +87,7 @@ namespace {
 /// form exists in the wild for a different slice ordering, and mixing the two silently corrupts checksums.
 /// This layout was derived numerically before being written down; the test binary re-checks it against the
 /// byte-at-a-time reference for every length and alignment.
-template<uint32_t Polynomial>
-const std::array<uint32_t, 8 * 256>& crc_tables() {
+template <uint32_t Polynomial> const std::array<uint32_t, 8 * 256>& crc_tables() {
     static const std::array<uint32_t, 8 * 256> t = [] {
         std::array<uint32_t, 8 * 256> tab{};
         auto step = [](uint32_t c, uint8_t b) {
@@ -111,8 +111,7 @@ const std::array<uint32_t, 8 * 256>& crc_tables() {
 }
 
 /// The plain 256-entry byte table - the reference walk's own - for the at-most-seven-byte tails.
-template<uint32_t Polynomial>
-const std::array<uint32_t, 256>& crc_byte_table() {
+template <uint32_t Polynomial> const std::array<uint32_t, 256>& crc_byte_table() {
     static const std::array<uint32_t, 256> tab = [] {
         std::array<uint32_t, 256> v{};
         for (uint32_t i = 0; i < 256; ++i) {
@@ -125,10 +124,9 @@ const std::array<uint32_t, 256>& crc_byte_table() {
     return tab;
 }
 
-}  // namespace
+}   // namespace
 
-template<uint32_t Polynomial>
-uint32_t sliced_crc(const uint8_t* p, size_t n) {
+template <uint32_t Polynomial> uint32_t sliced_crc(const uint8_t* p, size_t n) {
     // slicing-by-8: same polynomial and same result as the byte-at-a-time table walk, eight bytes per round.
     // The byte loop ran at roughly a byte per cycle and capped the spill write path near 250 MB/s while a Gen5
     // NVMe takes the same bytes at ~5 GB/s; the tables (8 x 1 KB) stay in L1.
@@ -142,17 +140,15 @@ uint32_t sliced_crc(const uint8_t* p, size_t n) {
         const uint32_t lo = get32(p), hi = get32(p + 4);
         c = tabs[0 * 256 + ((c ^ lo) & 0xFF)] ^ tabs[1 * 256 + (((c >> 8) ^ (lo >> 8)) & 0xFF)] ^
             tabs[2 * 256 + (((c >> 16) ^ (lo >> 16)) & 0xFF)] ^ tabs[3 * 256 + (((c >> 24) ^ (lo >> 24)) & 0xFF)] ^
-            tabs[4 * 256 + (hi & 0xFF)] ^ tabs[5 * 256 + ((hi >> 8) & 0xFF)] ^
-            tabs[6 * 256 + ((hi >> 16) & 0xFF)] ^ tabs[7 * 256 + ((hi >> 24) & 0xFF)];
+            tabs[4 * 256 + (hi & 0xFF)] ^ tabs[5 * 256 + ((hi >> 8) & 0xFF)] ^ tabs[6 * 256 + ((hi >> 16) & 0xFF)] ^
+            tabs[7 * 256 + ((hi >> 24) & 0xFF)];
     }
     for (; n; --n)   // the tail: the plain byte walk, at most seven bytes, through the plain byte table
         c = bytes[((c ^ *p++) & 0xFF)] ^ (c >> 8);
     return c ^ 0xFFFFFFFFu;
 }
 
-uint32_t crc32(const uint8_t* p, size_t n) {
-    return sliced_crc<0xEDB88320u>(p, n);
-}
+uint32_t crc32(const uint8_t* p, size_t n) { return sliced_crc<0xEDB88320u>(p, n); }
 
 #if defined(_WIN32) && defined(_M_X64)
 constexpr size_t kCrcStripe = 4096;
@@ -164,16 +160,14 @@ uint32_t advance_crc32c(uint32_t crc) {
         for (size_t byte = 0; byte < advance.size(); ++byte) {
             for (uint32_t bit = 1; bit < 256; bit <<= 1) {
                 uint64_t state = bit << (8 * byte);
-                for (size_t i = 0; i < kCrcStripe; i += sizeof(uint64_t))
-                    state = _mm_crc32_u64(state, 0);
+                for (size_t i = 0; i < kCrcStripe; i += sizeof(uint64_t)) state = _mm_crc32_u64(state, 0);
                 for (uint32_t value = 0; value < bit; ++value)
                     advance[byte][bit | value] = static_cast<uint32_t>(state) ^ advance[byte][value];
             }
         }
         return advance;
     }();
-    return table[0][crc & 255] ^ table[1][(crc >> 8) & 255] ^
-           table[2][(crc >> 16) & 255] ^ table[3][crc >> 24];
+    return table[0][crc & 255] ^ table[1][(crc >> 8) & 255] ^ table[2][(crc >> 16) & 255] ^ table[3][crc >> 24];
 }
 
 uint64_t crc32c_word(uint64_t crc, const uint8_t* p) {
@@ -202,8 +196,8 @@ uint32_t spill_crc32c(const void* data, size_t n) {
                 second = crc32c_word(second, p + kCrcStripe + i);
                 third = crc32c_word(third, p + 2 * kCrcStripe + i);
             }
-            crc = advance_crc32c(advance_crc32c(static_cast<uint32_t>(first)) ^
-                                 static_cast<uint32_t>(second)) ^ static_cast<uint32_t>(third);
+            crc = advance_crc32c(advance_crc32c(static_cast<uint32_t>(first)) ^ static_cast<uint32_t>(second)) ^
+                  static_cast<uint32_t>(third);
         }
         for (; n >= 8; n -= 8, p += 8) crc = crc32c_word(crc, p);
         for (; n; --n) crc = _mm_crc32_u8(static_cast<uint32_t>(crc), *p++);
@@ -218,7 +212,10 @@ uint64_t fnv(const void* p, size_t n, uint64_t h) {
     // (multiply does not distribute over xor), so there is no slicing equivalent; its serial 5-cycle
     // multiply is the floor of this hash, ~0.8 GB/s
     const uint8_t* b = (const uint8_t*) p;
-    for (size_t i = 0; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; }
+    for (size_t i = 0; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+    }
     return h;
 }
 
@@ -236,13 +233,17 @@ std::pair<uint32_t, uint64_t> hash_region(const void* p, size_t n, uint64_t fnv_
         const uint32_t lo = get32(b + i), hi = get32(b + i + 4);
         c = tabs[0 * 256 + ((c ^ lo) & 0xFF)] ^ tabs[1 * 256 + (((c >> 8) ^ (lo >> 8)) & 0xFF)] ^
             tabs[2 * 256 + (((c >> 16) ^ (lo >> 16)) & 0xFF)] ^ tabs[3 * 256 + (((c >> 24) ^ (lo >> 24)) & 0xFF)] ^
-            tabs[4 * 256 + (hi & 0xFF)] ^ tabs[5 * 256 + ((hi >> 8) & 0xFF)] ^
-            tabs[6 * 256 + ((hi >> 16) & 0xFF)] ^ tabs[7 * 256 + ((hi >> 24) & 0xFF)];
+            tabs[4 * 256 + (hi & 0xFF)] ^ tabs[5 * 256 + ((hi >> 8) & 0xFF)] ^ tabs[6 * 256 + ((hi >> 16) & 0xFF)] ^
+            tabs[7 * 256 + ((hi >> 24) & 0xFF)];
         uint64_t x = h;
         for (int k = 0; k < 8; ++k) x = (x ^ b[i + k]) * 1099511628211ull;   // unrolled by the compiler
         h = x;
     }
-    for (; i < n; ++i) { h ^= b[i]; h *= 1099511628211ull; c = crc_byte_table<0xEDB88320u>()[((c ^ b[i]) & 0xFF)] ^ (c >> 8); }
+    for (; i < n; ++i) {
+        h ^= b[i];
+        h *= 1099511628211ull;
+        c = crc_byte_table<0xEDB88320u>()[((c ^ b[i]) & 0xFF)] ^ (c >> 8);
+    }
     return {c ^ 0xFFFFFFFFu, h};
 }
 
@@ -264,8 +265,7 @@ class QueuedSnapshotOutput {
 
 public:
     explicit QueuedSnapshotOutput(const std::filesystem::path& path) {
-        buffer_ = static_cast<char*>(VirtualAlloc(nullptr, kBlock * kDepth,
-                                                  MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        buffer_ = static_cast<char*>(VirtualAlloc(nullptr, kBlock * kDepth, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         if (!buffer_) return;
         for (auto& slot : slots_) {
             slot.io.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -280,7 +280,8 @@ public:
             for (auto& slot : slots_) (void) wait(slot);
             CloseHandle(file_);
         }
-        for (auto& slot : slots_) if (slot.io.hEvent) CloseHandle(slot.io.hEvent);
+        for (auto& slot : slots_)
+            if (slot.io.hEvent) CloseHandle(slot.io.hEvent);
         if (buffer_) VirtualFree(buffer_, 0, MEM_RELEASE);
     }
     QueuedSnapshotOutput(const QueuedSnapshotOutput&) = delete;
@@ -289,7 +290,10 @@ public:
     explicit operator bool() const { return file_ != INVALID_HANDLE_VALUE && good_; }
     void write(const char* data, size_t size) {
         while (size && good_) {
-            if (!used_ && !wait(slots_[current_])) { good_ = false; break; }
+            if (!used_ && !wait(slots_[current_])) {
+                good_ = false;
+                break;
+            }
             const size_t count = std::min(size, kBlock - used_);
             std::memcpy(buffer_ + current_ * kBlock + used_, data, count);
             used_ += count;
@@ -301,8 +305,7 @@ public:
 
     void write_kv(const char* data, size_t size) {
         if (good_ && used_ && used_ % kAlignment == 0) good_ = submit(used_);
-        while (good_ && !used_ && size >= kBlock &&
-               reinterpret_cast<uintptr_t>(data) % kAlignment == 0) {
+        while (good_ && !used_ && size >= kBlock && reinterpret_cast<uintptr_t>(data) % kAlignment == 0) {
             good_ = wait(slots_[current_]) && submit(kBlock, data);
             if (!good_) return;
             data += kBlock;
@@ -319,18 +322,19 @@ public:
             std::memset(buffer_ + current_ * kBlock + used_, 0, aligned - used_);
             if (!submit(aligned)) return false;
         }
-        for (auto& slot : slots_) if (!wait(slot)) return false;
+        for (auto& slot : slots_)
+            if (!wait(slot)) return false;
         if (!padded) return FlushFileBuffers(file_) != 0;
 
         CloseHandle(file_);
         file_ = INVALID_HANDLE_VALUE;
-        HANDLE tail = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                                  FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE tail =
+            CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (tail == INVALID_HANDLE_VALUE) return false;
         LARGE_INTEGER end{};
         end.QuadPart = size;
-        const bool ok = SetFilePointerEx(tail, end, nullptr, FILE_BEGIN) &&
-                        SetEndOfFile(tail) && FlushFileBuffers(tail);
+        const bool ok =
+            SetFilePointerEx(tail, end, nullptr, FILE_BEGIN) && SetEndOfFile(tail) && FlushFileBuffers(tail);
         CloseHandle(tail);
         return ok;
     }
@@ -348,7 +352,8 @@ private:
         slot.io.Offset = static_cast<DWORD>(offset_);
         slot.io.OffsetHigh = static_cast<DWORD>(offset_ >> 32);
         if (!WriteFile(file_, data ? data : buffer_ + current_ * kBlock, static_cast<DWORD>(size), nullptr, &slot.io) &&
-            GetLastError() != ERROR_IO_PENDING) return false;
+            GetLastError() != ERROR_IO_PENDING)
+            return false;
         slot.submitted = static_cast<DWORD>(size);
         offset_ += size;
         current_ = (current_ + 1) % kDepth;
@@ -368,9 +373,11 @@ private:
 class BufferedSnapshotInput {
 public:
     explicit BufferedSnapshotInput(const std::filesystem::path& path)
-        : handle_(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr)) {}
-    ~BufferedSnapshotInput() { if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_); }
+        : handle_(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_SEQUENTIAL_SCAN, nullptr)) {}
+    ~BufferedSnapshotInput() {
+        if (handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+    }
     BufferedSnapshotInput(const BufferedSnapshotInput&) = delete;
     BufferedSnapshotInput& operator=(const BufferedSnapshotInput&) = delete;
 
@@ -404,18 +411,16 @@ class QueuedSnapshotInput {
     };
 
 public:
-    QueuedSnapshotInput(const std::filesystem::path& path, uint64_t size)
-        : size_(size) {
+    QueuedSnapshotInput(const std::filesystem::path& path, uint64_t size) : size_(size) {
         if (size < (64ull << 20)) return;
-        buffer_ = static_cast<char*>(VirtualAlloc(nullptr, kBlock * kDepth,
-                                                  MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        buffer_ = static_cast<char*>(VirtualAlloc(nullptr, kBlock * kDepth, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         if (!buffer_) return;
         for (auto& slot : slots_) {
             slot.io.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             if (!slot.io.hEvent) return;
         }
-        file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                            nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+        file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
         if (file_ != INVALID_HANDLE_VALUE) {
             for (size_t i = 0; i < kDepth && good_; ++i) good_ = submit(i);
         }
@@ -423,28 +428,28 @@ public:
     ~QueuedSnapshotInput() {
         if (file_ != INVALID_HANDLE_VALUE) {
             CancelIoEx(file_, nullptr);
-            for (auto& slot : slots_) if (slot.expected) {
-                DWORD count = 0;
-                (void) GetOverlappedResult(file_, &slot.io, &count, TRUE);
-            }
+            for (auto& slot : slots_)
+                if (slot.expected) {
+                    DWORD count = 0;
+                    (void) GetOverlappedResult(file_, &slot.io, &count, TRUE);
+                }
             CloseHandle(file_);
         }
-        for (auto& slot : slots_) if (slot.io.hEvent) CloseHandle(slot.io.hEvent);
+        for (auto& slot : slots_)
+            if (slot.io.hEvent) CloseHandle(slot.io.hEvent);
         if (buffer_) VirtualFree(buffer_, 0, MEM_RELEASE);
     }
     QueuedSnapshotInput(const QueuedSnapshotInput&) = delete;
     QueuedSnapshotInput& operator=(const QueuedSnapshotInput&) = delete;
 
-    template<class Sink>
-    size_t transfer(size_t size, Sink sink) {
+    template <class Sink> size_t transfer(size_t size, Sink sink) {
         if (file_ == INVALID_HANDLE_VALUE) return 0;
         size_t moved = 0;
         while (moved < size && good_) {
             if (available_ == 0) {
                 auto& slot = slots_[current_];
                 DWORD count = 0;
-                if (!slot.expected || !GetOverlappedResult(file_, &slot.io, &count, TRUE) ||
-                    count != slot.expected) {
+                if (!slot.expected || !GetOverlappedResult(file_, &slot.io, &count, TRUE) || count != slot.expected) {
                     good_ = false;
                     break;
                 }
@@ -472,7 +477,8 @@ private:
         slot.io.Offset = static_cast<DWORD>(next_);
         slot.io.OffsetHigh = static_cast<DWORD>(next_ >> 32);
         if (!ReadFile(file_, buffer_ + index * kBlock, static_cast<DWORD>(kBlock), nullptr, &slot.io) &&
-            GetLastError() != ERROR_IO_PENDING) return false;
+            GetLastError() != ERROR_IO_PENDING)
+            return false;
         slot.expected = static_cast<DWORD>(std::min<uint64_t>(size_ - next_, kBlock));
         next_ += kBlock;
         return true;
@@ -491,27 +497,28 @@ private:
 
 class SnapshotInput {
 public:
-    SnapshotInput(const std::filesystem::path& path, uint64_t size) : path_(path) {
-        direct_.emplace(path, size);
-    }
+    SnapshotInput(const std::filesystem::path& path, uint64_t size) : path_(path) { direct_.emplace(path, size); }
     bool read(char* bytes, size_t size) {
         char* dest = bytes;
-        const size_t moved = direct_ ? direct_->transfer(size, [&](const char* data, size_t count) {
-            std::memcpy(dest, data, count);
-            dest += count;
-        }) : 0;
+        const size_t moved = direct_ ? direct_->transfer(size,
+                                                         [&](const char* data, size_t count) {
+                                                             std::memcpy(dest, data, count);
+                                                             dest += count;
+                                                         })
+                                     : 0;
         position_ += moved;
         if (moved == size) return true;
         if (!open_buffered() || !buffered_->read(bytes + moved, size - moved)) return false;
         position_ += size - moved;
         return true;
     }
-    template<class Allocator>
-    bool read_into(std::vector<uint8_t, Allocator>& dest, size_t size) {
-        const size_t moved = direct_ ? direct_->transfer(size, [&](const char* data, size_t count) {
-            const auto* begin = reinterpret_cast<const uint8_t*>(data);
-            dest.insert(dest.end(), begin, begin + count);
-        }) : 0;
+    template <class Allocator> bool read_into(std::vector<uint8_t, Allocator>& dest, size_t size) {
+        const size_t moved = direct_ ? direct_->transfer(size,
+                                                         [&](const char* data, size_t count) {
+                                                             const auto* begin = reinterpret_cast<const uint8_t*>(data);
+                                                             dest.insert(dest.end(), begin, begin + count);
+                                                         })
+                                     : 0;
         position_ += moved;
         if (moved == size) return true;
         if (!open_buffered()) return false;
@@ -528,8 +535,7 @@ public:
     }
 
     bool skip(uint32_t size) {
-        const size_t moved = direct_ && size <= (8u << 20) ?
-            direct_->transfer(size, [](const char*, size_t) {}) : 0;
+        const size_t moved = direct_ && size <= (8u << 20) ? direct_->transfer(size, [](const char*, size_t) {}) : 0;
         position_ += moved;
         if (moved == size) return true;
         if (!open_buffered() || !buffered_->seek(position_ + size - moved)) return false;
@@ -551,8 +557,8 @@ private:
     uint64_t position_ = 0;
 };
 // The caller owns the destination until this function has drained every request.
-bool read_aligned_kv(const std::filesystem::path& path, uint64_t offset,
-                     uint8_t* dest, size_t size, const std::function<void(size_t)>& report) {
+bool read_aligned_kv(const std::filesystem::path& path, uint64_t offset, uint8_t* dest, size_t size,
+                     const std::function<void(size_t)>& report) {
     constexpr size_t block = 8u << 20;
     constexpr size_t depth = 4;
     struct Requests {
@@ -578,8 +584,8 @@ bool read_aligned_kv(const std::filesystem::path& path, uint64_t offset,
             return valid;
         }
     };
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
-                              nullptr, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                              FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     Requests queue{file};
     for (auto& io : queue.io) {
@@ -595,19 +601,19 @@ bool read_aligned_kv(const std::filesystem::path& path, uint64_t offset,
         io.Offset = static_cast<DWORD>(absolute);
         io.OffsetHigh = static_cast<DWORD>(absolute >> 32);
         const auto count = static_cast<DWORD>(std::min(block, size - pos));
-        if (!ReadFile(file, dest + pos, count, nullptr, &io) && GetLastError() != ERROR_IO_PENDING)
-            return false;
+        if (!ReadFile(file, dest + pos, count, nullptr, &io) && GetLastError() != ERROR_IO_PENDING) return false;
         queue.expected[i] = count;
     }
-    for (size_t i = 0; i < depth; ++i) if (!queue.wait(i)) return false;
+    for (size_t i = 0; i < depth; ++i)
+        if (!queue.wait(i)) return false;
     return true;
 }
 #endif
 
 bool flush_file(const std::filesystem::path& path) {
 #if defined(_WIN32)
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
     if (h == INVALID_HANDLE_VALUE) return false;
     const bool ok = FlushFileBuffers(h) != 0;
     CloseHandle(h);
@@ -623,8 +629,8 @@ bool flush_file(const std::filesystem::path& path) {
 
 bool publish_file(const std::filesystem::path& from, const std::filesystem::path& to, bool replace) {
 #if defined(_WIN32)
-    return MoveFileExW(from.c_str(), to.c_str(),
-                       MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0)) != 0;
+    return MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0)) !=
+           0;
 #else
     if (replace) {
         if (::rename(from.c_str(), to.c_str()) != 0) return false;
@@ -700,27 +706,45 @@ bool spill_read_tokens(const std::filesystem::path& path, uint64_t fp_text_len, 
     uint8_t header[8];
     std::ifstream f(path, std::ios::binary);
     if (!f.read(reinterpret_cast<char*>(header), sizeof header) || get32(header) != kSpillMagic) {
-        err = "not a snapshot"; return false;
+        err = "not a snapshot";
+        return false;
     }
     const uint32_t format = get32(header + 4);
     if (!supported_spill_format(format)) {
-        err = "snapshot format version"; return false;
+        err = "snapshot format version";
+        return false;
     }
-    if (!f.seekg((std::streamoff) at) || !f.read((char*) ih, sizeof ih)) { err = "snapshot: no token region"; return false; }
-    if (get32(ih) != kItemTokens) { err = "snapshot: the token region is out of order"; return false; }
+    if (!f.seekg((std::streamoff) at) || !f.read((char*) ih, sizeof ih)) {
+        err = "snapshot: no token region";
+        return false;
+    }
+    if (get32(ih) != kItemTokens) {
+        err = "snapshot: the token region is out of order";
+        return false;
+    }
     const uint32_t len = get32(ih + 4), crc = get32(ih + 8);
-    if (len == 0 || len % 8 || len > kMaxItem) { err = "snapshot: a bad token region"; return false; }
+    if (len == 0 || len % 8 || len > kMaxItem) {
+        err = "snapshot: a bad token region";
+        return false;
+    }
     std::vector<uint8_t> buf(len);
-    if (!f.read((char*) buf.data(), (std::streamsize) len)) { err = "snapshot: the token region is truncated"; return false; }
-    const uint32_t actual_crc = format == kLegacySpillFormat ? crc32(buf.data(), len) :
-                                format == kChecksummedSpillFormat ? spill_crc32c(buf.data(), len) : 0;
-    if (actual_crc != crc) { err = "snapshot: the token region's checksum fails"; return false; }
+    if (!f.read((char*) buf.data(), (std::streamsize) len)) {
+        err = "snapshot: the token region is truncated";
+        return false;
+    }
+    const uint32_t actual_crc = format == kLegacySpillFormat        ? crc32(buf.data(), len)
+                                : format == kChecksummedSpillFormat ? spill_crc32c(buf.data(), len)
+                                                                    : 0;
+    if (actual_crc != crc) {
+        err = "snapshot: the token region's checksum fails";
+        return false;
+    }
     tokens.resize(len / 8);
     std::memcpy(tokens.data(), buf.data(), len);
     return true;
 }
 
-}  // namespace
+}   // namespace
 
 uint64_t SpillFingerprint::hash_text(const std::string& s) { return fnv(s.data(), s.size(), kFnv0); }
 
@@ -739,7 +763,8 @@ uint64_t spill_tick() {
 /// tier's logical use-clock, which orders the LRU and resets each start).
 uint64_t now_epoch() {
     return (uint64_t) std::chrono::duration_cast<std::chrono::seconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
 }
 
 // ---------------------------------------------------------------- the snapshot file
@@ -759,8 +784,7 @@ static bool writable_snapshot(const SpillSnapshot& snap, const SpillFingerprint&
     for (size_t i = 1; i < snap.ckpt_pos.size(); ++i)
         if (snap.ckpt_pos[i] <= snap.ckpt_pos[i - 1]) return false;
     return snap.ckpts.size() == snap.ckpt_pos.size() && snap.ckpts.size() <= kItemKv - kItemCkptBase &&
-           fp.text.size() <= UINT32_MAX && snap.tokens.size() <= kMaxItem / 8 &&
-           snap.imgs.size() <= kMaxItem / 16 &&
+           fp.text.size() <= UINT32_MAX && snap.tokens.size() <= kMaxItem / 8 && snap.imgs.size() <= kMaxItem / 16 &&
            file_bytes(snap, fp) <= kMaxFile &&
            std::all_of(snap.ckpts.begin(), snap.ckpts.end(), [](const auto& c) { return c.size() <= kMaxItem; });
 }
@@ -768,7 +792,10 @@ static bool writable_snapshot(const SpillSnapshot& snap, const SpillFingerprint&
 bool spill_write_file(const std::filesystem::path& path, const SpillSnapshot& snap, const SpillFingerprint& fp,
                       uint64_t& written, std::string& err) {
     written = 0;
-    if (!writable_snapshot(snap, fp)) { err = "snapshot exceeds its format limits"; return false; }
+    if (!writable_snapshot(snap, fp)) {
+        err = "snapshot exceeds its format limits";
+        return false;
+    }
     const uint64_t total = file_bytes(snap, fp);
     auto write_snapshot = [&](auto& f) {
         std::vector<uint8_t> buf;
@@ -811,8 +838,7 @@ bool spill_write_file(const std::filesystem::path& path, const SpillSnapshot& sn
         if (!snap.kv.empty()) {
             const auto* data = reinterpret_cast<const char*>(snap.kv.data());
 #if defined(_WIN32)
-            if constexpr (requires { f.write_kv(data, snap.kv.size()); })
-                f.write_kv(data, snap.kv.size());
+            if constexpr (requires { f.write_kv(data, snap.kv.size()); }) f.write_kv(data, snap.kv.size());
             else
 #endif
                 f.write(data, (std::streamsize) snap.kv.size());
@@ -838,7 +864,10 @@ bool spill_write_file(const std::filesystem::path& path, const SpillSnapshot& sn
     }
 #endif
     std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f) { err = "cannot open " + path.string(); return false; }
+    if (!f) {
+        err = "cannot open " + path.string();
+        return false;
+    }
     restrict_to_owner(path);
     write_snapshot(f);
     f.close();
@@ -852,13 +881,16 @@ bool spill_write_file(const std::filesystem::path& path, const SpillSnapshot& sn
     return true;
 }
 
-bool spill_read_file(const std::filesystem::path& path, const SpillFingerprint& fp, SpillSnapshot& snap,
-                     uint64_t& read, std::string& err, const SpillReadProgress& progress) {
+bool spill_read_file(const std::filesystem::path& path, const SpillFingerprint& fp, SpillSnapshot& snap, uint64_t& read,
+                     std::string& err, const SpillReadProgress& progress) {
     read = 0;
     err.clear();
     std::error_code ec;
     const uint64_t fsz = (uint64_t) std::filesystem::file_size(path, ec);
-    if (ec || fsz < kHeaderBytes + 40 || fsz > kMaxFile) { err = "snapshot file unreadable"; return false; }
+    if (ec || fsz < kHeaderBytes + 40 || fsz > kMaxFile) {
+        err = "snapshot file unreadable";
+        return false;
+    }
 #if defined(_WIN32)
     SnapshotInput f(path, fsz);
 #else
@@ -880,23 +912,31 @@ bool spill_read_file(const std::filesystem::path& path, const SpillFingerprint& 
     };
     uint8_t header[kHeaderBytes];
     if (!read_region(header, sizeof header) || get32(header) != kSpillMagic) {
-        err = "not a snapshot"; return false;
+        err = "not a snapshot";
+        return false;
     }
     const uint32_t format = get32(header + 4);
     const bool legacy = format == kLegacySpillFormat;
     const bool aligned = format == kSpillFormat;
-    if (!supported_spill_format(format)) { err = "snapshot format version"; return false; }
+    if (!supported_spill_format(format)) {
+        err = "snapshot format version";
+        return false;
+    }
     const uint64_t fp_hash = get64(header + 8);
     const uint32_t fp_len = get32(header + 16);
     if (fp_hash != fp.hash || fp_len != fp.text.size() || fp_len > fsz - at) {
-        err = "snapshot: another model or configuration"; return false;
+        err = "snapshot: another model or configuration";
+        return false;
     }
 #if defined(_WIN32)
     const bool skipped = f.skip(fp_len);
 #else
     const bool skipped = bool(f.seekg(fp_len, std::ios::cur));
 #endif
-    if (!skipped) { err = "snapshot: truncated fingerprint"; return false; }
+    if (!skipped) {
+        err = "snapshot: truncated fingerprint";
+        return false;
+    }
     at += fp_len;
 
     SpillSnapshot s;
@@ -926,21 +966,29 @@ bool spill_read_file(const std::filesystem::path& path, const SpillFingerprint& 
     };
     for (;;) {
         uint8_t item_header[kItemHeaderBytes];
-        if (!read_region(item_header, 4)) { err = "snapshot: missing trailer"; return false; }
+        if (!read_region(item_header, 4)) {
+            err = "snapshot: missing trailer";
+            return false;
+        }
         const uint32_t tag = get32(item_header);
         if (tag == kSpillMagic) break;
         if (!read_region(item_header + 4, sizeof item_header - 4)) {
-            err = "snapshot: truncated item"; return false;
+            err = "snapshot: truncated item";
+            return false;
         }
         const uint32_t len = get32(item_header + 4);
         const uint32_t crc = get32(item_header + 8);
-        if (len > kMaxItem || len > fsz - at) { err = "snapshot: a region runs past the file"; return false; }
+        if (len > kMaxItem || len > fsz - at) {
+            err = "snapshot: a region runs past the file";
+            return false;
+        }
         uint8_t* payload = nullptr;
         if (aligned && tag == kItemKv) {
             const uint64_t offset = kv_file_offset(at, expected_kv);
             if (!saw_meta || saw_kv || len || crc || offset > fsz || fsz - offset < 20 ||
                 expected_kv != fsz - offset - 20 || expected_kv > SIZE_MAX) {
-                err = "snapshot: invalid K/V extent"; return false;
+                err = "snapshot: invalid K/V extent";
+                return false;
             }
             s.kv.reserve_fresh((size_t) expected_kv);
             at = offset;
@@ -949,14 +997,13 @@ bool spill_read_file(const std::filesystem::path& path, const SpillFingerprint& 
             if (expected_kv >= kDirectKvThreshold) {
                 const uint64_t direct_size = expected_kv & ~(uint64_t(kSpillAlignment) - 1);
                 uint64_t completed = 0;
-                loaded = read_aligned_kv(path, offset, s.kv.data(), (size_t) direct_size,
-                    [&](size_t bytes) {
-                        completed += bytes;
-                        if (progress && offset + completed - reported >= (128ull << 20)) {
-                            progress(offset + completed, fsz);
-                            reported = offset + completed;
-                        }
-                    });
+                loaded = read_aligned_kv(path, offset, s.kv.data(), (size_t) direct_size, [&](size_t bytes) {
+                    completed += bytes;
+                    if (progress && offset + completed - reported >= (128ull << 20)) {
+                        progress(offset + completed, fsz);
+                        reported = offset + completed;
+                    }
+                });
                 if (loaded) {
                     at += direct_size;
                     loaded = f.seek_buffered(at) &&
@@ -967,12 +1014,14 @@ bool spill_read_file(const std::filesystem::path& path, const SpillFingerprint& 
             if (!loaded) {
                 at = offset;
                 if (!f.seek_buffered(offset) || (expected_kv && !read_region(s.kv.data(), (size_t) expected_kv))) {
-                    err = "snapshot: truncated K/V"; return false;
+                    err = "snapshot: truncated K/V";
+                    return false;
                 }
             }
 #else
             if (!f.seekg(offset) || (expected_kv && !read_region(s.kv.data(), (size_t) expected_kv))) {
-                err = "snapshot: truncated K/V"; return false;
+                err = "snapshot: truncated K/V";
+                return false;
             }
 #endif
             stream = fnv(item_header, sizeof item_header, stream);
@@ -980,7 +1029,10 @@ bool spill_read_file(const std::filesystem::path& path, const SpillFingerprint& 
             continue;
         }
         if (tag == kItemKv) {
-            if (saw_meta) { err = "snapshot: K/V after metadata"; return false; }
+            if (saw_meta) {
+                err = "snapshot: K/V after metadata";
+                return false;
+            }
             const size_t offset = kvbuf.size();
             if (!saw_kv && len) kvbuf.reserve((size_t) (fsz - at));
             if (len) {
@@ -1015,30 +1067,43 @@ bool spill_read_file(const std::filesystem::path& path, const SpillFingerprint& 
         }
         const auto [crc_of, next_stream] = aligned ? std::pair{0u, stream} : checksum(payload, len, stream);
         stream = next_stream;
-        if (crc_of != crc) { err = "snapshot: a region's checksum fails"; return false; }
+        if (crc_of != crc) {
+            err = "snapshot: a region's checksum fails";
+            return false;
+        }
         const uint8_t* p = payload;
         switch (tag) {
             case kItemTokens:
-                if (len % 8) { err = "snapshot: a bad token region"; return false; }
+                if (len % 8) {
+                    err = "snapshot: a bad token region";
+                    return false;
+                }
                 s.tokens.resize(len / 8);
                 if (len) std::memcpy(s.tokens.data(), p, len);
                 saw_tokens = true;
                 break;
             case kItemImgs:
-                if (len % 16) { err = "snapshot: a bad image-key region"; return false; }
+                if (len % 16) {
+                    err = "snapshot: a bad image-key region";
+                    return false;
+                }
                 s.imgs.resize(len / 16);
                 if (len) std::memcpy(s.imgs.data(), p, len);
                 break;
             case kItemCkptPos:
-                if (len % 8) { err = "snapshot: a bad chain region"; return false; }
+                if (len % 8) {
+                    err = "snapshot: a bad chain region";
+                    return false;
+                }
                 s.ckpt_pos.resize(len / 8);
                 if (len) std::memcpy(s.ckpt_pos.data(), p, len);
                 break;
-            case kItemKv:
-                saw_kv = true;
-                break;
+            case kItemKv: saw_kv = true; break;
             case kItemMeta:
-                if (len != 16) { err = "snapshot: a bad meta region"; return false; }
+                if (len != 16) {
+                    err = "snapshot: a bad meta region";
+                    return false;
+                }
                 saw_meta = true;
                 s.kv_cells = (int64_t) get64(p);
                 expected_kv = get64(p + 8);
@@ -1048,31 +1113,54 @@ bool spill_read_file(const std::filesystem::path& path, const SpillFingerprint& 
                 }
                 break;
             default:
-                if (tag >= kItemCkptBase && tag < kItemCkptBase + 4096)
-                    ckpts[tag] = std::move(region);
-                else { err = "snapshot: an unknown region"; return false; }
+                if (tag >= kItemCkptBase && tag < kItemCkptBase + 4096) ckpts[tag] = std::move(region);
+                else {
+                    err = "snapshot: an unknown region";
+                    return false;
+                }
         }
     }
     if (!finish_hash()) return false;
-    if (!saw_tokens || !saw_kv || !saw_meta) { err = "snapshot: incomplete"; return false; }
+    if (!saw_tokens || !saw_kv || !saw_meta) {
+        err = "snapshot: incomplete";
+        return false;
+    }
     uint8_t trailer[16];
-    if (!read_region(trailer, sizeof trailer)) { err = "snapshot: truncated trailer"; return false; }
+    if (!read_region(trailer, sizeof trailer)) {
+        err = "snapshot: truncated trailer";
+        return false;
+    }
     const uint64_t total = get64(trailer);
     const uint64_t want = get64(trailer + 8);
-    if (total != fsz || at != fsz) { err = "snapshot: its length record disagrees"; return false; }
-    if (stream != want) { err = "snapshot: the stream checksum fails"; return false; }
+    if (total != fsz || at != fsz) {
+        err = "snapshot: its length record disagrees";
+        return false;
+    }
+    if (stream != want) {
+        err = "snapshot: the stream checksum fails";
+        return false;
+    }
     if (!aligned && !kvbuf.empty()) s.kv.assign(kvbuf.data(), kvbuf.size());   // v1/v2 path: one copy into the image
 
     s.ckpts.reserve(s.ckpt_pos.size());
     uint64_t ckpt_bytes = 0;
     for (size_t i = 0; i < s.ckpt_pos.size(); ++i) {
         const auto o = ckpts.find(kItemCkptBase + (uint32_t) i);
-        if (o == ckpts.end()) { err = "snapshot: a checkpoint buffer is missing"; return false; }
+        if (o == ckpts.end()) {
+            err = "snapshot: a checkpoint buffer is missing";
+            return false;
+        }
         if (i == 0) ckpt_bytes = o->second.size();
-        else if (o->second.size() != ckpt_bytes) { err = "snapshot: checkpoint buffers of different sizes"; return false; }
+        else if (o->second.size() != ckpt_bytes) {
+            err = "snapshot: checkpoint buffers of different sizes";
+            return false;
+        }
         s.ckpts.push_back(std::move(o->second));
     }
-    if (s.ckpt_pos.empty()) { err = "snapshot: an empty chain"; return false; }
+    if (s.ckpt_pos.empty()) {
+        err = "snapshot: an empty chain";
+        return false;
+    }
     for (size_t i = 0; i < s.ckpt_pos.size(); ++i) {
         const int64_t p = s.ckpt_pos[i];
         if (p <= 0 || p > (int64_t) s.tokens.size() || (i > 0 && p <= s.ckpt_pos[i - 1])) {
@@ -1088,10 +1176,14 @@ bool spill_read_file(const std::filesystem::path& path, const SpillFingerprint& 
 bool spill_read_header(const std::filesystem::path& path, uint64_t& fp_hash, uint64_t& fp_text_len, std::string& err) {
     std::ifstream f(path, std::ios::binary);
     uint8_t h[kHeaderBytes];
-    if (!f || !f.read((char*) h, (std::streamsize) sizeof h)) { err = "snapshot header unreadable"; return false; }
+    if (!f || !f.read((char*) h, (std::streamsize) sizeof h)) {
+        err = "snapshot header unreadable";
+        return false;
+    }
     const auto format = get32(h + 4);
     if (get32(h) != kSpillMagic || !supported_spill_format(format)) {
-        err = "not a snapshot"; return false;
+        err = "not a snapshot";
+        return false;
     }
     fp_hash = get64(h + 8);
     fp_text_len = get32(h + 16);
@@ -1106,8 +1198,8 @@ std::string sanitize_chat_name(std::string_view raw) {
     std::string out;
     for (size_t i = 0; i < raw.size() && i < 64; ++i) {
         const char c = raw[i];
-        const bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                          c == '_' || c == '-';
+        const bool safe =
+            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
         out += safe ? c : '-';
     }
     return out;
@@ -1135,13 +1227,12 @@ bool is_hex64(std::string_view key) {
 bool is_short_key(std::string_view value) {
     if (value.empty() || value.size() > 140) return false;
     for (const char c : value)
-        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-              c == '_' || c == '-')) return false;
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'))
+            return false;
     const size_t dash = value.find_last_of('-');
     if (dash != std::string_view::npos) {
         const std::string_view tail = value.substr(dash + 1);
-        if (tail.size() == 8 && tail.find_first_not_of("0123456789abcdef") == std::string_view::npos)
-            return true;
+        if (tail.size() == 8 && tail.find_first_not_of("0123456789abcdef") == std::string_view::npos) return true;
     }
     return value.size() <= 64;
 }
@@ -1157,18 +1248,18 @@ struct ConversationSpill::Impl {
     SpillBudget budget;
     uint64_t min_free = 0;
     SpillCost cost;
-    std::vector<SpillEntry> entries;               // oldest serial first
-    std::unordered_map<uint64_t, size_t> index;    // serial -> position
+    std::vector<SpillEntry> entries;              // oldest serial first
+    std::unordered_map<uint64_t, size_t> index;   // serial -> position
     uint64_t next_serial = 1;
     uint64_t use_clock = 0;
     uint64_t generation = 0;
-    uint64_t idle_expiry = 0;          // seconds an untouched snapshot survives; 0: never expires
+    uint64_t idle_expiry = 0;   // seconds an untouched snapshot survives; 0: never expires
     size_t expirations = 0;
     size_t evictions = 0;
-    uint64_t reclaimed = 0;              // bytes the LRU evictions gave back to the budget
-    size_t replacements = 0;             // older generations of a chat retired when its newer snapshot committed
+    uint64_t reclaimed = 0;    // bytes the LRU evictions gave back to the budget
+    size_t replacements = 0;   // older generations of a chat retired when its newer snapshot committed
     size_t invalidations = 0;
-    size_t conversations = 0;          // distinct chats the entries describe (recomputed by reindex)
+    size_t conversations = 0;   // distinct chats the entries describe (recomputed by reindex)
 
     bool expired_now(const SpillEntry& e) const {
         // an entry retires when it has passed either the expiry in force now or the one in force at its last
@@ -1196,7 +1287,10 @@ struct ConversationSpill::Impl {
         std::vector<size_t> parent(n);
         for (size_t i = 0; i < n; ++i) parent[i] = i;
         const auto root = [&](size_t x) {
-            while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+            while (parent[x] != x) {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
             return x;
         };
         for (size_t i = 0; i < n; ++i)
@@ -1205,10 +1299,13 @@ struct ConversationSpill::Impl {
                 const std::vector<int64_t>& a = entries[i].tokens;
                 const std::vector<int64_t>& b = entries[j].tokens;
                 const size_t m = std::min(a.size(), b.size());
-                if (!std::equal(a.begin(), a.begin() + (std::ptrdiff_t) m,
-                                b.begin(), b.begin() + (std::ptrdiff_t) m)) continue;
+                if (!std::equal(a.begin(), a.begin() + (std::ptrdiff_t) m, b.begin(), b.begin() + (std::ptrdiff_t) m))
+                    continue;
                 const size_t ra = root(i), rb = root(j);
-                if (ra != rb) { parent[ra] = rb; --conversations; }
+                if (ra != rb) {
+                    parent[ra] = rb;
+                    --conversations;
+                }
             }
     }
     size_t find(uint64_t serial) const {
@@ -1232,11 +1329,11 @@ struct ConversationSpill::Impl {
         t += ".tmp";
         std::ostringstream index_text;
         index_text << "# lamina conversation spill index v2\n"
-          << "fingerprint " << q(fp.text) << "\n";
+                   << "fingerprint " << q(fp.text) << "\n";
         for (const SpillEntry& e : entries) {
             index_text << "entry " << e.serial << " " << e.bytes << " " << e.stamp << " " << e.idle_at << " "
-              << e.idle_expiry << " " << e.tokens.size() << " "
-              << e.kv_cells << " " << e.kv_bytes << " " << e.ckpt_pos.size() << " " << e.imgs.size();
+                       << e.idle_expiry << " " << e.tokens.size() << " " << e.kv_cells << " " << e.kv_bytes << " "
+                       << e.ckpt_pos.size() << " " << e.imgs.size();
             for (const int64_t pos : e.ckpt_pos) index_text << " " << pos;
             for (const ImgKey& im : e.imgs) index_text << " " << im.start << ":" << im.hash;
             if (!e.chat.empty()) index_text << " " << e.chat << " " << e.revision;
@@ -1248,8 +1345,8 @@ struct ConversationSpill::Impl {
         }
         const std::string contents = std::move(index_text).str();
         uint64_t free_now = 0;
-        if (!volume_free(dir, free_now) || free_now < min_free ||
-            contents.size() + 65536 > free_now - min_free) return false;
+        if (!volume_free(dir, free_now) || free_now < min_free || contents.size() + 65536 > free_now - min_free)
+            return false;
         std::ofstream f(t, std::ios::binary | std::ios::trunc);
         if (!f) return false;
         f.write(contents.data(), (std::streamsize) contents.size());
@@ -1271,7 +1368,8 @@ struct ConversationSpill::Impl {
     bool evict_lru_locked(const std::string& protected_chat = {}, uint64_t protected_serial = 0) {
         size_t pick = entries.size();
         for (size_t i = 0; i < entries.size(); ++i)
-            if (entries[i].serial != protected_serial && (protected_chat.empty() || entries[i].chat != protected_chat) &&
+            if (entries[i].serial != protected_serial &&
+                (protected_chat.empty() || entries[i].chat != protected_chat) &&
                 (pick == entries.size() || entries[i].stamp < entries[pick].stamp))
                 pick = i;
         if (pick == entries.size()) return false;
@@ -1299,7 +1397,10 @@ size_t ConversationSpill::open(const std::filesystem::path& dir, const std::stri
     in.idle_expiry = idle_expiry_s;
     in.fp = fp;
     in.prefix = file_prefix.empty() ? "conv" : file_prefix;
-    if (!fp.valid() || cap == 0) { err = "the disk tier is off"; return 0; }
+    if (!fp.valid() || cap == 0) {
+        err = "the disk tier is off";
+        return 0;
+    }
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     if (ec || !std::filesystem::is_directory(dir, ec)) {
@@ -1328,8 +1429,7 @@ size_t ConversationSpill::open(const std::filesystem::path& dir, const std::stri
                 if (b != std::string::npos) rest = rest.substr(b);
                 std::string text;
                 // Older writers placed literal newlines inside this quoted field.
-                while (!unq(rest, text) && rest.size() < in.fp.text.size() * 2 + 2 &&
-                       std::getline(f, line)) {
+                while (!unq(rest, text) && rest.size() < in.fp.text.size() * 2 + 2 && std::getline(f, line)) {
                     if (!line.empty() && line.back() == '\r') line.pop_back();
                     rest += '\n';
                     rest += line;
@@ -1349,11 +1449,13 @@ size_t ConversationSpill::open(const std::filesystem::path& dir, const std::stri
             // take the timer from the snapshot file's own last write: first save, never rewritten in place.
             uint64_t a = 0;
             if (!(ls >> serial >> bytes >> stamp >> a)) continue;
-            if (a >= 1000000000ull) { idle_at = a; if (!(ls >> e.idle_expiry >> tokens)) continue; }
-            else tokens = (int64_t) a;
+            if (a >= 1000000000ull) {
+                idle_at = a;
+                if (!(ls >> e.idle_expiry >> tokens)) continue;
+            } else tokens = (int64_t) a;
             if (!(ls >> kv_cells >> kv_bytes >> n_ckpts >> n_imgs)) continue;
-            if (serial == 0 || bytes == 0 || tokens <= 0 || tokens > (int64_t)(kMaxItem / 8) ||
-                n_ckpts == 0 || n_ckpts > 4096)
+            if (serial == 0 || bytes == 0 || tokens <= 0 || tokens > (int64_t) (kMaxItem / 8) || n_ckpts == 0 ||
+                n_ckpts > 4096)
                 continue;
             e.serial = serial;
             e.bytes = bytes;
@@ -1364,15 +1466,24 @@ size_t ConversationSpill::open(const std::filesystem::path& dir, const std::stri
             bool bad = false;
             for (uint32_t i = 0; i < n_ckpts; ++i) {
                 int64_t p = 0;
-                if (!(ls >> p) || p <= 0 || p > tokens) { bad = true; break; }
+                if (!(ls >> p) || p <= 0 || p > tokens) {
+                    bad = true;
+                    break;
+                }
                 e.ckpt_pos.push_back(p);
             }
             if (bad) continue;
             for (uint32_t i = 0; i < n_imgs; ++i) {
                 std::string tok;
-                if (!(ls >> tok)) { bad = true; break; }
+                if (!(ls >> tok)) {
+                    bad = true;
+                    break;
+                }
                 const size_t colon = tok.find(':');
-                if (colon == std::string::npos) { bad = true; break; }
+                if (colon == std::string::npos) {
+                    bad = true;
+                    break;
+                }
                 e.imgs.push_back({std::atoll(tok.substr(0, colon).c_str()),
                                   std::strtoull(tok.substr(colon + 1).c_str(), nullptr, 10)});
             }
@@ -1400,8 +1511,7 @@ size_t ConversationSpill::open(const std::filesystem::path& dir, const std::stri
             if (!e.file_key.empty()) {
                 const auto pending = in.pending_file(e);
                 std::error_code pending_error;
-                if (std::filesystem::is_regular_file(pending, pending_error) &&
-                    !publish_file(pending, e.file, true))
+                if (std::filesystem::is_regular_file(pending, pending_error) && !publish_file(pending, e.file, true))
                     e.file = pending;
             }
             listed.push_back(std::move(e));
@@ -1432,17 +1542,20 @@ size_t ConversationSpill::open(const std::filesystem::path& dir, const std::stri
                 long long secs = -1;
                 try {
                     secs = (long long) std::chrono::duration_cast<std::chrono::seconds>(
-                        std::chrono::clock_cast<std::chrono::system_clock>(wt).time_since_epoch()).count();
-                } catch (const std::exception&) { secs = -1; }
-                if (secs < 0)
-                    it->idle_at = now_epoch();
+                               std::chrono::clock_cast<std::chrono::system_clock>(wt).time_since_epoch())
+                               .count();
+                } catch (const std::exception&) {
+                    secs = -1;
+                }
+                if (secs < 0) it->idle_at = now_epoch();
                 else {
                     // convert both sides to system_clock before subtracting: file_clock's epoch is not 1970
                     const auto wt_sys = std::chrono::clock_cast<std::chrono::system_clock>(wt);
                     const auto age = std::chrono::system_clock::now() - wt_sys;   // positive: written in the past
                     long long age_s = (long long) std::chrono::duration_cast<std::chrono::seconds>(age).count();
                     if (age_s < 0) age_s = 0;
-                    if (age_s > 31557600ll) age_s = 31557600ll;   // a year: a bogus mtime reads as old-but-not-forgotten
+                    if (age_s > 31557600ll)
+                        age_s = 31557600ll;   // a year: a bogus mtime reads as old-but-not-forgotten
                     it->idle_at = now_epoch() - (uint64_t) age_s;
                 }
             }
@@ -1469,7 +1582,8 @@ size_t ConversationSpill::open(const std::filesystem::path& dir, const std::stri
         ++it;
     }
     // a shrunk budget: evict the least recently used until the listed entries fit
-    std::sort(listed.begin(), listed.end(), [](const SpillEntry& a, const SpillEntry& b) { return a.serial < b.serial; });
+    std::sort(listed.begin(), listed.end(),
+              [](const SpillEntry& a, const SpillEntry& b) { return a.serial < b.serial; });
     in.entries = listed;
     in.reindex();
     in.budget.used = used;
@@ -1480,7 +1594,10 @@ size_t ConversationSpill::open(const std::filesystem::path& dir, const std::stri
         bool dropped_any = false;
         for (size_t i = in.entries.size(); i > 0; --i)
             if (in.expired_now(in.entries[i - 1])) {
-                if (in.drop_locked(i - 1)) { ++in.expirations; dropped_any = true; }
+                if (in.drop_locked(i - 1)) {
+                    ++in.expirations;
+                    dropped_any = true;
+                }
             }
         if (dropped_any) in.write_index_locked();
     }
@@ -1505,10 +1622,12 @@ size_t ConversationSpill::open(const std::filesystem::path& dir, const std::stri
         if (!(pending || ((stable || decimal(key)) && (suffix.empty() || suffix == ".tmp")))) continue;
         bool named = false;
         for (const SpillEntry& e : in.entries)
-            if (e.file.filename() == it->path().filename()) { named = true; break; }
+            if (e.file.filename() == it->path().filename()) {
+                named = true;
+                break;
+            }
         std::error_code remove_error;
-        if (!named &&
-            std::filesystem::is_regular_file(it->symlink_status(remove_error)) &&
+        if (!named && std::filesystem::is_regular_file(it->symlink_status(remove_error)) &&
             std::filesystem::remove(it->path(), remove_error)) {
             ++in.invalidations;
         }
@@ -1543,11 +1662,26 @@ bool ConversationSpill::enabled() const {
     std::lock_guard<std::mutex> lk(impl_->mu);
     return !impl_->dir.empty() && impl_->budget.cap > 0;
 }
-uint64_t ConversationSpill::cap() const { std::lock_guard<std::mutex> lk(impl_->mu); return impl_->budget.cap; }
-uint64_t ConversationSpill::bytes() const { std::lock_guard<std::mutex> lk(impl_->mu); return impl_->budget.used; }
-size_t ConversationSpill::size() const { std::lock_guard<std::mutex> lk(impl_->mu); return impl_->entries.size(); }
-size_t ConversationSpill::conversations() const { std::lock_guard<std::mutex> lk(impl_->mu); return impl_->conversations; }
-uint64_t ConversationSpill::evictions() const { std::lock_guard<std::mutex> lk(impl_->mu); return impl_->evictions; }
+uint64_t ConversationSpill::cap() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->budget.cap;
+}
+uint64_t ConversationSpill::bytes() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->budget.used;
+}
+size_t ConversationSpill::size() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->entries.size();
+}
+size_t ConversationSpill::conversations() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->conversations;
+}
+uint64_t ConversationSpill::evictions() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->evictions;
+}
 uint64_t ConversationSpill::reclaimed_bytes() const {
     std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->reclaimed;
@@ -1556,8 +1690,14 @@ size_t ConversationSpill::replacements() const {
     std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->replacements;
 }
-size_t ConversationSpill::invalidations() const { std::lock_guard<std::mutex> lk(impl_->mu); return impl_->invalidations; }
-size_t ConversationSpill::expirations() const { std::lock_guard<std::mutex> lk(impl_->mu); return impl_->expirations; }
+size_t ConversationSpill::invalidations() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->invalidations;
+}
+size_t ConversationSpill::expirations() const {
+    std::lock_guard<std::mutex> lk(impl_->mu);
+    return impl_->expirations;
+}
 SpillCost& ConversationSpill::cost() { return impl_->cost; }
 const SpillCost& ConversationSpill::cost() const { return impl_->cost; }
 
@@ -1583,16 +1723,19 @@ SpillSnapshot ConversationSpill::snapshot_of(Seq& s, uint64_t ckpt_bytes, bool s
         if (c.host) std::memcpy(b.data(), c.host, ckpt_bytes);
         out.ckpts.push_back(std::move(b));
     }
-    if (steal_kv && s.kv) { out.kv.adopt(std::move(s.kv), s.kv_bytes); s.kv_bytes = 0; }   // the buffer moves; the Seq is left empty
-    else if (s.kv) out.kv.assign(s.kv.get(), s.kv_bytes);
+    if (steal_kv && s.kv) {
+        out.kv.adopt(std::move(s.kv), s.kv_bytes);
+        s.kv_bytes = 0;
+    }   // the buffer moves; the Seq is left empty
+    else if (s.kv)
+        out.kv.assign(s.kv.get(), s.kv_bytes);
     // the identity: a caller's 64-hex hash rides as it is; otherwise it is derived into one.  The derivation keys
     // on the conversation's STABLE identity - its canonical id, carried as chat_name on both the live and the park
     // path - so a conversation keeps ONE snapshot across turns and restarts.  Deriving it from the token stream
     // (as an earlier build did) re-keyed the snapshot on every turn, because the stream grows: that was the churn.
     // Only an anonymous conversation (no id at all) falls back to its stream's fingerprint, which moves as it
     // grows - the anonymous case's cost, and the only case left that does.
-    const bool hex64 = out.chat.size() == 64 &&
-                       out.chat.find_first_not_of("0123456789abcdef") == std::string::npos;
+    const bool hex64 = out.chat.size() == 64 && out.chat.find_first_not_of("0123456789abcdef") == std::string::npos;
     if (!hex64) {
         uint64_t h;
         if (!s.chat_name.empty()) {
@@ -1605,9 +1748,8 @@ SpillSnapshot ConversationSpill::snapshot_of(Seq& s, uint64_t ckpt_bytes, bool s
         }
         const uint64_t h2 = fnv1a(&h, sizeof h, h ^ 0x9E3779B97F4A7C15ull);
         char hex[65];
-        std::snprintf(hex, sizeof hex, "%016llx%016llx%016llx%016llx", (unsigned long long) h,
-                      (unsigned long long) h2, (unsigned long long) (h ^ h2),
-                      (unsigned long long) fnv1a(&h, sizeof h, h2));
+        std::snprintf(hex, sizeof hex, "%016llx%016llx%016llx%016llx", (unsigned long long) h, (unsigned long long) h2,
+                      (unsigned long long) (h ^ h2), (unsigned long long) fnv1a(&h, sizeof h, h2));
         out.chat = hex;
     }
     if (out.revision == 0) out.revision = 1;   // put()'s same-chat rule needs a stamp
@@ -1632,23 +1774,34 @@ bool ConversationSpill::put(const SpillSnapshot& snap, uint64_t* serial_out, std
     uint64_t legacy_serial = 0;
     {
         std::lock_guard<std::mutex> lk(in.mu);
-        if (in.dir.empty() || in.budget.cap == 0) { err = "the disk tier is off"; return false; }
-        if (!writable_snapshot(snap, in.fp)) { err = "snapshot exceeds its format limits"; return false; }
+        if (in.dir.empty() || in.budget.cap == 0) {
+            err = "the disk tier is off";
+            return false;
+        }
+        if (!writable_snapshot(snap, in.fp)) {
+            err = "snapshot exceeds its format limits";
+            return false;
+        }
         if (!snap.chat.empty() && (snap.chat.size() != 64 || snap.revision == 0 ||
-                                  snap.chat.find_first_not_of("0123456789abcdef") != std::string::npos)) {
+                                   snap.chat.find_first_not_of("0123456789abcdef") != std::string::npos)) {
             err = "invalid snapshot chat identity";
             return false;
         }
         const uint64_t need = file_bytes(snap, in.fp);
-        if (need > in.budget.cap) { err = "larger than the whole disk tier"; return false; }
+        if (need > in.budget.cap) {
+            err = "larger than the whole disk tier";
+            return false;
+        }
 
         // Leave room for allocation rounding and the temporary index beside the old index.
-        uint64_t overhead = 65536 + in.fp.text.size() * 4 + 128 +
-                            snap.ckpt_pos.size() * 24 + snap.imgs.size() * 48;
+        uint64_t overhead = 65536 + in.fp.text.size() * 4 + 128 + snap.ckpt_pos.size() * 24 + snap.imgs.size() * 48;
         for (const SpillEntry& entry : in.entries)
             overhead += 128 + entry.ckpt_pos.size() * 24 + entry.imgs.size() * 48;
         uint64_t free_now = 0;
-        if (!volume_free(in.dir, free_now)) { err = "cannot query spill volume free space"; return false; }
+        if (!volume_free(in.dir, free_now)) {
+            err = "cannot query spill volume free space";
+            return false;
+        }
         const uint64_t room = free_now >= in.min_free ? free_now - in.min_free : 0;
         const uint64_t deficit = overhead + need > room ? overhead + need - room : 0;
         const uint64_t reserve_deficit = in.min_free > free_now ? in.min_free - free_now : 0;
@@ -1661,12 +1814,11 @@ bool ConversationSpill::put(const SpillSnapshot& snap, uint64_t* serial_out, std
             if (i != SIZE_MAX && in.entries[i].chat.empty()) {
                 const auto& legacy = in.entries[i];
                 int64_t image_prefix = 0;
-                reusable_parts(legacy.tokens, legacy.imgs, legacy.ckpt_pos, snap.tokens, snap.imgs, false,
-                               nullptr, &image_prefix);
+                reusable_parts(legacy.tokens, legacy.imgs, legacy.ckpt_pos, snap.tokens, snap.imgs, false, nullptr,
+                               &image_prefix);
                 const size_t longer = std::max(legacy.tokens.size(), snap.tokens.size());
                 // Adopt only the legacy file actually used to resume this nearly identical prompt.
-                if ((size_t) image_prefix >= longer - longer / 100)
-                    legacy_serial = legacy.serial;
+                if ((size_t) image_prefix >= longer - longer / 100) legacy_serial = legacy.serial;
             }
         }
         uint64_t replacing = 0;
@@ -1691,8 +1843,7 @@ bool ConversationSpill::put(const SpillSnapshot& snap, uint64_t* serial_out, std
         // can legitimately know.  One cell of tolerance: the feed's last checkpoint sits at n-1 or n-2 (the
         // prompt's last token is often processed by the first decode window), so a stream at expected-1 is
         // whole for the request - the same convention SequenceCache::recapture_grown applies.
-        const bool partial = snap.expected_cells > 0 &&
-                             (int64_t) snap.tokens.size() < snap.expected_cells - 1;
+        const bool partial = snap.expected_cells > 0 && (int64_t) snap.tokens.size() < snap.expected_cells - 1;
         const std::string snap_name = sanitize_chat_name(snap.chat_name);
         for (const SpillEntry& entry : in.entries) {
             if (entry.serial == legacy_serial) {
@@ -1722,7 +1873,7 @@ bool ConversationSpill::put(const SpillSnapshot& snap, uint64_t* serial_out, std
                         return true;   // unchanged, or a fuller generation of the same chat stands: no rewrite
                     }
                     replacing += entry.bytes;
-                    continue;         // this capture supersedes; its file replaces the old one atomically
+                    continue;   // this capture supersedes; its file replaces the old one atomically
                 }
                 if (!prefer_capture && entry.revision >= snap.revision) {
                     if (serial_out) *serial_out = entry.serial;
@@ -1763,7 +1914,10 @@ bool ConversationSpill::put(const SpillSnapshot& snap, uint64_t* serial_out, std
             } else {
                 e.file_key = short_file_key("", e.chat);
                 for (const SpillEntry& o : in.entries)
-                    if (o.file_key == e.file_key && o.chat != e.chat) { e.file_key = e.chat; break; }
+                    if (o.file_key == e.file_key && o.chat != e.chat) {
+                        e.file_key = e.chat;
+                        break;
+                    }
             }
         }
         e.file = e.file_key.empty() ? in.file_for(e.serial) : in.pending_file(e);
@@ -1788,8 +1942,9 @@ bool ConversationSpill::put(const SpillSnapshot& snap, uint64_t* serial_out, std
 
         void notify(std::optional<uint64_t> result, const std::string& label = {}) const noexcept {
             if (!observer || chat.empty()) return;
-            try { observer(chat, label, result); }
-            catch (...) {}  // telemetry must not affect snapshot persistence
+            try {
+                observer(chat, label, result);
+            } catch (...) {}   // telemetry must not affect snapshot persistence
         }
         ~WriteReport() { notify(committed_bytes); }
     } report{in.write_observer, snap.chat};
@@ -1812,8 +1967,8 @@ bool ConversationSpill::put(const SpillSnapshot& snap, uint64_t* serial_out, std
         for (size_t i = in.entries.size(); i > 0; --i) {
             // a named chat retires by its id, whatever 64-hex identity each generation carried; a nameless
             // one still retires by its hash, plus any legacy entry this fetch adopted
-            const bool mine = e.chat_name.empty() ? in.entries[i - 1].chat == e.chat
-                                                  : in.entries[i - 1].chat_name == e.chat_name;
+            const bool mine =
+                e.chat_name.empty() ? in.entries[i - 1].chat == e.chat : in.entries[i - 1].chat_name == e.chat_name;
             if (!mine && in.entries[i - 1].serial != legacy_serial) continue;
             in.budget.drop(in.entries[i - 1].bytes);
             replaced.push_back(std::move(in.entries[i - 1]));
@@ -1838,10 +1993,16 @@ bool ConversationSpill::put(const SpillSnapshot& snap, uint64_t* serial_out, std
                 std::equal(o.tokens.begin(), o.tokens.end(), nu.tokens.begin())) {
                 bool ok = true;
                 for (const ImgKey& im : o.imgs)
-                    if (std::find(nu.imgs.begin(), nu.imgs.end(), im) == nu.imgs.end()) { ok = false; break; }
+                    if (std::find(nu.imgs.begin(), nu.imgs.end(), im) == nu.imgs.end()) {
+                        ok = false;
+                        break;
+                    }
                 if (ok)
                     for (int64_t p : o.ckpt_pos)
-                        if (std::find(nu.ckpt_pos.begin(), nu.ckpt_pos.end(), p) == nu.ckpt_pos.end()) { ok = false; break; }
+                        if (std::find(nu.ckpt_pos.begin(), nu.ckpt_pos.end(), p) == nu.ckpt_pos.end()) {
+                            ok = false;
+                            break;
+                        }
                 if (ok) covered.push_back(o.serial);
             }
     }
@@ -1870,7 +2031,10 @@ bool ConversationSpill::put(const SpillSnapshot& snap, uint64_t* serial_out, std
     }
     for (uint64_t serial : covered) {
         const size_t i = in.find(serial);
-        if (i != SIZE_MAX) { in.drop_locked(i); ++in.replacements; }   // re-resolve: drops shift positions
+        if (i != SIZE_MAX) {
+            in.drop_locked(i);
+            ++in.replacements;
+        }   // re-resolve: drops shift positions
     }
     if (!covered.empty()) in.write_index_locked();
     if (serial_out) *serial_out = in.entries.back().serial;
@@ -1883,11 +2047,12 @@ bool ConversationSpill::put(const SpillSnapshot& snap, uint64_t* serial_out, std
 bool ConversationSpill::has_snapshot(const Seq& seq) const {
     std::lock_guard<std::mutex> lk(impl_->mu);
     for (const SpillEntry& entry : impl_->entries) {
-        if (entry.tokens != seq.tokens ||
-            entry.imgs != seq.imgs || entry.kv_cells != seq.kv_cells || entry.kv_bytes != seq.kv_bytes ||
-            entry.ckpt_pos.size() != seq.ckpts.size() || impl_->expired_now(entry)) continue;
+        if (entry.tokens != seq.tokens || entry.imgs != seq.imgs || entry.kv_cells != seq.kv_cells ||
+            entry.kv_bytes != seq.kv_bytes || entry.ckpt_pos.size() != seq.ckpts.size() || impl_->expired_now(entry))
+            continue;
         if (std::equal(entry.ckpt_pos.begin(), entry.ckpt_pos.end(), seq.ckpts.begin(),
-                       [](int64_t pos, const Ckpt& ckpt) { return pos == ckpt.pos; })) return true;
+                       [](int64_t pos, const Ckpt& ckpt) { return pos == ckpt.pos; }))
+            return true;
     }
     return false;
 }
@@ -1918,7 +2083,10 @@ uint64_t ConversationSpill::best_serial(const std::vector<int64_t>& ids, const s
     for (const SpillEntry& e : impl_->entries) {
         if (impl_->expired_now(e)) continue;   // an expired snapshot answers no request
         const int64_t r = reusable_parts(e.tokens, e.imgs, e.ckpt_pos, ids, imgs, false);
-        if (r >= best && r > 0) { best = r; serial = e.serial; }   // ties prefer the newer entry
+        if (r >= best && r > 0) {
+            best = r;
+            serial = e.serial;
+        }   // ties prefer the newer entry
     }
     return serial;
 }
@@ -1931,15 +2099,17 @@ std::string ConversationSpill::match_report(const std::vector<int64_t>& ids, con
     for (const SpillEntry& e : impl_->entries)
         if (!impl_->expired_now(e)) {
             const int64_t r = reusable_parts(e.tokens, e.imgs, e.ckpt_pos, ids, imgs, false);
-            if (r >= win && r > 0) { win = r; win_serial = e.serial; }
+            if (r >= win && r > 0) {
+                win = r;
+                win_serial = e.serial;
+            }
         }
     std::string out;
     char line[512];
     for (const SpillEntry& e : impl_->entries) {
         if (impl_->expired_now(e)) continue;
         int64_t token_prefix = 0, image_prefix = 0;
-        const int64_t r = reusable_parts(e.tokens, e.imgs, e.ckpt_pos, ids, imgs, false,
-                                         &token_prefix, &image_prefix);
+        const int64_t r = reusable_parts(e.tokens, e.imgs, e.ckpt_pos, ids, imgs, false, &token_prefix, &image_prefix);
         if (r < min_prefix) continue;
         int64_t sel = -1;
         for (const int64_t p : e.ckpt_pos)
@@ -1947,12 +2117,10 @@ std::string ConversationSpill::match_report(const std::vector<int64_t>& ids, con
         std::snprintf(line, sizeof line,
                       "entry %llu file=%s tokens=%zu imgs=%zu chat=%s name=%s "
                       "token_prefix=%lld image_prefix=%lld match=%lld selected_ckpt=%lld ckpts=%zu\n",
-                      (unsigned long long) e.serial, e.file.filename().string().c_str(),
-                      e.tokens.size(), e.imgs.size(),
+                      (unsigned long long) e.serial, e.file.filename().string().c_str(), e.tokens.size(), e.imgs.size(),
                       e.chat.empty() ? "-" : e.chat.substr(0, 8).c_str(),
-                      e.chat_name.empty() ? "-" : e.chat_name.c_str(),
-                      (long long) token_prefix, (long long) image_prefix, (long long) r, (long long) sel,
-                      e.ckpt_pos.size());
+                      e.chat_name.empty() ? "-" : e.chat_name.c_str(), (long long) token_prefix,
+                      (long long) image_prefix, (long long) r, (long long) sel, e.ckpt_pos.size());
         out += line;
         // the saved stream vs. the incoming one: where they first part, with both cells shown -
         // a stale prefix reuse leaves the snapshot's tokens diverging inside what the match spans
@@ -1960,19 +2128,20 @@ std::string ConversationSpill::match_report(const std::vector<int64_t>& ids, con
             const int64_t m = std::min<int64_t>((int64_t) e.tokens.size(), (int64_t) ids.size());
             int64_t d = 0;
             while (d < m && e.tokens[(size_t) d] == ids[(size_t) d]) ++d;
-            std::snprintf(line, sizeof line,
-                          "entry %llu stream: saved=%zu incoming=%zu first_divergence=%lld (%s)\n",
+            std::snprintf(line, sizeof line, "entry %llu stream: saved=%zu incoming=%zu first_divergence=%lld (%s)\n",
                           (unsigned long long) e.serial, e.tokens.size(), ids.size(), (long long) d,
-                          d < m ? ("saved[" + std::to_string((long long) d) + "]=" +
-                                    std::to_string((long long) e.tokens[(size_t) d]) + " vs incoming=" +
-                                    std::to_string((long long) ids[(size_t) d])).c_str()
+                          d < m ? ("saved[" + std::to_string((long long) d) +
+                                   "]=" + std::to_string((long long) e.tokens[(size_t) d]) +
+                                   " vs incoming=" + std::to_string((long long) ids[(size_t) d]))
+                                      .c_str()
                                 : "identical to min length");
             out += line;
             // a short context window around the parting point, both sides
             if (d < m && d + 1 < m) {
                 std::string saved, came;
                 for (int64_t i = std::max<int64_t>(0, d - 3); i <= std::min(m - 1, d + 3); ++i) {
-                    saved += (i == d ? "[" : "") + std::to_string((long long) e.tokens[(size_t) i]) + (i == d ? "]" : " ");
+                    saved +=
+                        (i == d ? "[" : "") + std::to_string((long long) e.tokens[(size_t) i]) + (i == d ? "]" : " ");
                     came += (i == d ? "[" : "") + std::to_string((long long) ids[(size_t) i]) + (i == d ? "]" : " ");
                 }
                 out += "entry " + std::to_string((unsigned long long) e.serial) + " around " +
@@ -1989,7 +2158,10 @@ bool ConversationSpill::take(uint64_t serial, SpillSnapshot& snap, uint64_t* rea
     {
         std::lock_guard<std::mutex> lk(in.mu);
         const size_t i = in.find(serial);
-        if (i == SIZE_MAX) { err = "no such disk entry"; return false; }
+        if (i == SIZE_MAX) {
+            err = "no such disk entry";
+            return false;
+        }
         f = in.entries[i].file;
         in.budget.drop(in.entries[i].bytes);
         if (read_bytes) *read_bytes = in.entries[i].bytes;
@@ -2176,12 +2348,13 @@ void SpillWriter::run() {
         queue_.pop_front();
         in_flight_bytes_ = snapshot.bytes();
         lk.unlock();
-        try { write_(snapshot); }
-        catch (const std::exception&) {}
+        try {
+            write_(snapshot);
+        } catch (const std::exception&) {}
         snapshot = SpillSnapshot{};
         lk.lock();
         in_flight_bytes_ = 0;
     }
 }
 
-}  // namespace lamina::core
+}   // namespace lamina::core

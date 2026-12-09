@@ -53,7 +53,8 @@ int main() {
     expect("duplicates are kept as-is for the path's gap rule",
            marks_equal(lamina::inkling2::effort_end_marks({8, 8}, 9), {8, 8, 9}));
     // start mode (eff == 0) passes the marks through unchanged
-    expect("start mode leaves the marks alone", marks_equal(lamina::inkling2::effort_end_marks({2, 8, 9}, 0), {2, 8, 9}));
+    expect("start mode leaves the marks alone",
+           marks_equal(lamina::inkling2::effort_end_marks({2, 8, 9}, 0), {2, 8, 9}));
 
     if (failures) {
         std::printf("FAIL\n");

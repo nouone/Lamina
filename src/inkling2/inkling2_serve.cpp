@@ -206,7 +206,7 @@ const char* run_windows(Engine& E, Drafts& dr, std::vector<int32_t>& seq, std::v
 /// longest start of its prompt the engine holds - the conversation's end, one of its checkpoints, or a conversation
 /// another request replaced, parked in RAM with the full visits' cells.
 using CacheOpts = lamina::core::CacheOptions;   // (tail_role unused here: this path's marks are checkpoint_marks';
-                                               //  its effort_end is that function's trailing-effort-turn rule)
+                                                //  its effort_end is that function's trailing-effort-turn rule)
 
 /// The engine's state behind the cache's policy
 struct Cache final : lamina::core::SequenceCache {
@@ -433,8 +433,8 @@ struct Serve {
             E.snap_wait();   // (the last request's checkpoints are in their
                              // buffers before the cache moves or frees any)
             ++E.req_n;       // (a parked conversation's age: what it gives way to)
-            const int64_t held = cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), {}, 0, 0, nullptr,
-                                              r.rq.conversation_hash);
+            const int64_t held =
+                cache->begin(std::vector<int64_t>(ids.begin(), ids.end()), {}, 0, 0, nullptr, r.rq.conversation_hash);
             r.reuse = (size_t) std::max<int64_t>(0, held);
             if (r.reuse == ids.size() && !E.logits_held) {   // (a whole prompt without its logits: read again)
                 cache->set(0, static_cast<const int32_t*>(nullptr), 0);

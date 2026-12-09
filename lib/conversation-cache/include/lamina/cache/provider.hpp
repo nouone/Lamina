@@ -23,4 +23,4 @@ constexpr std::uint64_t parked_ram_budget(StorageMode mode, std::uint64_t config
     return mode == StorageMode::nvme ? 0 : configured;
 }
 
-}  // namespace lamina::cache
+}   // namespace lamina::cache

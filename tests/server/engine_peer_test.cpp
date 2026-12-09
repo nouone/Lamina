@@ -416,9 +416,11 @@ int main() {
         });
         lamina::Cancel wcancel;
         std::vector<int32_t> wtok;
-        const auto wtake = [&](int32_t t) { wtok.push_back(t); return true; };
-        wire.generate({7, 8}, 3, json{{"lamina_conversation_id", "abcd1234"}}, wcancel, "", wtake,
-                      [] { return true; });
+        const auto wtake = [&](int32_t t) {
+            wtok.push_back(t);
+            return true;
+        };
+        wire.generate({7, 8}, 3, json{{"lamina_conversation_id", "abcd1234"}}, wcancel, "", wtake, [] { return true; });
         CHECK(wbad.empty());
         CHECK(wg.conversation_hash == "abcd1234");   // the identity reached the engine's parser
         CHECK(!wg.utility);                          // and a normal request is cacheable

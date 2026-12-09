@@ -161,17 +161,17 @@ int ServeLoop::start() {
     pcache->spill_cap = o.cache.spill_mib > 0 ? (uint64_t) o.cache.spill_mib << 20 : 0;
     {
         std::string fp = "lamina-flashnext;" + std::to_string(g.n_layers) + ";" + std::to_string(g.n_embd) + ";" +
-                         std::to_string(g.n_qsa_layers()) + ";" + std::to_string(g.n_gdn_layers()) + ";kv=" +
-                         o.kv + ";ctx=" + std::to_string(rv.max_context) + ";rope=" + o.rope_scaling + ";ckpt=" +
-                         std::to_string(session_ckpt_bytes(g));
+                         std::to_string(g.n_qsa_layers()) + ";" + std::to_string(g.n_gdn_layers()) + ";kv=" + o.kv +
+                         ";ctx=" + std::to_string(rv.max_context) + ";rope=" + o.rope_scaling +
+                         ";ckpt=" + std::to_string(session_ckpt_bytes(g));
         pcache->spill_fp = lamina::core::SpillFingerprint{fp, lamina::core::SpillFingerprint::hash_text(fp)};
-    // the shutdown report's title lookup, from the host that owns the conversation metadata (empty out of the
-    // engine binary: the report then shows the conversation's id)
-    if (const auto resolve = lamina::program::spill_title_resolver()) pcache->spill_title_resolver = resolve;
-    // the server echoes the shutdown report to its console when it has redirected the engine's stderr to a log
-    // file (the report then lands in the log and the console both); without one, the engine's stderr copy is all
-    if (const auto echo = lamina::program::shutdown_notice())
-        pcache->shutdown_notice = [echo](const char* line) { echo(line); };
+        // the shutdown report's title lookup, from the host that owns the conversation metadata (empty out of the
+        // engine binary: the report then shows the conversation's id)
+        if (const auto resolve = lamina::program::spill_title_resolver()) pcache->spill_title_resolver = resolve;
+        // the server echoes the shutdown report to its console when it has redirected the engine's stderr to a log
+        // file (the report then lands in the log and the console both); without one, the engine's stderr copy is all
+        if (const auto echo = lamina::program::shutdown_notice())
+            pcache->shutdown_notice = [echo](const char* line) { echo(line); };
     }
     pcache->spill_open();
     // the elastic K/V: a parked conversation's restore (or the live one's park) copies all its cells
@@ -525,7 +525,8 @@ int ServeLoop::request(const std::string& line) {
     std::string bad =
         lamina::program::parse_gen(line.c_str() + (geni ? 5 : 4), geni, gq, [&](const std::string& key, const char* v) {
             if (key == "spec_min_p") rq.spec_min_p = std::clamp((double) std::strtof(v, nullptr), 0.0, 1.0);
-            else if (key == "lamina_conversation_id") rq.chat_label = v;   // the client's own id, for the tier's file names
+            else if (key == "lamina_conversation_id")
+                rq.chat_label = v;   // the client's own id, for the tier's file names
         });
     // the room: before a cell's position is written (the image path's table holds max_context + 64 of them)
     if (bad.empty()) bad = lamina::program::gen_fits(gq, n_vocab, rv.max_context - 8);
@@ -620,8 +621,7 @@ int ServeLoop::request(const std::string& line) {
     // the same canonical id.  Empty only when no identifier arrived at all (a title or utility GEN): the session
     // keeps the identity already on it - a conversationless request never inherits, overwrites or clears one.
     if (rq.track)
-        pcache->set_identity(gq.conversation_hash,
-                             rq.chat_label.empty() ? gq.conversation_hash : rq.chat_label,
+        pcache->set_identity(gq.conversation_hash, rq.chat_label.empty() ? gq.conversation_hash : rq.chat_label,
                              (int64_t) rq.ids.size());
     rq.reuse = pcache->begin(rq.ids, req_imgs, 0, 0, nullptr, gq.conversation_hash);
     // the residency moved HERE: a restored or fresh conversation's cells are in place and its identity rides the
@@ -998,7 +998,7 @@ int ServeLoop::decode(Request& rq) {
     dr.on_commit = [&](int T, int a) {
         if (rq.track) {
             pcache->set(dr.p, dr.window.data(), a + 1);   // the committed cells p .. p + a
-            if (dr.first_window) print_cache();   // publish the GPU conversation before its first reply token
+            if (dr.first_window) print_cache();           // publish the GPU conversation before its first reply token
         }
         if (rq.hist_n > 0) consumed.insert(consumed.end(), dr.window.begin(), dr.window.begin() + a + 1);
         if (!dr.first_window) {

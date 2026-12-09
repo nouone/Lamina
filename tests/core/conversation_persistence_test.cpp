@@ -24,7 +24,7 @@ constexpr int64_t kMid = kCells / 2;
 constexpr uint64_t kKvPerCell = 64;
 constexpr uint64_t kCkpt = 4096;
 constexpr uint64_t kParkBudget = 160u << 10;   // one conversation (its K/V copy and chain, ~152 KiB) plus a
-                                            // little: the next one evicts the oldest to the disk tier
+                                               // little: the next one evicts the oldest to the disk tier
 
 int fails = 0;
 void check(bool ok, const char* what) {
@@ -110,7 +110,7 @@ void feed(Fake& c, const std::vector<int64_t>& ids) {
     c.checkpoint(kCells);
 }
 
-}  // namespace
+}   // namespace
 
 int main() {
     const fs::path dir = fs::temp_directory_path() / "lamina_persistence_test";
@@ -286,8 +286,7 @@ int main() {
             identify(c, 'd');
             check(c.begin(ids_d, {}) == 0, "D starts (B evicted to the tier)");
             feed(c, ids_d);
-            for (int i = 0; i < 200 && c.spilled() < 2; ++i)
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            for (int i = 0; i < 200 && c.spilled() < 2; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(25));
             check(c.spill_evictions() >= 1, "the least recently used entry was evicted to fit the newer one");
             check(c.spill_bytes() <= c.spill_cap_bytes(), "the tier stays within its cap");
         }
@@ -828,8 +827,8 @@ int main() {
             const auto at = line.find("ram_ids=");
             const bool has_ram = at != std::string::npos;
             const std::string ram_part = has_ram ? line.substr(at + 8, line.find(' ', at + 8) == std::string::npos
-                                                                       ? std::string::npos
-                                                                       : line.find(' ', at + 8) - (at + 8))
+                                                                           ? std::string::npos
+                                                                           : line.find(' ', at + 8) - (at + 8))
                                                  : std::string();
             check(line.find("orph0001") != std::string::npos || line.find("orph0002") != std::string::npos,
                   "the CACHE line names the conversations");
@@ -842,8 +841,7 @@ int main() {
                 size_t q = p + t.size();
                 while (q < line.size() && line[q] != ' ') {
                     const size_t comma = line.find(',', q);
-                    const std::string id = line.substr(q, comma == std::string::npos ? std::string::npos
-                                                                                     : comma - q);
+                    const std::string id = line.substr(q, comma == std::string::npos ? std::string::npos : comma - q);
                     if (id.size() == 16 && id.find_first_not_of("0123456789abcdef") == std::string::npos)
                         anonymous = true;
                     if (comma == std::string::npos) break;
@@ -938,7 +936,6 @@ int main() {
         }
         fs::remove_all(sweep, sec);
     }
-
 
     fs::remove_all(dir, ec);
     std::printf(fails == 0 ? "conversation_persistence_test: all checks passed\n"

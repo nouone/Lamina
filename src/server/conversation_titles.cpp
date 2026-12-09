@@ -1,8 +1,8 @@
 #include "conversation_titles.hpp"
 
+#include "lamina/program/serve_protocol.hpp"
 #include "log.hpp"
 #include "sha256.hpp"
-#include "lamina/program/serve_protocol.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -153,15 +153,14 @@ void strip_volatile(std::string& text) {
         {"<environment_limitations>", "</environment_limitations>"},
     };
     for (const auto& open_close : kPaired) {
-        for (size_t at = text.find(open_close.first); at != std::string::npos;
-             at = text.find(open_close.first)) {
+        for (size_t at = text.find(open_close.first); at != std::string::npos; at = text.find(open_close.first)) {
             const size_t close = text.find(open_close.second, at + std::string_view(open_close.first).size());
             if (close == std::string::npos) break;   // unbalanced: not a wrapper here (the cut below takes it)
             text.erase(at, close + std::string_view(open_close.second).size() - at);
         }
     }
-    for (const char* tag : {"<current_datetime>", "<system_reminder>", "<system-reminder>",
-                            "<environment_limitations>"}) {
+    for (const char* tag :
+         {"<current_datetime>", "<system_reminder>", "<system-reminder>", "<environment_limitations>"}) {
         const size_t at = text.find(tag);
         if (at != std::string::npos) text.resize(at);
     }
@@ -234,8 +233,7 @@ std::string title_from_preview(const std::string& preview) {
     std::transform(lower.begin(), lower.end(), lower.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
     if (lower.starts_with("tell me ") || lower.starts_with("write ") || lower.starts_with("make up ")) {
-        const bool fiction = lower.find("sci-fi") != std::string::npos ||
-                             lower.find("scifi") != std::string::npos ||
+        const bool fiction = lower.find("sci-fi") != std::string::npos || lower.find("scifi") != std::string::npos ||
                              lower.find("scify") != std::string::npos ||
                              lower.find("science fiction") != std::string::npos;
         if (fiction && lower.find("story") != std::string::npos) return "Sci-Fi Story Request";
@@ -251,8 +249,7 @@ std::string title_from_preview(const std::string& preview) {
 std::string comparable_title(std::string_view text) {
     std::string normalized;
     for (const unsigned char ch : text) {
-        if (ch >= 128 || std::isalnum(ch))
-            normalized += static_cast<char>(std::tolower(ch));
+        if (ch >= 128 || std::isalnum(ch)) normalized += static_cast<char>(std::tolower(ch));
     }
     return normalized;
 }
@@ -265,15 +262,13 @@ bool echoes_opening(std::string_view title, std::string_view opening) {
 bool needs_model_title(const json& record, const std::string& opening) {
     const std::string title = jstr(record, "title");
     return title.empty() || (jstr(record, "source") != "model" &&
-        (echoes_opening(title, opening) || title == title_from_preview(opening.substr(0, 120))));
+                             (echoes_opening(title, opening) || title == title_from_preview(opening.substr(0, 120))));
 }
 
 /// The hash a manual name or a generated title is stored under: the conversation's own id, or the hash of its
 /// client identity (what the server's other stores key under: sha256("client:" + id)).
-std::vector<std::string> key_set(const std::string& hash) {
-    return {hash, sha256_hex("client:" + hash)};
-}
-}  // namespace
+std::vector<std::string> key_set(const std::string& hash) { return {hash, sha256_hex("client:" + hash)}; }
+}   // namespace
 
 void title_diag(const std::string& line) {
     static std::mutex mu;
@@ -396,9 +391,9 @@ void remember_cached_conversation(const std::string& hash) {
     refresh(names, "conversation-names.txt", false);
     if (pending.contains(hash) || pending.size() >= 256) return;
     for (const std::string& key : key_set(hash)) {
-        if (!jstr(names.values, key).empty()) return;   // a manual name: nothing to generate
+        if (!jstr(names.values, key).empty()) return;                      // a manual name: nothing to generate
         if (jget(generated.values, key).contains("title_state")) return;   // generated or failed before
-        if (jget(generated.values, key).contains("preview")) return;   // an older build's failed attempt
+        if (jget(generated.values, key).contains("preview")) return;       // an older build's failed attempt
     }
     // the opening: this process's copy of the conversation's first user turn, else the metadata's preview
     auto it = pending.find(hash);
@@ -479,10 +474,10 @@ void persist_failure(const std::string& hash, const std::string& opening) {
 }
 
 std::unordered_set<std::string> in_progress;
-}  // namespace
+}   // namespace
 
-void complete_conversation_title(
-    const std::string& hash, const std::function<std::string(std::string_view, std::string_view)>& generate) {
+void complete_conversation_title(const std::string& hash,
+                                 const std::function<std::string(std::string_view, std::string_view)>& generate) {
     if (hash.empty() || !program::proto::valid_conversation_id(hash)) return;
     std::unique_lock lock(title_mutex);
     const auto it = pending.find(hash);
@@ -572,8 +567,7 @@ std::string shutdown_title_for(const std::string& chat, const std::string& chat_
     for (const std::string& k : uniq) {
         const std::string p = jstr(jget(generated.values, k), "preview");
         if (!p.empty()) return p;
-        if (const auto it = pending.find(k); it != pending.end() && !it->second.empty())
-            return it->second;
+        if (const auto it = pending.find(k); it != pending.end() && !it->second.empty()) return it->second;
     }
     return {};
 }
@@ -674,11 +668,9 @@ std::vector<std::string> legacy_conversation_identities(const std::string& hash)
         if (!it.value().is_string()) continue;
         const std::string& full = it.value().get_ref<const std::string&>();
         if (full != hash && it.key() != hash) continue;
-        if (!it.key().empty() && it.key() != hash &&
-            std::find(out.begin(), out.end(), it.key()) == out.end())
+        if (!it.key().empty() && it.key() != hash && std::find(out.begin(), out.end(), it.key()) == out.end())
             out.push_back(it.key());
-        if (!full.empty() && full != hash && std::find(out.begin(), out.end(), full) == out.end())
-            out.push_back(full);
+        if (!full.empty() && full != hash && std::find(out.begin(), out.end(), full) == out.end()) out.push_back(full);
     }
     return out;
 }
@@ -739,4 +731,4 @@ void forget_conversation_record(const std::string& hash) {
     }
 }
 
-}  // namespace lamina
+}   // namespace lamina

@@ -200,15 +200,15 @@ public:
     // RAM park evicts, refuses or sheds are written to NVMe as versioned snapshots - exact ids, image keys, K/V
     // cells and the checkpoint chain, checksummed under a model fingerprint - and read back when a later request
     // continues them, across restarts.  Set before spill_open().
-    std::string spill_dir;                              ///< the tier's folder (empty: the tier is off)
-    std::string spill_prefix = "conv";                  ///< this engine's entry-name prefix
-    SpillFingerprint spill_fp;                          ///< the model's identity: a file is usable only under it
-    uint64_t spill_cap = 0;                             ///< bytes the tier may hold
-    uint64_t spill_min_free = 0;                        ///< bytes to keep free on its volume
-    uint64_t spill_idle_expiry = 0;                     ///< seconds an unreused snapshot survives; 0: never
-    bool prewarm = false;                               ///< preload the highest-value entries at start
-    uint64_t prewarm_budget = 0;                        ///< bytes the preload may take beside the park's RAM
-    ConversationDiskPolicy disk_policy;                 ///< the writes' admission (cost rule, RAM fit)
+    std::string spill_dir;                ///< the tier's folder (empty: the tier is off)
+    std::string spill_prefix = "conv";    ///< this engine's entry-name prefix
+    SpillFingerprint spill_fp;            ///< the model's identity: a file is usable only under it
+    uint64_t spill_cap = 0;               ///< bytes the tier may hold
+    uint64_t spill_min_free = 0;          ///< bytes to keep free on its volume
+    uint64_t spill_idle_expiry = 0;       ///< seconds an unreused snapshot survives; 0: never
+    bool prewarm = false;                 ///< preload the highest-value entries at start
+    uint64_t prewarm_budget = 0;          ///< bytes the preload may take beside the park's RAM
+    ConversationDiskPolicy disk_policy;   ///< the writes' admission (cost rule, RAM fit)
     /// Whether the persistent snapshot tier is open.
     bool spill_enabled() const { return spill_.enabled(); }
     /// Opens the persistent tier (reads and validates the index, removes interrupted/corrupted/foreign files).
@@ -549,7 +549,7 @@ private:
     void drop_end();    // the live conversation's checkpoint of a prompt's end, if it has one (keep_ends: it stays, a
                         // checkpoint as the others)
     bool (*take_parked_)(int64_t matched_cells, int64_t newest_checkpoint) = nullptr;
-    
+
     // ---- the persistent snapshot tier (lamina/core/conversation_spill.hpp): the entries, the writer and the
     // shutdown capture's pieces
     ConversationSpill spill_;

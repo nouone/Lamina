@@ -388,7 +388,7 @@ struct Engine {
 
     void alloc_session(Sess& ss) const;
     std::vector<int32_t> title_tokens(const std::vector<int32_t>& prompt, int limit);
-    bool title_sequence = false;  ///< temporary sequence pointers must never enter a chat CUDA graph
+    bool title_sequence = false;   ///< temporary sequence pointers must never enter a chat CUDA graph
 
     /// The current session: `i`'s state and cache become the engine's (conv / S / kc / vc / hlast), its position
     /// pos()'s.

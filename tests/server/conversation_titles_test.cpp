@@ -6,8 +6,8 @@
 
 #include "conversation_titles.hpp"
 #include "json.hpp"
-#include "sha256.hpp"
 #include "lamina/program/serve_protocol.hpp"
+#include "sha256.hpp"
 
 #include <filesystem>
 #include <fstream>
@@ -29,9 +29,7 @@ std::string counted(std::string_view, std::string_view) {
 
 json request_with(const std::string& id) { return json{{"session_id", id}}; }
 
-json messages_with(const std::string& opening) {
-    return json::array({json{{"role", "user"}, {"content", opening}}});
-}
+json messages_with(const std::string& opening) { return json::array({json{{"role", "user"}, {"content", opening}}}); }
 
 json cache_with(const std::vector<std::string>& gpu) {
     json c = json::object();
@@ -60,11 +58,9 @@ void write_names(const fs::path& dir, const std::string& line) {
     out << line << '\n';
 }
 
-std::string state_of(const json& titles, const std::string& hash) {
-    return jstr(jget(titles, hash), "title_state");
-}
+std::string state_of(const json& titles, const std::string& hash) { return jstr(jget(titles, hash), "title_state"); }
 
-}  // namespace
+}   // namespace
 
 int main(int argc, char** argv) {
     const bool restart = argc > 1 && std::string(argv[1]) == "restart";
@@ -116,7 +112,8 @@ int main(int argc, char** argv) {
     CHECK(generate_calls == 0);
 
     // A new conversation gets one attempt before the engine reports that it has cached the prompt.
-    remember_title_prompt(request_with("conv0001"), messages_with("explain the difference between asus rog hero and dark"));
+    remember_title_prompt(request_with("conv0001"),
+                          messages_with("explain the difference between asus rog hero and dark"));
     CHECK(generate_calls == 0);
     generate_return = "Asus ROG Hero and Dark Compared";
     complete_conversation_title("conv0001", counted);
@@ -201,13 +198,16 @@ int main(int argc, char** argv) {
         ensure_conversation_id(r4, messages_with("<system_reminder>today is Monday</system_reminder>"));
         CHECK(!r4.contains("session_id"));
         json r5 = json::object();
-        ensure_conversation_id(r5, messages_with(
-            "<system-reminder> Current date and time: 2026-12-05 </system-reminder>\nexplain the raid battery question"));
+        ensure_conversation_id(
+            r5,
+            messages_with(
+                "<system-reminder> Current date and time: 2026-12-05 </system-reminder>\nexplain the raid battery question"));
         CHECK(jstr(r5, "session_id") == id1);
         // a client's housekeeping turn (its title generator) names no conversation
         json r6 = json::object();
-        ensure_conversation_id(r6, messages_with(
-            "Based on the chat history, give this conversation a name.\nKeep it short - 10 words max"));
+        ensure_conversation_id(
+            r6,
+            messages_with("Based on the chat history, give this conversation a name.\nKeep it short - 10 words max"));
         CHECK(!r6.contains("session_id"));
         // an 8-character id is Lumina's own convention and passes through untouched
         json r7 = request_with("abcd1234");
@@ -256,7 +256,10 @@ int main(int argc, char** argv) {
     {
         json r = json::object();
         r["session_id"] = "titlgen1";
-        remember_title_prompt(r, messages_with("Based on the chat history, give this conversation a name. Use the first user message to identify the main topic or goal."));
+        remember_title_prompt(
+            r,
+            messages_with(
+                "Based on the chat history, give this conversation a name. Use the first user message to identify the main topic or goal."));
         remember_cached_conversation("titlgen1");
         complete_conversation_title("titlgen1", counted);
         CHECK(generate_calls == 3);
@@ -265,7 +268,10 @@ int main(int argc, char** argv) {
         // the same with the instruction's own fence, and a summary's lead
         json r2 = json::object();
         r2["session_id"] = "titlgen2";
-        remember_title_prompt(r2, messages_with("Here's the conversation:\n\n```\nname this\n```\n\nName this conversation. Use English. Only give the name, nothing else.\n\nThe name is:"));
+        remember_title_prompt(
+            r2,
+            messages_with(
+                "Here's the conversation:\n\n```\nname this\n```\n\nName this conversation. Use English. Only give the name, nothing else.\n\nThe name is:"));
         remember_cached_conversation("titlgen2");
         complete_conversation_title("titlgen2", counted);
         CHECK(generate_calls == 3);
@@ -276,7 +282,6 @@ int main(int argc, char** argv) {
         complete_conversation_title("sumgen01", counted);
         CHECK(generate_calls == 3);
     }
-
 
     // ---- the derived identity titles like any other: queued once, one attempt, persisted
     {
@@ -301,10 +306,9 @@ int main(int argc, char** argv) {
     // ---- the shutdown report's title lookup keys on the conversation's stable 8-character id: a generated
     // title, a manual name over it, and nothing invented for a conversation the metadata has not named
     {
-        write_titles(dir, json{{"abcd1234",
-                                json{{"title", "Cartography of Tidal Moons"},
-                                     {"source", "model"},
-                                     {"title_state", "done"}}}});
+        write_titles(
+            dir, json{{"abcd1234",
+                       json{{"title", "Cartography of Tidal Moons"}, {"source", "model"}, {"title_state", "done"}}}});
         write_names(dir, "wxyz9876 My manual rename");
         CHECK(shutdown_title_for("abcd1234", "abcd1234") == "Cartography of Tidal Moons");
         CHECK(shutdown_title_for("wxyz9876", "wxyz9876") == "My manual rename");
@@ -317,8 +321,8 @@ int main(int argc, char** argv) {
     // conversation_display_titles must read it ahead of a generated title - without that the card kept the
     // generated title after a rename (the 2026-12-05 stale-name check); clearing it falls back
     {
-        write_titles(dir, json{{"disp0001", json{{"title", "Old Generated Title"},
-                                  {"source", "model"}, {"title_state", "done"}}}});
+        write_titles(dir, json{{"disp0001",
+                                json{{"title", "Old Generated Title"}, {"source", "model"}, {"title_state", "done"}}}});
         const std::string renamed = "Renamed via API";
         conversation_title("disp0001", &renamed);
         const json shown = conversation_display_titles(cache_with({"disp0001"}));

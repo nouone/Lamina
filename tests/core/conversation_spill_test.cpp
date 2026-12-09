@@ -126,8 +126,8 @@ void wipe(const std::filesystem::path& d) {
 }
 
 bool same(const SpillSnapshot& a, const SpillSnapshot& b) {
-    return a.tokens == b.tokens && a.imgs == b.imgs && a.ckpt_pos == b.ckpt_pos && a.ckpts == b.ckpts &&
-           a.kv == b.kv && a.kv_cells == b.kv_cells;
+    return a.tokens == b.tokens && a.imgs == b.imgs && a.ckpt_pos == b.ckpt_pos && a.ckpts == b.ckpts && a.kv == b.kv &&
+           a.kv_cells == b.kv_cells;
 }
 
 /// Rewrite one index line's idle timer (the fourth column, v2) to `epoch`, keeping its expiry column, as if
@@ -151,8 +151,8 @@ bool set_index_idle(const std::filesystem::path& dir, uint64_t serial, uint64_t 
             if (!(fs >> bytes >> stamp >> idle >> expiry)) return false;
             std::string tail;
             std::getline(fs, tail);
-            out << "entry " << serial << " " << bytes << " " << stamp << " " << epoch << " " << expiry
-                << " " << tail << "\n";
+            out << "entry " << serial << " " << bytes << " " << stamp << " " << epoch << " " << expiry << " " << tail
+                << "\n";
             hit = true;
             continue;
         }
@@ -197,7 +197,7 @@ bool downgrade_index_line(const std::filesystem::path& dir, uint64_t serial) {
     return (bool) f;
 }
 
-}  // namespace
+}   // namespace
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // a crash must still show the last check that ran
@@ -206,10 +206,12 @@ int main() {
         std::promise<void> writing, finish;
         auto started = writing.get_future();
         auto release = finish.get_future();
-        lamina::core::SpillWriter writer([&](const SpillSnapshot&) {
-            writing.set_value();
-            release.wait();
-        }, first.bytes());
+        lamina::core::SpillWriter writer(
+            [&](const SpillSnapshot&) {
+                writing.set_value();
+                release.wait();
+            },
+            first.bytes());
         const bool accepted = writer.push(std::move(first));
         check(accepted, "the writer accepts a snapshot at the byte limit");
         if (accepted) {
@@ -219,8 +221,8 @@ int main() {
             // third (another budget-sized one) is refused, and fourth cannot fit while second waits
             SpillSnapshot third = conv(5000), fourth = conv(5000);
             const bool second_ok = writer.push(std::move(second));
-            check(second_ok && !third.tokens.empty() && !writer.push(std::move(third)) &&
-                      !third.tokens.empty() && !writer.can_accept(fourth.bytes()),
+            check(second_ok && !third.tokens.empty() && !writer.push(std::move(third)) && !third.tokens.empty() &&
+                      !writer.can_accept(fourth.bytes()),
                   "in flight does not block admission; queued bytes do");
             if (second_ok) second = SpillSnapshot{};   // writer owns it now: keep the scope honest
         }
@@ -238,7 +240,7 @@ int main() {
         check(tier.open(dir, "t", fp, 1u << 30, 0, err) == 0, "an empty tier opens");
         SpillSnapshot a = conv(5000);
         a.imgs = {{2500, 42}};
-        a.kv.fill((64u << 20) + 37, 0xA5);  // aligned transfer and an unaligned tail
+        a.kv.fill((64u << 20) + 37, 0xA5);   // aligned transfer and an unaligned tail
         uint64_t serial = 0;
         check(tier.put(a, &serial, err) && serial != 0, "a conversation is written");
         const auto file = dir / ("t-" + std::to_string(serial) + ".spill");
@@ -288,13 +290,13 @@ int main() {
             const auto f3 = dir / ("t-" + std::to_string(s3) + ".spill");
             const auto sz = std::filesystem::file_size(f3);
             std::error_code rec;
-            std::filesystem::resize_file(f3, (uint64_t) (sz / 2), rec);   // an interrupted write, as if the process died
+            std::filesystem::resize_file(f3, (uint64_t) (sz / 2), rec);   // an interrupted write, as if the process
+                                                                          // died
         }
         ConversationSpill re3;
         check(re3.open(dir, "t", fp, 1u << 30, 0, err) == 0 && re3.invalidations() == 1,
               "a truncated file is rejected at open");
-        check(!std::filesystem::exists(dir / ("t-" + std::to_string(s3) + ".spill")),
-              "the half file is removed");
+        check(!std::filesystem::exists(dir / ("t-" + std::to_string(s3) + ".spill")), "the half file is removed");
         wipe(dir);
     }
 
@@ -349,8 +351,7 @@ int main() {
         const uint64_t hit = re.best_serial(ids, {});
         const bool got = hit != 0 && re.take(hit, back, &rb, err);
         if (!got) std::printf("       (take: %s)\n", err.c_str());
-        check(got && same(back, a),
-              "the restored conversation carries the exact ids, image keys, K/V copy and chain");
+        check(got && same(back, a), "the restored conversation carries the exact ids, image keys, K/V copy and chain");
         // a listed entry whose file vanishes: the next open drops the line
         std::error_code ec;
         const uint64_t gone = re.best_serial(prompt_b(7100), {{1500, 77}});
@@ -371,8 +372,7 @@ int main() {
         uint64_t s1 = 0, s2 = 0;
         int write_notices = 0;
         auto announce = [&] { ++write_notices; };
-        check(tier.put(conv(5000), &s1, err, announce) && write_notices == 1,
-              "the first fits and announces its write");
+        check(tier.put(conv(5000), &s1, err, announce) && write_notices == 1, "the first fits and announces its write");
         check(tier.put(conv(5000), nullptr, err, announce) && write_notices == 1,
               "reusing an identical snapshot does not announce a write");
         const uint64_t one = tier.bytes();
@@ -388,15 +388,14 @@ int main() {
         check(tier.open(dir, "t", fp, one * 3 / 2, UINT64_MAX, err) == 1,
               "existing snapshots remain readable below the reserve");
         check(tier.cap() == tier.bytes(), "the startup cap admits no growth below the reserve");
-        check(!tier.put(conv_b(5020), nullptr, err, announce) && write_notices == 1 &&
-                  tier.size() == 1 && tier.evictions() == 1,
+        check(!tier.put(conv_b(5020), nullptr, err, announce) && write_notices == 1 && tier.size() == 1 &&
+                  tier.evictions() == 1,
               "an impossible free-space reserve refuses the write without evicting the existing snapshot");
         SpillSnapshot persistent;
         check(tier.read(s2, persistent, nullptr, err) && tier.size() == 1,
               "priming reads the snapshot while retaining its disk copy");
         tier.close();
-        check(tier.open(dir, "t", fp, one * 3 / 2, 0, err) == 1 &&
-                  tier.read(s2, persistent, nullptr, err),
+        check(tier.open(dir, "t", fp, one * 3 / 2, 0, err) == 1 && tier.read(s2, persistent, nullptr, err),
               "the retained snapshot survives another restart");
 
         // A failed index commit must leave the previous index and snapshot usable on restart.
@@ -406,22 +405,22 @@ int main() {
         check(!tier.put(conv_b(5030), nullptr, err) && tier.size() == 1,
               "a failed index commit rolls back the newly written snapshot");
         tier.close();
-        check(tier.open(dir, "t", fp, 1u << 30, 0, err) == 1 &&
-                  tier.read(s2, persistent, nullptr, err),
+        check(tier.open(dir, "t", fp, 1u << 30, 0, err) == 1 && tier.read(s2, persistent, nullptr, err),
               "the previous snapshot survives a failed index commit");
 
         const auto empty = test_dir("startup-reserve");
         wipe(empty);
         ConversationSpill full;
-        check(full.open(empty, "t", fp, 1u << 30, UINT64_MAX, err) == 0 &&
-                  full.cap() == 0 && !full.enabled(),
+        check(full.open(empty, "t", fp, 1u << 30, UINT64_MAX, err) == 0 && full.cap() == 0 && !full.enabled(),
               "an empty tier with no startup headroom stays off");
         wipe(empty);
 
         SpillCost cost;   // defaults: 2000 tok/s prompts, 1 GB/s each way
         check(cost.worth(1000, 20ull << 20), "a 1000-token conversation at 20 MiB is worth more than the round trip");
-        check(!cost.worth(1000, 400ull << 20), "but one whose fixed state dwarfs its prompt is skipped: 0.5 s against 1 s");
-        check(cost.worth(300000, 10ull << 30), "a 300K conversation at 10 GiB is worth the disk: minutes against seconds");
+        check(!cost.worth(1000, 400ull << 20),
+              "but one whose fixed state dwarfs its prompt is skipped: 0.5 s against 1 s");
+        check(cost.worth(300000, 10ull << 30),
+              "a 300K conversation at 10 GiB is worth the disk: minutes against seconds");
         cost.saw_prompt(10000, 1000.0);   // 10 tok/ms measured: a fast card, and the blend moves
         check(cost.reread_tokens_per_ms > 2.0 && cost.reread_tokens_per_ms <= 4.5,
               "the cost rule learns the engine's speed (blended, fixed-cost passes ignored)");
@@ -443,7 +442,8 @@ int main() {
         {
             const auto e = tier.entries();
             const auto fresh = [&](uint64_t s) {
-                for (const auto& x : e) if (x.serial == s) return x.idle_at >= now - 2 && x.idle_at <= now + 5;
+                for (const auto& x : e)
+                    if (x.serial == s) return x.idle_at >= now - 2 && x.idle_at <= now + 5;
                 return false;
             };
             check(fresh(s1) && fresh(s2), "each one's idle timer starts at its first save");
@@ -463,8 +463,8 @@ int main() {
         check(set_index_idle(dir, s2, now - 50 * 60), "the other timer is wound back 50 min");
         aged.close();
         ConversationSpill mid;
-        check(mid.open(dir, "t", fp, 1u << 30, 0, err, 100 * hour) == 1 &&
-                  mid.idle_at(s2) == now - 50 * 60 && mid.entry_idle_expiry(s2) == hour,
+        check(mid.open(dir, "t", fp, 1u << 30, 0, err, 100 * hour) == 1 && mid.idle_at(s2) == now - 50 * 60 &&
+                  mid.entry_idle_expiry(s2) == hour,
               "a reopen reads the persisted timer and the expiry in force at its last reset");
         check(!mid.expired(s2) && mid.best(prompt_b(6100), {}) == 6000,
               "50 min old: inside its 1 h save-time expiry, it still matches");
@@ -545,7 +545,7 @@ int main() {
         {
             uint64_t fresh = 0;
             bool wrote_fresh = false;
-            SpillSnapshot other = conv_c(4100);   // b2's content rebuilt (the snapshot owns its K/V: no copy)
+            SpillSnapshot other = conv_c(4100);        // b2's content rebuilt (the snapshot owns its K/V: no copy)
             other.tokens[b2.tokens.size() / 2] = -7;   // same length, different ids: neither covers the other
             check(lru2.put(other, &fresh, err, {}, &wrote_fresh) && wrote_fresh && fresh != s4,
                   "a changed snapshot writes a file, and the flag says so");
@@ -574,8 +574,8 @@ int main() {
             check(tier.has_snapshot(exact), "an exact committed copy can be released from RAM");
             exact.tokens[10] += 1;   // a changed token id: not the committed state any more
             check(!tier.has_snapshot(exact), "a dirty RAM copy is not covered by the committed snapshot");
-            const auto cap = tier.bytes() + ConversationSpill::snap_bytes(latest) -
-                             ConversationSpill::snap_bytes(older) + 256;
+            const auto cap =
+                tier.bytes() + ConversationSpill::snap_bytes(latest) - ConversationSpill::snap_bytes(older) + 256;
             tier.close();
             tier.open(g, "t", fp, cap, 0, err, 0);
             // no chat_name given: the file is named by the hash's first 8 hex chars
@@ -595,8 +595,8 @@ int main() {
             uint64_t stale = 0;
             SpillSnapshot restored;
             check(tier.read(current, restored, nullptr, err) && restored.chat == latest.chat &&
-                      restored.revision == latest.revision &&
-                      tier.put(older, &stale, err) && stale == current && tier.size() == 2,
+                      restored.revision == latest.revision && tier.put(older, &stale, err) && stale == current &&
+                      tier.size() == 2,
                   "chat identity survives reopen and a stale save cannot roll back the latest version");
             latest.revision = 3;
             latest.ckpts.clear();
@@ -615,12 +615,13 @@ int main() {
             std::swap(bad.ckpt_pos[0], bad.ckpt_pos[1]);   // positions no longer strictly ascending
             check(!tier.put(bad, nullptr, err), "a non-ascending chain is refused at the writer");
             SpillSnapshot dup = conv(5000, 64);
-            dup.ckpt_pos[1] = dup.ckpt_pos[0];             // a repeated position is not strictly ascending
+            dup.ckpt_pos[1] = dup.ckpt_pos[0];   // a repeated position is not strictly ascending
             dup.ckpts[1] = dup.ckpts[0];
             check(!tier.put(dup, nullptr, err), "a duplicated checkpoint position is refused too");
             SpillSnapshot good = conv(5000, 64);
             uint64_t gs = 0;
-            check(tier.put(good, &gs, err) && gs != 0, "an ascending chain still saves (the check is not overly strict)");
+            check(tier.put(good, &gs, err) && gs != 0,
+                  "an ascending chain still saves (the check is not overly strict)");
             check(tier.size() == 1, "only the valid snapshot is listed");
         }
         {
@@ -631,8 +632,12 @@ int main() {
             ConversationSpill tier;
             tier.open(g, "t", fp, 1u << 30, 0, err, 0);
             SpillSnapshot a = conv(5000, 64), b = conv(6000, 64);   // small ckpt buffers: this block is about names
-            a.chat.assign(64, 'd'); a.revision = 1; a.chat_name = "d3174ac0 e1/ac!";   // unsafe chars -> '-'
-            b.chat = std::string(63, 'e') + 'f'; b.revision = 1; b.chat_name = std::string(80, 'x');
+            a.chat.assign(64, 'd');
+            a.revision = 1;
+            a.chat_name = "d3174ac0 e1/ac!";   // unsafe chars -> '-'
+            b.chat = std::string(63, 'e') + 'f';
+            b.revision = 1;
+            b.chat_name = std::string(80, 'x');
             check(tier.put(a, nullptr, err), "named chat a saves");
             check(tier.put(b, nullptr, err), "named chat b saves");
             // the id's own trailing '-' stays: the separator adds a second dash before the hash tail
@@ -642,20 +647,24 @@ int main() {
                   "a client id longer than 64 chars is capped in the filename");
             SpillSnapshot c = conv(7000, 64);
             c.chat = std::string(56, 'd') + "00000000";   // shares a.chat's first 8 hex (all 'd')
-            c.revision = 1; c.chat_name = "collider";
+            c.revision = 1;
+            c.chat_name = "collider";
             check(tier.put(c, nullptr, err) &&
-                      std::filesystem::exists(g / ("t-collider-" + c.chat.substr(0, 8) + ".spill")) &&
-                      tier.size() == 3,
+                      std::filesystem::exists(g / ("t-collider-" + c.chat.substr(0, 8) + ".spill")) && tier.size() == 3,
                   "a named chat's filename carries its own name even when its hash8 prefix matches another's");
             SpillSnapshot n1 = conv(9000, 64), n2 = conv(9100, 64);
-            n1.chat = std::string(8, 'a') + std::string(56, '1'); n1.revision = 1;   // both nameless, same hash8
-            n2.chat = std::string(8, 'a') + std::string(56, '2'); n2.revision = 1;
+            n1.chat = std::string(8, 'a') + std::string(56, '1');
+            n1.revision = 1;   // both nameless, same hash8
+            n2.chat = std::string(8, 'a') + std::string(56, '2');
+            n2.revision = 1;
             check(tier.put(n1, nullptr, err) && tier.put(n2, nullptr, err) &&
                       std::filesystem::exists(g / ("t-" + n1.chat.substr(0, 8) + ".spill")) &&
                       std::filesystem::exists(g / ("t-" + n2.chat + ".spill")) && tier.size() == 5,
                   "two nameless chats with a colliding hash8: the second falls back to its full-hash name");
             SpillSnapshot a2 = conv(5100, 64);
-            a2.chat = a.chat; a2.revision = 2; a2.chat_name = a.chat_name;
+            a2.chat = a.chat;
+            a2.revision = 2;
+            a2.chat_name = a.chat_name;
             const size_t before_rewrite = tier.size();
             check(tier.put(a2, nullptr, err) && tier.size() == before_rewrite &&
                       std::filesystem::exists(g / ("t-d3174ac0-e1-ac--" + a2.chat.substr(0, 8) + ".spill")),
@@ -668,7 +677,8 @@ int main() {
                 if (x.chat_name == "d3174ac0-e1-ac-") named_back = true;
             check(named_back, "the client id round-trips through the index line");
             SpillSnapshot legacy = conv(8000, 64);
-            legacy.chat.assign(64, 'f'); legacy.revision = 1;   // no chat_name: hash8 alone names it
+            legacy.chat.assign(64, 'f');
+            legacy.revision = 1;   // no chat_name: hash8 alone names it
             uint64_t ls = 0;
             // legacy.chat is 64 'f's: its hash8 "ffffffff" collides with nothing in this directory, so the
             // nameless chat takes the short name
@@ -736,7 +746,8 @@ int main() {
             // but misses 2000, which the full-chain 7000-cell generation holds
             SpillSnapshot odd = conv(9000);
             const uint64_t odd_ckpt = odd.ckpts.empty() ? kCkpt : odd.ckpts[0].size();   // conv()'s own size
-            odd.ckpt_pos.clear(); odd.ckpts.clear();
+            odd.ckpt_pos.clear();
+            odd.ckpts.clear();
             for (int64_t p = 1000; p <= 9000; p += 1000) {
                 if (p == 2000) continue;   // the gap the full-chain generation notices
                 odd.ckpt_pos.push_back(p);
@@ -744,8 +755,7 @@ int main() {
             }
             uint64_t so = 0;
             const bool odd_ok = tier.put(odd, &so, err);
-            check(odd_ok && tier.size() == 2 &&
-                      !std::filesystem::exists(g / ("t-" + std::to_string(sc) + ".spill")) &&
+            check(odd_ok && tier.size() == 2 && !std::filesystem::exists(g / ("t-" + std::to_string(sc) + ".spill")) &&
                       std::filesystem::exists(g / ("t-" + std::to_string(sf) + ".spill")),
                   "the 9000-cell save covers the thinned one (its chain is a subset) but not the\n"
                   " full-chain 7000-cell one (2000 missing): that one stays");
@@ -762,7 +772,8 @@ int main() {
                   "a longer save on other tokens, with an image: the old ones stay (different conversation)");
             SpillSnapshot same_img = conv_c(8500);
             same_img.imgs = {{1500, 77}};
-            same_img.ckpt_pos.clear(); same_img.ckpts.clear();
+            same_img.ckpt_pos.clear();
+            same_img.ckpts.clear();
             for (int64_t p = 1000; p <= 8500; p += 1000) {
                 same_img.ckpt_pos.push_back(p);
                 same_img.ckpts.push_back(std::vector<uint8_t>(kCkpt, 9));

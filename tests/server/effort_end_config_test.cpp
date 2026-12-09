@@ -85,18 +85,16 @@ int main() {
 
         // ---- Inkling 2's native form: its own flag, no role token to look up
         const auto tok = tokenizer_for("inkling2", kBlockTemplate);
-        expect("the block form is read as a block form", tok->form.blocks() ? std::vector<std::string>{"ok"}
-                                                                            : std::vector<std::string>{},
-               {"ok"});
+        expect("the block form is read as a block form",
+               tok->form.blocks() ? std::vector<std::string>{"ok"} : std::vector<std::string>{}, {"ok"});
         expect("a block form's own flag", lamina::effort_end_args(end, *tok), {"--effort-position", "end"});
         expect_nothing("a block form at start takes nothing", lamina::effort_end_args(lamina::json::object(), *tok));
 
         // ---- Qwen's form: --tail-role-token with the id its "system" has
         const auto tq = tokenizer_for("qwen4", kQwenTemplate);
         const std::vector<int32_t> sys = tq->encode("system", true);
-        expect("system is one token here", sys.size() == 1 ? std::vector<std::string>{"ok"}
-                                                           : std::vector<std::string>{},
-               {"ok"});
+        expect("system is one token here",
+               sys.size() == 1 ? std::vector<std::string>{"ok"} : std::vector<std::string>{}, {"ok"});
         expect("Qwen's form takes the tail role token", lamina::effort_end_args(end, *tq),
                {"--tail-role-token", std::to_string(sys.empty() ? -1 : sys[0])});
         expect_nothing("Qwen's form at start takes nothing", lamina::effort_end_args(lamina::json::object(), *tq));

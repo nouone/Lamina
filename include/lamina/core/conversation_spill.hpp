@@ -35,24 +35,23 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <functional>
-#include <optional>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
-#include <cstring>
 
 namespace lamina::core {
 
 /// Page-aligned host memory for the K/V copies the tier reads and writes (direct I/O refuses anything else):
 /// the same allocator the prompt cache's parked copies use (lamina/platform/spill.hpp).
-template <class T>
-struct SpillAllocator {
+template <class T> struct SpillAllocator {
     using value_type = T;
     T* allocate(size_t n) {
         void* p = lamina::platform::spill_alloc(n * sizeof(T));
@@ -81,13 +80,17 @@ struct KvImage {
     size_t size() const { return bytes; }
     bool empty() const { return bytes == 0; }
     operator bool() const { return bytes != 0; }
-    void reset() { buf.reset(); bytes = 0; }
+    void reset() {
+        buf.reset();
+        bytes = 0;
+    }
     /// A fresh spill_alloc'd copy of `src`.
     void assign(const uint8_t* src, size_t n) {
         reset();
         if (!n) return;
-        buf = std::unique_ptr<uint8_t[], KvFree>((uint8_t*) lamina::platform::spill_alloc(n),
-                                                 KvFree{[](void*, uint8_t* p) { lamina::platform::spill_free(p); }, nullptr});
+        buf = std::unique_ptr<uint8_t[], KvFree>(
+            (uint8_t*) lamina::platform::spill_alloc(n),
+            KvFree{[](void*, uint8_t* p) { lamina::platform::spill_free(p); }, nullptr});
         if (!buf) throw std::bad_alloc();
         bytes = n;
         std::memcpy(buf.get(), src, n);
@@ -103,8 +106,9 @@ struct KvImage {
     void reserve_fresh(size_t n) {
         reset();
         if (!n) return;
-        buf = std::unique_ptr<uint8_t[], KvFree>((uint8_t*) lamina::platform::spill_alloc(n),
-                                                 KvFree{[](void*, uint8_t* p) { lamina::platform::spill_free(p); }, nullptr});
+        buf = std::unique_ptr<uint8_t[], KvFree>(
+            (uint8_t*) lamina::platform::spill_alloc(n),
+            KvFree{[](void*, uint8_t* p) { lamina::platform::spill_free(p); }, nullptr});
         if (!buf) throw std::bad_alloc();
         bytes = n;
     }
@@ -134,13 +138,13 @@ struct SpillFingerprint {
 struct SpillSnapshot {
     std::vector<int64_t> tokens;
     std::vector<ImgKey> imgs;
-    std::vector<int64_t> ckpt_pos;                 // ascending, like Seq::ckpts
-    std::vector<std::vector<uint8_t>> ckpts;       // one session_ckpt buffer each
-    KvImage kv;                       // the K/V copy, `kv_bytes` of it
+    std::vector<int64_t> ckpt_pos;             // ascending, like Seq::ckpts
+    std::vector<std::vector<uint8_t>> ckpts;   // one session_ckpt buffer each
+    KvImage kv;                                // the K/V copy, `kv_bytes` of it
     int64_t kv_cells = 0;
-    std::string chat;                       // the identity's full SHA-256 hex (64 chars), unchanged
-    std::string chat_name;                  // the client's own conversation id, verbatim (sanitized for the
-                                            // filename at save time; empty: no client id was given)
+    std::string chat;        // the identity's full SHA-256 hex (64 chars), unchanged
+    std::string chat_name;   // the client's own conversation id, verbatim (sanitized for the
+                             // filename at save time; empty: no client id was given)
     uint64_t revision = 0;
     uint64_t previous_serial = 0;
     /// The prompt this capture's conversation was serving when it was taken: the cell count the request fed to the
@@ -167,14 +171,14 @@ struct SpillEntry {
     std::vector<int64_t> ckpt_pos;   // ascending
     int64_t kv_cells = 0;
     uint64_t kv_bytes = 0;
-    uint64_t stamp = 0;              // the tier's clock at its last use (the LRU's ordering)
-    uint64_t idle_at = 0;            // wall-clock seconds when the idle timer last reset (first save, or a
-                                     // successful reuse by a user request; 0: unknown, never expires)
+    uint64_t stamp = 0;     // the tier's clock at its last use (the LRU's ordering)
+    uint64_t idle_at = 0;   // wall-clock seconds when the idle timer last reset (first save, or a
+                            // successful reuse by a user request; 0: unknown, never expires)
     std::string chat;
-    std::string chat_name;         // the sanitized client conversation id the filename's readable part carries
+    std::string chat_name;   // the sanitized client conversation id the filename's readable part carries
     uint64_t revision = 0;
-    uint64_t idle_expiry = 0;        // the expiry in force when the timer last reset (0: none): a snapshot the
-                                     // save-time rule already saw past its expiry retires when a request meets it
+    uint64_t idle_expiry = 0;   // the expiry in force when the timer last reset (0: none): a snapshot the
+                                // save-time rule already saw past its expiry retires when a request meets it
 };
 
 /// What the tier holds and has promised: `used` + `reserved` never pass `cap` (Strata's SpillBudget).
@@ -205,11 +209,19 @@ struct SpillCost {
     static void blend(double& avg, double sample) {
         if (sample > 0.0 && sample < 1e300) avg = avg * (1.0 - kAlpha) + sample * kAlpha;
     }
-    void saw_prompt(int64_t tokens, double ms) { if (tokens >= kMinTokens && ms > 0.0) blend(reread_tokens_per_ms, (double) tokens / ms); }
-    void saw_write(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(write_bytes_per_ms, (double) bytes / ms); }
-    void saw_read(uint64_t bytes, double ms) { if (bytes > 0 && ms > 0.0) blend(read_bytes_per_ms, (double) bytes / ms); }
+    void saw_prompt(int64_t tokens, double ms) {
+        if (tokens >= kMinTokens && ms > 0.0) blend(reread_tokens_per_ms, (double) tokens / ms);
+    }
+    void saw_write(uint64_t bytes, double ms) {
+        if (bytes > 0 && ms > 0.0) blend(write_bytes_per_ms, (double) bytes / ms);
+    }
+    void saw_read(uint64_t bytes, double ms) {
+        if (bytes > 0 && ms > 0.0) blend(read_bytes_per_ms, (double) bytes / ms);
+    }
     double reread_ms(int64_t tokens) const { return tokens > 0 ? (double) tokens / reread_tokens_per_ms : 0.0; }
-    double round_trip_ms(uint64_t bytes) const { return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms; }
+    double round_trip_ms(uint64_t bytes) const {
+        return (double) bytes / write_bytes_per_ms + (double) bytes / read_bytes_per_ms;
+    }
     bool worth(int64_t tokens, uint64_t bytes) const { return reread_ms(tokens) > kMargin * round_trip_ms(bytes); }
 };
 
@@ -230,8 +242,8 @@ bool spill_write_file(const std::filesystem::path& path, const SpillSnapshot& sn
 /// fingerprint, checksum, truncated or over-large region.  `read`: bytes consumed.
 using SpillReadProgress = std::function<void(uint64_t, uint64_t)>;
 
-bool spill_read_file(const std::filesystem::path& path, const SpillFingerprint& fp, SpillSnapshot& snap,
-                     uint64_t& read, std::string& err, const SpillReadProgress& progress = {});
+bool spill_read_file(const std::filesystem::path& path, const SpillFingerprint& fp, SpillSnapshot& snap, uint64_t& read,
+                     std::string& err, const SpillReadProgress& progress = {});
 /// A file's header only: its fingerprint hash and text length, for index validation at open.
 bool spill_read_header(const std::filesystem::path& path, uint64_t& fp_hash, uint64_t& fp_text_len, std::string& err);
 
@@ -293,8 +305,8 @@ public:
     /// the two apart.  The entry's own bytes are reported through `bytes_out`.
     /// Shutdown passes `prefer_capture` to replace a different disk generation with a complete resident capture.
     bool put(const SpillSnapshot& snap, uint64_t* serial_out, std::string& err,
-             const std::function<void()>& before_write = {}, bool* wrote_out = nullptr,
-             uint64_t* bytes_out = nullptr, bool prefer_capture = false);
+             const std::function<void()>& before_write = {}, bool* wrote_out = nullptr, uint64_t* bytes_out = nullptr,
+             bool prefer_capture = false);
     // Set before opening the tier. A disengaged result marks the start, zero marks a failed
     // write, and a positive result is the committed file size. Anonymous snapshots have no pill.
     using WriteObserver = std::function<void(const std::string&, const std::string&, std::optional<uint64_t>)>;
@@ -311,8 +323,8 @@ public:
     /// matching less are skipped.  `diverge`: when set and an entry wins (its serial == the best match),
     /// compares the entry's saved token stream with `ids` cell by cell and appends the first divergence
     /// report - the evidence for a snapshot whose stored stream went stale inside a reused prefix.
-    std::string match_report(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs,
-                             int64_t min_prefix, bool diverge) const;
+    std::string match_report(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, int64_t min_prefix,
+                             bool diverge) const;
     /// Reads the entry back and removes it (one restore per file: it becomes a RAM conversation again).
     /// false: gone or unreadable - the entry is dropped either way, and the caller falls back to re-processing.
     bool take(uint64_t serial, SpillSnapshot& snap, uint64_t* read_bytes, std::string& err);
@@ -382,4 +394,4 @@ private:
     std::thread th_;
 };
 
-}  // namespace lamina::core
+}   // namespace lamina::core

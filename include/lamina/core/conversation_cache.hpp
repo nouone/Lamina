@@ -93,7 +93,7 @@ struct Seq {
     uint64_t disk_serial = 0;
     bool ahead = false;   ///< a session's conversation: its file is one written ahead (it parks in RAM as one without)
     bool on_disk() const { return disk_bytes > 0; }
-    uint64_t snapshot_hash = 0;   ///< display fingerprint of this parked token/state record
+    uint64_t snapshot_hash = 0;      ///< display fingerprint of this parked token/state record
     std::string conversation_hash;   ///< stable client identity, only for conversation metadata
     /// The identity hash's 64 hex chars (the hash of the client's chat id); "": unnamed.  The tier's files and
     /// index key on it (SequenceCache::begin_from).
@@ -508,8 +508,7 @@ public:
     }
     /// Once a new RAM snapshot is ready, retire older RAM snapshots of the same chat and tag.
     /// Keep a pinned copy until its borrower has restored the shared prefix.
-    template <class Give>
-    void retire_ram_copies(const Seq& fresh, Give give) {
+    template <class Give> void retire_ram_copies(const Seq& fresh, Give give) {
         for (size_t i = entries_.size(); i-- > 0;) {
             Seq& entry = entries_[i];
             if (entry.on_disk() || entry.tag != fresh.tag) continue;

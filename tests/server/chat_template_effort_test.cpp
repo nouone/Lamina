@@ -12,10 +12,10 @@
 #include <sstream>
 #include <string>
 
-using lamina::json;
 using lamina::ChatForm;
 using lamina::ChatTemplate;
 using lamina::jget;
+using lamina::json;
 using lamina::truthy;
 
 static int g_fail = 0;
@@ -67,17 +67,21 @@ int main() {
         {{"role", "user"}, {"content", "hi"}},
         {{"role", "assistant"}, {"content", "Answer one."}, {"reasoning_content", "Thinking one."}},
         {{"role", "user"}, {"content", "use the tool"}},
-        {{"role", "assistant"}, {"content", ""},
-         {"tool_calls", json::array({{{"id", "c1"}, {"type", "function"},
-            {"function", {{"name", "run"}, {"arguments", "{\"x\": 1}"}}}}})}},
+        {{"role", "assistant"},
+         {"content", ""},
+         {"tool_calls",
+          json::array(
+              {{{"id", "c1"}, {"type", "function"}, {"function", {{"name", "run"}, {"arguments", "{\"x\": 1}"}}}}})}},
         {{"role", "tool"}, {"tool_call_id", "c1"}, {"content", "tool result text"}},
         {{"role", "assistant"}, {"content", "Done."}, {"reasoning_content", "Reasoning two."}},
         {{"role", "user"}, {"content", "latest question"}},
     });
     const json tools = json::array({
-        {{"type", "function"}, {"function", {{"name", "run"}, {"description", "runs"},
-            {"parameters", {{"type", "object"},
-                            {"properties", {{"x", {{"type", "number"}}}}}}}}}},
+        {{"type", "function"},
+         {"function",
+          {{"name", "run"},
+           {"description", "runs"},
+           {"parameters", {{"type", "object"}, {"properties", {{"x", {{"type", "number"}}}}}}}}}},
     });
 
     std::string h_high, h_med, h_low, h_xhigh, h_none, h_def, t_high, t_med, t_low, t_xhigh, t_none, t_def;
@@ -103,7 +107,8 @@ int main() {
           "high effort: the sentence rides the trailing turn");
     check(t_low.find("Reasoning effort is set to low") != std::string::npos,
           "low effort: the sentence rides the trailing turn");
-    check(t_med.find("Reasoning effort") == std::string::npos, "medium effort: no sentence at all (the template's default)");
+    check(t_med.find("Reasoning effort") == std::string::npos,
+          "medium effort: no sentence at all (the template's default)");
     check(t_high.find("<|im_start|>assistant\n<think>") != std::string::npos &&
               t_high.rfind("<|im_start|>system\nReasoning", t_high.find("<|im_start|>assistant\n<think>")) <
                   t_high.find("<|im_start|>assistant\n<think>"),

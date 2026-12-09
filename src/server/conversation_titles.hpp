@@ -29,8 +29,8 @@ void remember_title_prompt(const json& request, const json& messages);
 void remember_cached_conversation(const std::string& hash);
 /// The queued conversation's one title attempt: `generate(instruction, opening)` returns the model's title text
 /// ("": none).  A conversation that is not queued (never seen, named, generated or failed before) is left alone.
-void complete_conversation_title(
-    const std::string& hash, const std::function<std::string(std::string_view, std::string_view)>& generate);
+void complete_conversation_title(const std::string& hash,
+                                 const std::function<std::string(std::string_view, std::string_view)>& generate);
 /// The title to show for a conversation the persistent tier is saving at shutdown: the manually assigned name
 /// first, the generated title second, the stored preview last; "" when none of the three exists.  `chat` is the
 /// tier entry's 64-hex identity hash, `chat_name` the client's own conversation id (either may be empty).
@@ -54,4 +54,4 @@ void forget_conversation_record(const std::string& hash);
 /// form, so a snapshot written under the legacy key does not stand after its conversation is deleted.
 std::vector<std::string> legacy_conversation_identities(const std::string& hash);
 
-}  // namespace lamina
+}   // namespace lamina

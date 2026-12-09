@@ -180,8 +180,8 @@ std::string ChatTemplate::render(const json& messages, const json& tools, bool a
 }
 
 json ChatTemplate::detect_caps() const {
-    auto render_probe = [&](const json& messages, const json& tools = nullptr, const json& kwargs = json::object())
-        -> std::string {
+    auto render_probe = [&](const json& messages, const json& tools = nullptr,
+                            const json& kwargs = json::object()) -> std::string {
         try {
             return form_.qwen_text(render(messages, tools, true, kwargs));
         } catch (const std::exception&) {   // a hint only: a template that rejects a feature has it off

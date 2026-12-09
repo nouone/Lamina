@@ -1251,9 +1251,12 @@ json Service::metrics(bool all_requests) {
             for (const char* tier : {"gpu_ids", "ram_ids", "disk_ids", "spill_ids"}) {
                 if (!cv.contains(tier)) continue;
                 auto& ids = cv[tier];
-                ids.erase(std::remove_if(ids.begin(), ids.end(), [&](const json& id) {
-                    return id.is_string() && cache_del_queued_.count(id.get<std::string>()) != 0;
-                }), ids.end());
+                ids.erase(std::remove_if(ids.begin(), ids.end(),
+                                         [&](const json& id) {
+                                             return id.is_string() &&
+                                                    cache_del_queued_.count(id.get<std::string>()) != 0;
+                                         }),
+                          ids.end());
             }
             cv["titles"] = conversation_display_titles(cv);
         }
@@ -1430,7 +1433,7 @@ json Service::effort_position_kwargs(const json& kwargs) const {
 }
 
 std::string Service::render_prompt(const json& messages, const json& tools, const json& request_kwargs) {
-    const json kwargs = tok.form.kwargs(request_kwargs);                       // the template's own effort levels
+    const json kwargs = tok.form.kwargs(request_kwargs);   // the template's own effort levels
     if (tok.form.blocks()) return tpl->render(messages, tools, true, effort_position_kwargs(kwargs));
     if (!tok.form.qwen()) return tpl->render(messages, tools, true, kwargs);   // Hy4-flash's: no workarounds
     // #458: with effort_end, a request with a non-default effort is rendered as a default one up to the answer (the

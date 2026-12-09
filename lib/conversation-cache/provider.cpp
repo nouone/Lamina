@@ -7,7 +7,7 @@ bool take_through_newest_checkpoint(std::int64_t matched_cells, std::int64_t new
     return matched_cells >= newest_checkpoint;
 }
 
-}  // namespace
+}   // namespace
 
 ParkedTakePolicy select_parked_take_policy(std::string_view provider) noexcept {
     if (provider == "enhanced") return take_through_newest_checkpoint;
@@ -23,4 +23,4 @@ bool parse_storage_mode(std::string_view value, StorageMode& mode) noexcept {
     return true;
 }
 
-}  // namespace lamina::cache
+}   // namespace lamina::cache
