@@ -1,0 +1,53 @@
+# The fork's watch on upstream: once a day, compare eddoursul/Lamina's main with this fork's main. When upstream has
+# commits the fork lacks, open an issue labelled "upstream" listing them, or comment on the open one when upstream has
+# moved since; nothing when the fork is current or upstream has not moved. The issue (and its comments) is what
+# notifies: GitHub tells a repository's owner about new issues and comments. Close the issue after merging upstream.
+name: Upstream watch
+
+on:
+  schedule:
+    - cron: "17 13 * * *"   # every day at 13:17 UTC
+  workflow_dispatch:         # and by hand, from the Actions tab
+
+permissions:
+  issues: write
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compare upstream's main with the fork's
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM: eddoursul/Lamina
+        run: |
+          set -euo pipefail
+          repo="${GITHUB_REPOSITORY#*/}"
+          # the commits on upstream's main that the fork's main lacks
+          cmp=$(gh api "repos/$UPSTREAM/compare/${GITHUB_REPOSITORY_OWNER}:${repo}:main...main")
+          n=$(jq -r '.ahead_by' <<<"$cmp")
+          if [ "$n" = "0" ]; then echo "The fork has every upstream commit."; exit 0; fi
+          head=$(gh api "repos/$UPSTREAM/commits/main" --jq '.sha')
+          short=${head:0:8}
+          {
+            echo "Upstream ([$UPSTREAM](https://github.com/$UPSTREAM)) has **$n** commit(s) on \`main\` that this fork's \`main\` lacks; upstream is at \`$short\`."
+            echo
+            echo "Compare: https://github.com/$UPSTREAM/compare/${GITHUB_REPOSITORY_OWNER}:${repo}:main...main"
+            echo
+            echo "The newest (up to 30):"
+            echo
+            jq -r '.commits | reverse | .[0:30][] | "- `\(.sha[0:8])` \(.commit.message | split("\n")[0]) (\(.commit.author.date[0:10]))"' <<<"$cmp"
+            echo
+            echo "<!-- upstream-head: $head -->"
+          } > body.md
+          gh label create upstream --color 0E8A16 --description "Upstream has commits the fork lacks" 2>/dev/null || true
+          issue=$(gh issue list --label upstream --state open --json number --jq '.[0].number // empty')
+          if [ -z "$issue" ]; then
+            gh issue create --title "Upstream is $n commit(s) ahead (main at $short)" --label upstream --body-file body.md
+          elif gh issue view "$issue" --json body --jq '.body' | grep -q "upstream-head: $head"; then
+            echo "Upstream has not moved since issue #$issue was written."
+          else
+            gh issue edit "$issue" --title "Upstream is $n commit(s) ahead (main at $short)" --body-file body.md
+            gh issue comment "$issue" --body "Upstream moved: now $n commit(s) ahead, at \`$short\`. The list above is updated."
+          fi
