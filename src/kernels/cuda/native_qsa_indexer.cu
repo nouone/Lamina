@@ -110,18 +110,8 @@ __global__ void append(const float* __restrict__ raw, const int32_t* __restrict_
         __syncthreads();   // this token's tail and pooled writes before the next token reads them
     }
 }
-struct Span {
-    const void* p;
-    std::size_t n;
-};
 void validate(Span s) {
-    const auto p = reinterpret_cast<std::uintptr_t>(s.p);
-    if (!p || p % 4 || s.n > UINTPTR_MAX - p)
-        throw std::invalid_argument("native QSA indexer requires aligned bounded spans");
-}
-bool overlaps(Span a, Span b) {
-    const auto x = reinterpret_cast<std::uintptr_t>(a.p), y = reinterpret_cast<std::uintptr_t>(b.p);
-    return x < y + b.n && y < x + a.n;
+    if (!span_ok(s)) throw std::invalid_argument("native QSA indexer requires aligned bounded spans");
 }
 }   // namespace
 
@@ -152,12 +142,13 @@ void native_qsa_indexer_append_multi(const float* raw, const int32_t* relative_p
     for (const auto& span : spans) validate(span);
     for (int i = 0; i < kSpans; ++i)
         for (int j = i + 1; j < kSpans; ++j)
-            if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
+            if (spans_overlap(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
     if (tail_snap != nullptr) {
         const Span snap{tail_snap, (R - 1) * D * 4};
         validate(snap);
         for (const auto& span : spans)
-            if (overlaps(snap, span)) throw std::invalid_argument("native QSA indexer: the tail snapshot overlaps");
+            if (spans_overlap(snap, span))
+                throw std::invalid_argument("native QSA indexer: the tail snapshot overlaps");
     }
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
     const RopeKernelArgs k = scaling.kernel_args(ROT);

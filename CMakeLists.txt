@@ -538,8 +538,8 @@ if(LAMINA_ENABLE_CUDA)
     endif()
   endfunction()
 
-  # the coalesced Q8_0 dequant against the per-block kernel: the same bytes in BF16, FP16 and FP32
-  lamina_kernel_test(dequant_q8_0_identity tests/kernels/dequant_q8_0_identity.cu)
+  # every format's FP16 from dequant_f16's wide and narrow kernels and the experts' iq_dequant_f16: the same bytes
+  lamina_kernel_test(dequant_identity tests/kernels/dequant_identity.cu)
   lamina_kernel_test(iq_parity tests/kernels/iq_parity.cpp NO_TEST)
   lamina_kernel_test(shared_expert_parity tests/kernels/shared_expert_parity.cpp ARGS --selftest)
   lamina_kernel_test(gr_parity tests/kernels/gr_parity.cpp ARGS --selftest)
@@ -849,6 +849,15 @@ if(TARGET ple_reader_test)   # the PLE table's rows against ggml's to_float
 endif()
 target_link_libraries(gguf_reader_test PRIVATE ggml-base)   # ggml's type table
 target_compile_definitions(gguf_reader_test PRIVATE LAMINA_GGUF_TEST_GGML=1)
+if(LAMINA_BUILD_TESTS)   # YaRN's correction dims against ggml's
+  add_executable(rope_scaling_test tests/kernels/rope_scaling_test.cpp)
+  target_include_directories(rope_scaling_test PRIVATE include)
+  target_link_libraries(rope_scaling_test PRIVATE ggml-base)
+  add_test(NAME rope_scaling_test COMMAND rope_scaling_test)
+  add_executable(launch_spans_test tests/kernels/launch_spans_test.cpp)   # the wrappers' buffer checks
+  target_include_directories(launch_spans_test PRIVATE include)
+  add_test(NAME launch_spans_test COMMAND launch_spans_test)
+endif()
 if(LAMINA_CPU_X86)
   # the programs' CPU check at their start (src/platform/cpu_floor.cpp): this CPU meets the build's floor, and
   # LAMINA_FORCE_ISA, which caps the engine's own probes, leaves it alone
@@ -1368,7 +1377,8 @@ if(LAMINA_BUILD_TESTS)
              sha256_base64_test
              ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test http_fresh_test
              engine_peer_test prometheus_test effort_end_config_test
-             cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test effort_end_marks_test)
+             cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test effort_end_marks_test
+             rope_scaling_test launch_spans_test)
     if(TEST ${_t})
       set_tests_properties(${_t} PROPERTIES LABELS cpu)
     endif()

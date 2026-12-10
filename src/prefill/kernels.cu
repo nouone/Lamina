@@ -543,42 +543,6 @@ __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __res
     o16[i] = BF ? bf(o) : hf(o);
 }
 
-// one block per (token, kv head, kKvGroup-value group[, side]); kKvGroup threads, its two warps' maximum the group's
-// scale
-constexpr int kKvGroup = 64;
-static_assert(kKvGroup == 64 && HD % kKvGroup == 0, "kv_append_kernel's two warps");
-__global__ void kv_append_kernel(const float* __restrict__ K, const float* __restrict__ V, int64_t pos0,
-                                 const int32_t* __restrict__ table, int64_t page_size, uint16_t* k_pool,
-                                 uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-                                 int sides) {
-    const int64_t t = blockIdx.x;
-    const int kvh = blockIdx.y, g = sides == 3 ? blockIdx.z >> 1 : blockIdx.z;
-    const bool is_v = sides == 3 ? (blockIdx.z & 1) != 0 : sides == 2;
-    const int d = g * kKvGroup + threadIdx.x;
-    const float x = (is_v ? V : K)[t * NKV * HD + kvh * HD + d];
-    const int64_t pos = pos0 + t;
-    const int64_t page = table[pos / page_size];
-    const int64_t row = (page * NKV + kvh) * page_size + pos % page_size;
-    if (k_pool != nullptr) {
-        (is_v ? v_pool : k_pool)[row * HD + d] = hf(x);
-        return;
-    }
-    float a = fabsf(x);
-    a = warp_max(a);
-    __shared__ float wm[kKvGroup / 32];
-    if ((threadIdx.x & 31) == 0) wm[threadIdx.x >> 5] = a;
-    __syncthreads();
-    const float amax = fmaxf(wm[0], wm[1]);
-    const uint16_t sb = hf(amax / 127.0f);
-    const float sf = __half2float(__ushort_as_half(sb));
-    int q = 0;
-    if (sf > 0.0f) {
-        q = __float2int_rn(x / sf);
-        q = q < -127 ? -127 : (q > 127 ? 127 : q);
-    }
-    (is_v ? v_q : k_q)[row * HD + d] = (int8_t) q;
-    if (threadIdx.x == 0) (is_v ? v_scale : k_scale)[row * (HD / kKvGroup) + g] = sb;
-}
 __global__ void to_f16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         y[i] = hf(x[i]);
@@ -738,7 +702,7 @@ __device__ __forceinline__ void gdn_prep(const GdnIn<VPK>& in, GdnOut<VPK>& out,
     }
     if (pt >> 5) gdn_dots<VPK, true>(in, out, x, lane);
     else gdn_dots<VPK, false>(in, out, x, lane);
-    asm volatile("bar.sync 1, 64;\n" ::: "memory");
+    lamina::kernels::bar_sync(1, 64);
     if (jj < VPK) {   // row tt: A (FP32), P (FP16 pairs), the scales; branch-free, the row's dots loaded first
         constexpr float LOG2E = 1.4426950408889634f;
         const float gt = x.gm[jj][tt], bt = in.beta[jj][tt], gl = x.gm[jj][GCL - 1];
@@ -766,7 +730,7 @@ __device__ __forceinline__ void gdn_prep(const GdnIn<VPK>& in, GdnOut<VPK>& out,
         s[2 * GCL + tt] = bt;
         if (tt == 0) s[3 * GCL] = gex2(gl * LOG2E);
     }
-    asm volatile("bar.sync 1, 64;\n" ::: "memory");
+    lamina::kernels::bar_sync(1, 64);
     if (jj < VPK) {   // T = (I + A)^-1, column tt: x_t = -sum_{m < t} A[t][m] x_m, x_tt = 1
         float xv[GCL];
 #pragma unroll
@@ -955,15 +919,6 @@ gdn_chunk_kernel(float* __restrict__ state, const float* __restrict__ h, const f
 
 }   // namespace
 
-void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
-               uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, int sides) {
-    if (T <= 0 || sides < 1 || sides > 3) return;
-    kv_append_kernel<<<dim3((unsigned) T, NKV, sides == 3 ? 2 * (HD / kKvGroup) : HD / kKvGroup), kKvGroup, 0,
-                       (cudaStream_t) stream>>>(K, V, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale,
-                                                v_scale, sides);
-    check("kv_append");
-}
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
     to_f16_kernel<<<(unsigned) ((n + 255) / 256 < 4096 ? (n + 255) / 256 : 4096), 256, 0, (cudaStream_t) stream>>>(x, y,

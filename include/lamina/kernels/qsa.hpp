@@ -152,6 +152,9 @@ struct QsaIndexerBuffers {
 void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
                      int step_stride, const float* kcur, const float* vcur, int n_tok, const QsaShapes& s,
                      void* stream);
+/// The prompt path's form: T cells from position pos0, token t's K and V rows at K/V + t * ld.
+void kv_append_rows(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, int64_t pos0, int64_t T,
+                    const float* K, const float* V, int64_t ld, const QsaShapes& s, void* stream);
 /// The page table of `pages` logical pages, written on `stream` (null: the legacy stream, waited for): page p at
 /// physical page p - first, the pages before `first` at the first (0: the identity).
 void kv_page_table(int32_t* page_table, int64_t pages, int64_t first, void* stream);

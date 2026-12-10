@@ -690,12 +690,12 @@ bool Verifier::WindowRecorder::wait(cudaStream_t on, cudaEvent_t ev) {
 // ---- the window's inputs, from mapped staging; the residency snapshot on the shared expert's branch (the first
 // hit plan waits for it)
 bool Verifier::WindowRecorder::inputs() {
-    copy_i32_from_mapped(ver.tok_, ver.io_.tok.d, T, cs);
-    copy_i32_from_mapped(ver.step_, ver.io_.step.d, (int64_t) T * kStepCount, cs);
-    copy_i32_from_mapped(ver.pos_, ver.io_.pos.d, (int64_t) T * NH, cs);
+    const MappedCopy in[3] = {{ver.tok_, ver.io_.tok.d, T},
+                              {ver.step_, ver.io_.step.d, (int64_t) T * kStepCount},
+                              {ver.pos_, ver.io_.pos.d, (int64_t) T * NH}};
+    copy_from_mapped_multi(in, 3, cs);
     if (!fork(ver.shs_, ver.shfork_)) return false;
-    copy_from_mapped((float*) ver.res_, (const float*) ver.io_.res.d, ver.res_words_, ver.shs_);   // int32 words,
-                                                                                                   // copied as they are
+    copy_from_mapped(ver.res_, ver.io_.res.d, ver.res_words_, ver.shs_);
     return mark(ver.shs_, ver.res_ready_);
 }
 
@@ -1110,7 +1110,7 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
         wait_flag_ge(ver.io_.flagA.d, ring, cs);   // the pool published this group's PCIe share
         stamp(l, kAtPcieWait, cs);
         int32_t* pl = ver.plan_ + (size_t) grp * (size_t) ver.plan_stride_;
-        copy_i32_from_mapped(pl, ver.io_.plan.d + (size_t) grp * (size_t) ver.plan_i32_, ver.plan_i32_, cs);
+        copy_from_mapped(pl, ver.io_.plan.d + (size_t) grp * (size_t) ver.plan_i32_, ver.plan_i32_, cs);
         pcie = plan_at(pl);
         wait_flag_ge(ver.io_.flagB.d + grp, ring, cs);   // it is in staging (DMA) or mapped
         if (ver.sink_.pcie_mode == PcieMode::Kernel) {   // stage it with a copy kernel, then point at staging
@@ -1225,7 +1225,7 @@ bool Verifier::capture_commit(std::string& err) {
     SessionState& ss = *ss_;
     const WindowDims& d = d_;
     const auto record = [&] {
-        copy_i32_from_mapped(commit_, io_.commit.d, 2 + d.MT, cs_);
+        copy_from_mapped(commit_, io_.commit.d, 2 + d.MT, cs_);
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < g.n_layers; ++l) {
             if (!is_qsa_layer(g, l)) {
@@ -1586,7 +1586,7 @@ bool Verifier::WindowRun::finish_head(int32_t* out) {
     if (sampled) {
         SamplerParams sp = v.sampling_;
         sp.counter = (uint64_t) pos0;
-        if (v.hist_d_ != nullptr) copy_i32_from_mapped(v.hist_d_, v.hist_rows_, (int64_t) T * v.hist_len_, v.cs_);
+        if (v.hist_d_ != nullptr) copy_from_mapped(v.hist_d_, v.hist_rows_, (int64_t) T * v.hist_len_, v.cs_);
         sample_tokens(v.shead_ != nullptr ? v.head_full_ : v.head_logits_, T, (int) v.n_vocab_, v.hist_d_, v.hist_len_,
                       sp, v.io_.out.d, v.cs_);
         if (cudaStreamSynchronize(v.cs_) != cudaSuccess) {

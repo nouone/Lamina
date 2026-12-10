@@ -44,7 +44,9 @@ void native_router_route_multi(const float* logits, int32_t* ids, float* weights
                                void* stream);
 // The same contract for (n_expert, k) = (512, 10), through the two above, and Qwen3.6-35B-A3B's (256, 8): logits
 // (n_tok, n_expert) -> ids, weights (n_tok, k).
-bool native_router_topk_supported(int n_expert, int k);
+constexpr bool native_router_topk_supported(int64_t n_expert, int64_t k) {
+    return (n_expert == kRouteExperts && k == kRoutePicks) || (n_expert == kRouteA3BExperts && k == kRouteA3BPicks);
+}
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
                         void* stream);
 

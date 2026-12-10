@@ -13,15 +13,10 @@
 // Everything that varies per window (token ids, `n_keep`) is read from DEVICE memory so the kernels can be captured.
 #pragma once
 
+#include "lamina/kernels/hd.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 
 #include <cstdint>
-
-#if defined(__CUDACC__)
-#define LAMINA_PLAN_HD __host__ __device__
-#else
-#define LAMINA_PLAN_HD
-#endif
 
 namespace lamina::kernels {
 
@@ -34,14 +29,14 @@ inline constexpr int kVerifyMaxT = kMmvqMaxCols;
 /// ptr2 and start2.
 struct PlanLayout {
     int64_t cap;
-    LAMINA_PLAN_HD constexpr int64_t start() const { return 4; }
-    LAMINA_PLAN_HD constexpr int64_t dst() const { return start() + cap + 1; }
-    LAMINA_PLAN_HD constexpr int64_t tok() const { return dst() + cap; }
-    LAMINA_PLAN_HD constexpr int64_t ptr() const { return (tok() + cap + 1) & ~1ll; }
-    LAMINA_PLAN_HD constexpr int64_t ptr2() const { return ptr() + 2 * cap; }
-    LAMINA_PLAN_HD constexpr int64_t start2() const { return ptr() + 4 * cap; }
+    LAMINA_HD constexpr int64_t start() const { return 4; }
+    LAMINA_HD constexpr int64_t dst() const { return start() + cap + 1; }
+    LAMINA_HD constexpr int64_t tok() const { return dst() + cap; }
+    LAMINA_HD constexpr int64_t ptr() const { return (tok() + cap + 1) & ~1ll; }
+    LAMINA_HD constexpr int64_t ptr2() const { return ptr() + 2 * cap; }
+    LAMINA_HD constexpr int64_t start2() const { return ptr() + 4 * cap; }
     /// The block's words (an even count)
-    LAMINA_PLAN_HD constexpr int64_t words() const { return (start2() + cap + 1 + 2) & ~1ll; }
+    LAMINA_HD constexpr int64_t words() const { return (start2() + cap + 1 + 2) & ~1ll; }
 };
 
 /// For token t of T: the 4-tap conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].

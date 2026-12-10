@@ -9,6 +9,7 @@
 #include "lamina/kernels/cvec.hpp"
 #include "lamina/kernels/dequant_f16.hpp"
 #include "lamina/kernels/kv_q4.hpp"
+#include "lamina/kernels/kv_q8.hpp"
 #include "lamina/kernels/native_ple_postops.hpp"
 #include "lamina/kernels/native_qsa_indexer.hpp"
 #include "lamina/kernels/ngram.hpp"
@@ -184,24 +185,24 @@ Bufs layout(Alloc& a, const Dims& d, const lamina::kernels::cpu::ExpertLayout& x
     return b;
 }
 
-// K and V of T cells from pos0 ([T, n_head_kv, head_dim] each) into a state's pools, in its format (the decode append's
-// arithmetic)
+// K and V of T cells from pos0 ([T, n_head_kv, head_dim] each) into a state's pools, in its format (the decode
+// append's kernels)
 void append_kv(const core::QsaState& st, const float* Kr, const float* Vr, int64_t T, int64_t pos0,
                const lamina::kernels::QsaShapes& s, cudaStream_t cs) {
-    using lamina::kernels::kv_append_q4_rows;
+    using namespace lamina::kernels;
     const int64_t row = s.n_head_kv * s.head_dim;   // a cell's K (or V) floats
     switch (st.kv) {
+        case core::KvFormat::Int8:
+            kv_append_q8_rows(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, pos0, T, Kr, Vr, row, s, cs);
+            break;
         case core::KvFormat::Q4:
             kv_append_q4_rows(st.k_q4, st.k_q4s, st.v_q4, st.v_q4s, st.page_table, pos0, T, Kr, Vr, row, s, cs);
             break;
         case core::KvFormat::K8V4:
-            kv_append(Kr, Vr, T, pos0, st.page_table, s.page_size, nullptr, nullptr, st.k_q, nullptr, st.k_scale,
-                      nullptr, cs, 1);
+            kv_append_q8_rows(st.k_q, nullptr, st.k_scale, nullptr, st.page_table, pos0, T, Kr, Vr, row, s, cs);
             kv_append_q4_rows(nullptr, nullptr, st.v_q4, st.v_q4s, st.page_table, pos0, T, Kr, Vr, row, s, cs);
             break;
-        default:
-            kv_append(Kr, Vr, T, pos0, st.page_table, s.page_size, st.k_pool, st.v_pool, st.k_q, st.v_q, st.k_scale,
-                      st.v_scale, cs);   // (FP16 or INT8: the other's pointers null)
+        default: kv_append_rows(st.k_pool, st.v_pool, st.page_table, pos0, T, Kr, Vr, row, s, cs);
     }
 }
 

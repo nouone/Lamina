@@ -21,21 +21,14 @@
 // bits, so it only has to be exact.
 #pragma once
 
+#include "lamina/kernels/hd.hpp"
+
 #include <cstdint>
 #include <cstring>
 
 namespace lamina::kernels {
 constexpr float kHalfMax = 65504.0f;        ///< the largest finite half
 constexpr float kF16MinNormal = 0x1p-14f;   ///< the smallest normal half (6.103515625e-5)
-}   // namespace lamina::kernels
-
-#if defined(__CUDACC__)
-#define LAMINA_HD __host__ __device__
-#else
-#define LAMINA_HD
-#endif
-
-namespace lamina::kernels {
 
 /// Round-to-nearest-even f32 -> fp16, returned as raw bits.
 LAMINA_HD inline uint16_t f16_from_f32(float f) {

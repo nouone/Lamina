@@ -34,10 +34,6 @@
 
 namespace lamina::kernels {
 namespace {
-bool overlaps(const void* a, size_t an, const void* b, size_t bn) {
-    auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
-    return x <= y ? y - x < an : x - y < bn;
-}
 template <bool SCALED>
 __global__ void apply(const float* x, float* out, int rows, int width, int n_rot, float theta_scale,
                       const int* positions, const int32_t* mtab, int heads, int pos_stride, RopeKernelArgs k) {
@@ -89,8 +85,8 @@ void native_rope_apply_tokens(const float* x, float* out, int rows, int head_dim
     }
     const size_t bytes = size_t(rows) * head_dim * sizeof(float);
     const size_t pos_bytes = (size_t((rows - 1) / heads) * pos_stride + heads) * sizeof(int);
-    if ((x != out && overlaps(x, bytes, out, bytes)) || overlaps(positions, pos_bytes, out, bytes) ||
-        overlaps(positions, pos_bytes, x, bytes)) {
+    if ((x != out && spans_overlap({x, bytes}, {out, bytes})) || spans_overlap({positions, pos_bytes}, {out, bytes}) ||
+        spans_overlap({positions, pos_bytes}, {x, bytes})) {
         throw std::invalid_argument("native RoPE buffers partially overlap");
     }
     // Match pinned host-side float powf before device fast powf/trigonometry.

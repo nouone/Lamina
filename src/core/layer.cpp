@@ -351,7 +351,7 @@ void qsa_kv_append_steps(const QsaState& st, const ModelGeometry& g, const int32
             break;
         case KvFormat::K8V4:
             kv_append_q8_steps(st.k_q, nullptr, st.k_scale, nullptr, st.page_table, step, step_stride, kcur, vcur,
-                               n_tok, s, stream, 1);
+                               n_tok, s, stream);
             kv_append_q4_steps(nullptr, nullptr, st.v_q4, st.v_q4s, st.page_table, step, step_stride, kcur, vcur, n_tok,
                                s, stream);
             break;

@@ -64,7 +64,8 @@ struct NativeFmt {
     ///    reduction order of ggml's x86 dots (AVX2 code: an AVX-512 build of the pinned ggml has no other branches for
     ///    these formats), and `expf_contract`, which the pool's SwiGLU takes too here - so a GPU hit is bit-identical
     ///    to the CPU's result and the output does not depend on residency.  Slower; for regression tests, A/B runs and
-    ///    reproducible output.  Another CPU back end would need its own contract.
+    ///    reproducible output.  Another CPU back end would need its own contract: arm64 builds, whose pool runs ggml's
+    ///    ARM dots, refuse the mode (flash_experts_problem).
     bool exact = false;
     /// How this build's ggml rounds the Q5_K dot's mins (ggml_q5_K_mins_rounding() == 1: one FMA), which exact's Q5_K
     /// kernels follow (NativeExpertLayout::q5k_fma)

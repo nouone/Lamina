@@ -6,15 +6,11 @@
 // top_p cuts before min_p.  `src/kernels/cuda/sampler.cu` has the details and `sampler_parity` pins them.
 #pragma once
 
+#include "lamina/kernels/hd.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-
-#if defined(__CUDACC__)
-#define LAMINA_SAMPLER_HD __host__ __device__ __forceinline__
-#else
-#define LAMINA_SAMPLER_HD inline
-#endif
 
 namespace lamina::kernels {
 
@@ -25,7 +21,7 @@ namespace lamina::kernels {
 /// and not of how many came before, so a batch samples in any order, a run repeats, and the host can read the number
 /// a position will be drawn with before its window runs (core/draft_pass.hpp).  One definition for the kernels and
 /// the host: integer arithmetic and an exact conversion, the same bits on both.
-LAMINA_SAMPLER_HD float philox_uniform(uint64_t seed, uint64_t counter) {
+LAMINA_HD_INLINE float philox_uniform(uint64_t seed, uint64_t counter) {
     uint32_t c0 = (uint32_t) counter, c1 = (uint32_t) (counter >> 32);
     uint32_t c2 = (uint32_t) seed, c3 = (uint32_t) (seed >> 32);
     for (uint32_t i = 0; i < 10; ++i) {   // round i's key is (i, 0)

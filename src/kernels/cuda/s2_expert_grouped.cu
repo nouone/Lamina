@@ -158,15 +158,23 @@ void check(const char* who) {
     }
 }
 
+/// The scratch's parts for n_hits entries of n_ff, each from a 16-byte boundary: the gate/up sums (floats), the
+/// intermediate's Q8_0 blocks and their fp32 scales (one per 32-value chunk an entry)
+struct GroupedScratch {
+    uint64_t gu, q8, hs;
+};
+GroupedScratch grouped_scratch(int64_t n_hits, int64_t n_ff) {
+    const auto up16 = [](uint64_t b) { return (b + 15) & ~15ull; };
+    const uint64_t hits = (uint64_t) n_hits, chunks = (uint64_t) (n_ff / 32);
+    return {up16(hits * (uint64_t) (2 * n_ff) * 4), up16(hits * chunks * kQ8_0Bytes), up16(hits * chunks * 4)};
+}
+
 }   // namespace
 
 uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_ff) {
     if (n_hits <= 0) return 0;
-    const uint64_t gu = (uint64_t) n_hits * (uint64_t) (2 * n_ff) * 4;
-    const uint64_t q8 = (uint64_t) n_hits * (uint64_t) (n_ff / 32) * kQ8_0Bytes;
-    // the fp32 scales for the INTERMEDIATE's own quantization, one per 32-element chunk per hit.
-    const uint64_t hs = (uint64_t) n_hits * (uint64_t) (n_ff / 32) * 4;
-    return ((gu + 15) & ~15ull) + ((q8 + 15) & ~15ull) + ((hs + 15) & ~15ull);
+    const GroupedScratch s = grouped_scratch(n_hits, n_ff);
+    return s.gu + s.q8 + s.hs;
 }
 
 namespace {
@@ -403,11 +411,10 @@ void moe_grouped_s2(const unsigned long long* grp_ptr, const int32_t* grp_start,
     }
     if (cap_groups <= 0 || cap_entries <= 0) return;
     cudaStream_t cs = (cudaStream_t) stream;
-    const uint64_t gu_bytes = ((uint64_t) cap_entries * (uint64_t) (2 * FF) * 4 + 15) & ~15ull;
-    const uint64_t q8_bytes = ((uint64_t) cap_entries * (uint64_t) (FF / 32) * kQ8_0Bytes + 15) & ~15ull;
+    const GroupedScratch parts = grouped_scratch(cap_entries, FF);
     float* gate_up = (float*) scratch;
-    uint8_t* h_q8_0 = (uint8_t*) scratch + gu_bytes;
-    float* h_scales = (float*) ((uint8_t*) scratch + gu_bytes + q8_bytes);
+    uint8_t* h_q8_0 = (uint8_t*) scratch + parts.gu;
+    float* h_scales = (float*) ((uint8_t*) scratch + parts.gu + parts.q8);
     {
         const dim3 grid((unsigned) (2 * FF / GU_ROWS), (unsigned) cap_groups);
         gu_grouped_kernel<<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up,

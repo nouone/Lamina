@@ -23,6 +23,7 @@
 #include "lamina/kernels/gr.hpp"
 #include "lamina/kernels/kv_q8.hpp"
 #include "lamina/kernels/mapped_copy.hpp"
+#include "lamina/kernels/native_gr_norm.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_moe.hpp"
 #include "lamina/kernels/native_qsa.hpp"
@@ -959,10 +960,10 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     const int32_t* pos = pos_ + row0 * NH;
     // ---- the two input branches
     if (!embed_rows(*embed_, tok_, T, emb_, cs, err)) return false;
-    native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
+    native_gr_rms_norm_weighted_repeat(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, 1, EPS, cs);
     native_quantize_q8_1(en_, xq_, (int) N, T, cs);
     native_mmvq(GgmlType::Q8_0, q8("fc_embedding.weight"), xq_, e2_, (int) N, (int) N, T, cs);
-    native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
+    native_gr_rms_norm_weighted_repeat(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, 1, EPS, cs);
     for (int c0 = 0; c0 < T * HC; c0 += 8) {
         const int nc = (int) std::min<int64_t>(8, T * HC - c0);
         native_quantize_q8_1(hn_ + (size_t) c0 * N, xq_, (int) N, nc, cs);

@@ -288,12 +288,6 @@ template <int G, bool KQ4, bool VQ4> struct __align__(16) Smem {
 // Score warp w's B fragments: column j of its n-tile n is cell 16w + 4 (j >> 1) + 2n + (j & 1), so a lane's C
 // fragments hold four consecutive cells; this swizzle puts the eight cells an ldmatrix reads on distinct banks.
 __device__ __forceinline__ int ksw(int c) { return ((c >> 1) & 6) | (c & 1); }
-__device__ __forceinline__ void bar_sync(int id, int n) {
-    asm volatile("bar.sync %0, %1;\n" ::"r"(id), "r"(n) : "memory");
-}
-__device__ __forceinline__ void bar_arrive(int id, int n) {
-    asm volatile("bar.arrive %0, %1;\n" ::"r"(id), "r"(n) : "memory");
-}
 // where cell c of probability row r lives in Smem::p
 __device__ __forceinline__ int p_at(int r, int c) { return (((c >> 2) ^ ((r & 1) << 2)) << 2) | (c & 3); }
 __device__ __forceinline__ void mma_u8s8(int (&d)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
@@ -1044,7 +1038,7 @@ __global__ void __launch_bounds__(THREADS) attn_merge_kernel(Partials part, cons
     if constexpr (ROT) {
         __shared__ __align__(16) float fin[HD];
         *reinterpret_cast<float4*>(&fin[d4]) = r;
-        pf::bar_sync(1, 64);
+        bar_sync(1, 64);
         if (t >= 32) return;
         float v[8];
 #pragma unroll

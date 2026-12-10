@@ -3,6 +3,7 @@
 // The dequantizers and the q8_1 quantizer are transcribed from llama.cpp (ggml/src/ggml-cuda/dequantize.cuh,
 // quantize.cu at the commit in third_party/ggml/VERSION.txt; MIT license, third_party/ggml/LICENSE), the dot products
 // in iq_dot.cuh.
+#include "dequant8.cuh"
 #include "fwht.cuh"
 #include "iq_dot.cuh"
 #include "lamina/artifact/ggml_type.hpp"
@@ -919,103 +920,6 @@ template <typename dst_t> __device__ void dq_iq1_m(const void* vx, int64_t ibs, 
     grid32[0] &= 0x0f0f0f0f;
     for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>(d * (q[j] + delta));
 }
-template <typename dst_t> __device__ void dq_iq4_nl(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_iq4_nl* x = (const block_iq4_nl*) vx + ibs * (QK_K / QK4_NL);
-    const int64_t il = tid / 8, ib = tid % 8;
-    dst_t* y = yy + 32 * ib + 4 * il;
-    const uint8_t* q4 = x[ib].qs + 4 * il;
-    const float d = (float) x[ib].d;
-    for (int j = 0; j < 4; ++j) {
-        y[j + 0] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] & 0xf]);
-        y[j + 16] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] >> 4]);
-    }
-}
-// Q3_K (the Q2_0 file's token_embd): llama.cpp's dequantize_block_q3_K, its 64 threads folded onto 32
-template <typename dst_t> __device__ void dq_q3_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_q3_K* x = (const block_q3_K*) vx + ibs;
-    for (int tt = tid; tt < 64; tt += 32) {
-        const int r = tt / 4, t2 = r / 2, is0 = r % 2;
-        const int l0 = 16 * is0 + 4 * (tt % 4);
-        const int n = t2 / 4, j = t2 - 4 * n;
-        const uint8_t m = (uint8_t) (1 << (4 * n + j));
-        const int is = 8 * n + 2 * j + is0;
-        const int shift = 2 * j;
-        const int8_t us = is < 4    ? (int8_t) ((x->scales[is - 0] & 0xF) | (((x->scales[is + 8] >> 0) & 3) << 4))
-                          : is < 8  ? (int8_t) ((x->scales[is - 0] & 0xF) | (((x->scales[is + 4] >> 2) & 3) << 4))
-                          : is < 12 ? (int8_t) ((x->scales[is - 8] >> 4) | (((x->scales[is + 0] >> 4) & 3) << 4))
-                                    : (int8_t) ((x->scales[is - 8] >> 4) | (((x->scales[is - 4] >> 6) & 3) << 4));
-        const float dl = (float) x->d * (us - 32);
-        dst_t* y = yy + 128 * n + 32 * j;
-        const uint8_t* q = x->qs + 32 * n;
-        const uint8_t* hm = x->hmask;
-        for (int l = l0; l < l0 + 4; ++l)
-            y[l] = cvt<dst_t>(dl * ((int8_t) ((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4)));
-    }
-}
-template <typename dst_t> __device__ void dq_iq4_xs(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_iq4_xs* x = (const block_iq4_xs*) vx + ibs;
-    const int il = tid / 8, ib = tid % 8;
-    dst_t* y = yy + 32 * ib + 4 * il;
-    const uint8_t* q4 = x->qs + 16 * ib + 4 * il;
-    const float d =
-        (float) x->d * ((((x->scales_l[ib / 2] >> 4 * (ib % 2)) & 0xf) | (((x->scales_h >> 2 * ib) & 3) << 4)) - 32);
-    for (int j = 0; j < 4; ++j) {
-        y[j + 0] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] & 0xf]);
-        y[j + 16] = cvt<dst_t>(d * kvalues_iq4nl[q4[j] >> 4]);
-    }
-}
-template <typename dst_t> __device__ void dq_q2_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    // one "superblock" = 256 values = 4 blocks of 64; thread tid writes 8 values
-    const block_q2_0* x = (const block_q2_0*) vx + ibs * 4;
-    const int b = tid / 8, part = tid % 8;   // block 0..3, 8 values each
-    const float d = (float) x[b].d;
-    for (int j = 0; j < 8; ++j) {
-        const int i = part * 8 + j;
-        const int code = (x[b].qs[i / 4] >> ((i % 4) * 2)) & 3;
-        yy[b * 64 + i] = cvt<dst_t>(d * (float) (code - 1));
-    }
-}
-template <typename dst_t> __device__ void dq_q4_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_q4_K* x = (const block_q4_K*) vx;
-    const int64_t il = tid / 8, ir = tid % 8, is = 2 * il;
-    const int n = 4;
-    dst_t* y = yy + 64 * il + n * ir;
-    const float dall = __low2half(x[ibs].dm);
-    const float dmin = __high2half(x[ibs].dm);
-    const uint8_t* q = x[ibs].qs + 32 * il + n * ir;
-    uint8_t sc, m;
-    scale_min_k4((int) is + 0, x[ibs].scales, sc, m);
-    const float d1 = dall * sc, m1 = dmin * m;
-    scale_min_k4((int) is + 1, x[ibs].scales, sc, m);
-    const float d2 = dall * sc, m2 = dmin * m;
-    for (int l = 0; l < n; ++l) {
-        y[l + 0] = cvt<dst_t>(d1 * (q[l] & 0xF) - m1);
-        y[l + 32] = cvt<dst_t>(d2 * (q[l] >> 4) - m2);
-    }
-}
-// llama.cpp's dequantize_q5_K, its 64 threads folded onto 32
-template <typename dst_t> __device__ void dq_q5_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_q5_K* x = (const block_q5_K*) vx;
-    for (int tt = tid; tt < 64; tt += 32) {
-        const int il = tt / 16, ir = tt % 16, is = 2 * il;
-        dst_t* y = yy + 64 * il + 2 * ir;
-        const float dall = __low2half(x[ibs].dm);
-        const float dmin = __high2half(x[ibs].dm);
-        const uint8_t* ql = x[ibs].qs + 32 * il + 2 * ir;
-        const uint8_t* qh = x[ibs].qh + 2 * ir;
-        uint8_t sc, m;
-        scale_min_k4(is + 0, x[ibs].scales, sc, m);
-        const float d1 = dall * sc, m1 = dmin * m;
-        scale_min_k4(is + 1, x[ibs].scales, sc, m);
-        const float d2 = dall * sc, m2 = dmin * m;
-        uint8_t hm = (uint8_t) (1 << (2 * il));
-        y[0] = cvt<dst_t>(d1 * ((ql[0] & 0xF) + (qh[0] & hm ? 16 : 0)) - m1);
-        y[1] = cvt<dst_t>(d1 * ((ql[1] & 0xF) + (qh[1] & hm ? 16 : 0)) - m1);
-        hm <<= 1;
-        y[32] = cvt<dst_t>(d2 * ((ql[0] >> 4) + (qh[0] & hm ? 16 : 0)) - m2);
-        y[33] = cvt<dst_t>(d2 * ((ql[1] >> 4) + (qh[1] & hm ? 16 : 0)) - m2);
-    }
-}
 // 32-value blocks: a "superblock" is 8 of them; thread tid writes 8 values of block tid % 8
 template <typename dst_t> __device__ void dq_q5_1(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     const block_q5_1* x = (const block_q5_1*) vx + ibs * (QK_K / QK5_1);
@@ -1030,45 +934,6 @@ template <typename dst_t> __device__ void dq_q5_1(const void* vx, int64_t ibs, d
         const int xh_1 = ((qh >> (iqs + 12))) & 0x10;
         y[iqs] = cvt<dst_t>((float) ((x[ib].qs[iqs] & 0xf) | xh_0) * dm.x + dm.y);
         y[iqs + 16] = cvt<dst_t>((float) ((x[ib].qs[iqs] >> 4) | xh_1) * dm.x + dm.y);
-    }
-}
-// dequantize_row_q5_0's values: (q - 16) * d
-template <typename dst_t> __device__ void dq_q5_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_q5_0* x = (const block_q5_0*) vx + ibs * (QK_K / QK5_0);
-    const int ib = tid % 8, il = tid / 8;
-    const float d = __half2float(x[ib].d);
-    uint32_t qh;
-    memcpy(&qh, x[ib].qh, sizeof(qh));
-    dst_t* y = yy + 32 * ib;
-    for (int j = 0; j < 4; ++j) {
-        const int iqs = 4 * il + j;
-        const int xh_0 = ((qh >> (iqs + 0)) << 4) & 0x10;
-        const int xh_1 = ((qh >> (iqs + 12))) & 0x10;
-        y[iqs] = cvt<dst_t>((float) (((x[ib].qs[iqs] & 0xf) | xh_0) - 16) * d);
-        y[iqs + 16] = cvt<dst_t>((float) (((x[ib].qs[iqs] >> 4) | xh_1) - 16) * d);
-    }
-}
-template <typename dst_t> __device__ void dq_q8_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_q8_0* x = (const block_q8_0*) vx + ibs * (QK_K / QK8_0);
-    const int ib = tid % 8, il = tid / 8;
-    const float d = __half2float(x[ib].d);
-    dst_t* y = yy + 32 * ib + 8 * il;
-    for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>((float) x[ib].qs[8 * il + j] * d);
-}
-// llama.cpp's dequantize_q6_K, its 64 threads folded onto 32
-template <typename dst_t> __device__ void dq_q6_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    const block_q6_K* x = (const block_q6_K*) vx;
-    for (int tt = tid; tt < 64; tt += 32) {
-        const int ip = tt / 32, il = tt - 32 * ip, is = 8 * ip + il / 16;
-        dst_t* y = yy + 128 * ip + il;
-        const float d = __half2float(x[ibs].d);
-        const uint8_t* ql = x[ibs].ql + 64 * ip + il;
-        const uint8_t qh = x[ibs].qh[32 * ip + il];
-        const int8_t* sc = x[ibs].scales + is;
-        y[0] = cvt<dst_t>(d * sc[0] * ((int8_t) ((ql[0] & 0xF) | (((qh >> 0) & 3) << 4)) - 32));
-        y[32] = cvt<dst_t>(d * sc[2] * ((int8_t) ((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32));
-        y[64] = cvt<dst_t>(d * sc[4] * ((int8_t) ((ql[0] >> 4) | (((qh >> 4) & 3) << 4)) - 32));
-        y[96] = cvt<dst_t>(d * sc[6] * ((int8_t) ((ql[32] >> 4) | (((qh >> 6) & 3) << 4)) - 32));
     }
 }
 template <typename dst_t> __device__ void dq_iq1_s(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -1135,6 +1000,17 @@ template <typename dst_t> __device__ void dq_nvfp4(const void* vx, int64_t ibs, 
     }
 }
 
+// The formats the dense path widens too (dequant8.cuh): thread tid the 8 values tid % 4 of the superblock's 32-value
+// group tid / 4
+template <int TY, typename dst_t> __device__ void dq_shared(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    constexpr int bytes256 = Dq8Block<TY>::bytes * (QK_K / Dq8Block<TY>::values);   // a superblock's
+    float v[8];
+    dequant8<TY>((const uint8_t*) vx + ibs * bytes256, tid / 4, tid % 4, v);
+    dst_t* y = yy + 8 * tid;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) y[k] = cvt<dst_t>(v[k]);
+}
+
 template <typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
@@ -1147,19 +1023,19 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case GgmlType::IQ2_XXS: dq_iq2_xxs(vx, ibs, y, tid); break;
         case GgmlType::IQ2_XS: dq_iq2_xs(vx, ibs, y, tid); break;
         case GgmlType::IQ3_XXS: dq_iq3_xxs(vx, ibs, y, tid); break;
-        case GgmlType::IQ4_NL: dq_iq4_nl(vx, ibs, y, tid); break;
+        case GgmlType::IQ4_NL: dq_shared<GgmlType::IQ4_NL>(vx, ibs, y, tid); break;
         case GgmlType::IQ3_S: dq_iq3_s(vx, ibs, y, tid); break;
         case GgmlType::IQ2_S: dq_iq2_s(vx, ibs, y, tid); break;
         case GgmlType::IQ1_M: dq_iq1_m(vx, ibs, y, tid); break;
-        case GgmlType::IQ4_XS: dq_iq4_xs(vx, ibs, y, tid); break;
-        case GgmlType::Q3_K: dq_q3_k(vx, ibs, y, tid); break;
-        case GgmlType::Q2_0: dq_q2_0(vx, ibs, y, tid); break;
-        case GgmlType::Q4_K: dq_q4_k(vx, ibs, y, tid); break;
-        case GgmlType::Q5_K: dq_q5_k(vx, ibs, y, tid); break;
-        case GgmlType::Q5_0: dq_q5_0(vx, ibs, y, tid); break;
+        case GgmlType::IQ4_XS: dq_shared<GgmlType::IQ4_XS>(vx, ibs, y, tid); break;
+        case GgmlType::Q3_K: dq_shared<GgmlType::Q3_K>(vx, ibs, y, tid); break;
+        case GgmlType::Q2_0: dq_shared<GgmlType::Q2_0>(vx, ibs, y, tid); break;
+        case GgmlType::Q4_K: dq_shared<GgmlType::Q4_K>(vx, ibs, y, tid); break;
+        case GgmlType::Q5_K: dq_shared<GgmlType::Q5_K>(vx, ibs, y, tid); break;
+        case GgmlType::Q5_0: dq_shared<GgmlType::Q5_0>(vx, ibs, y, tid); break;
         case GgmlType::Q5_1: dq_q5_1(vx, ibs, y, tid); break;
-        case GgmlType::Q8_0: dq_q8_0(vx, ibs, y, tid); break;
-        case GgmlType::Q6_K: dq_q6_k(vx, ibs, y, tid); break;
+        case GgmlType::Q8_0: dq_shared<GgmlType::Q8_0>(vx, ibs, y, tid); break;
+        case GgmlType::Q6_K: dq_shared<GgmlType::Q6_K>(vx, ibs, y, tid); break;
         case GgmlType::IQ1_S: dq_iq1_s(vx, ibs, y, tid); break;
         default: break;
     }
@@ -1276,12 +1152,10 @@ void launch_iq3_s_il(const uint8_t* w, size_t rb, const void* x_q8_1, const void
         return;
     }
     const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
-    switch (ncols) {
-#define LAMINA_IL(N)                                                                                                   \
-    case N: mmvq_il_iq3_s_kernel<N, R><<<blocks, 128, 0, s>>>(w, rb, parts.pm, parts.d, y, n_in, n_out); break;
-        LAMINA_IL(2) LAMINA_IL(3) LAMINA_IL(4) LAMINA_IL(5) LAMINA_IL(6) LAMINA_IL(7) LAMINA_IL(8)
-#undef LAMINA_IL
-    }
+    with_count<2, kMmvqMaxCols>(ncols, [&](auto cols) {
+        constexpr int N = cols;
+        mmvq_il_iq3_s_kernel<N, R><<<blocks, 128, 0, s>>>(w, rb, parts.pm, parts.d, y, n_in, n_out);
+    });
 }
 }   // namespace
 

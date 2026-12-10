@@ -16,6 +16,7 @@
 #include "lamina/kernels/kv_q4.hpp"
 #include "lamina/kernels/kv_q8.hpp"
 #include "lamina/kernels/mapped_copy.hpp"
+#include "lamina/kernels/native_gr_norm.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_moe.hpp"
 #include "lamina/kernels/native_ple_postops.hpp"
@@ -991,7 +992,7 @@ int test_rope_tokens(std::mt19937& rng, cudaStream_t s) {
     return bad;
 }
 
-// ---- the QSA heads' norm and RoPE: native_qsa_rms_norm_weighted + native_rope_apply_tokens  vs
+// ---- the QSA heads' norm and RoPE: native_gr_rms_norm_weighted_repeat + native_rope_apply_tokens  vs
 // native_qsa_norm_rope_tokens, in place and from rows of twice the width (the queries' halves)
 int test_norm_rope(std::mt19937& rng, cudaStream_t s) {
     const int NH = 24;
@@ -1015,25 +1016,25 @@ int test_norm_rope(std::mt19937& rng, cudaStream_t s) {
                 for (int t = 0; t < n_tok; ++t)
                     for (int h = 0; h < NH; ++h) pos[(size_t) t * NH + h] = p0 + t;
                 float *d_a = dev<float>(half.size()), *d_b = dev<float>(half.size()), *d_x = dev<float>(x.size()),
-                      *d_c = dev<float>(half.size());
+                      *d_c = dev<float>(half.size()), *d_n = dev<float>(half.size());
                 int32_t* d_pos = dev<int32_t>(pos.size());
                 up(d_a, half);
                 up(d_b, half);
                 up(d_x, x);
                 up(d_pos, pos);
-                lamina::kernels::native_qsa_rms_norm_weighted(d_a, d_gamma, d_a, head_dim, rows, 1e-6f, s);
-                lamina::kernels::native_rope_apply_tokens(d_a, d_a, rows, head_dim, 64, kTestRope, d_pos, heads, NH, s);
+                lamina::kernels::native_gr_rms_norm_weighted_repeat(d_a, d_gamma, d_n, head_dim, rows, 1, 1e-6f, s);
+                lamina::kernels::native_rope_apply_tokens(d_n, d_n, rows, head_dim, 64, kTestRope, d_pos, heads, NH, s);
                 lamina::kernels::native_qsa_norm_rope_tokens(d_b, head_dim, d_gamma, d_b, head_dim, rows, 1e-6f, 64,
                                                              kTestRope, d_pos, heads, NH, s);
                 lamina::kernels::native_qsa_norm_rope_tokens(d_x, 2 * head_dim, d_gamma, d_c, head_dim, rows, 1e-6f, 64,
                                                              kTestRope, d_pos, heads, NH, s);
                 check(cudaStreamSynchronize(s), "norm_rope");
-                const int b = bitwise_diff(down(d_a, half.size()), down(d_b, half.size()), "norm_rope") +
-                              bitwise_diff(down(d_a, half.size()), down(d_c, half.size()), "norm_rope, strided");
+                const int b = bitwise_diff(down(d_n, half.size()), down(d_b, half.size()), "norm_rope") +
+                              bitwise_diff(down(d_n, half.size()), down(d_c, half.size()), "norm_rope, strided");
                 if (b)
                     std::fprintf(stderr, "norm_rope: %d heads of %d, n_tok %d: %d differ\n", heads, head_dim, n_tok, b);
                 bad += b;
-                for (float* p : {d_a, d_b, d_x, d_c}) cudaFree(p);
+                for (float* p : {d_a, d_b, d_x, d_c, d_n}) cudaFree(p);
                 cudaFree(d_pos);
             }
             cudaFree(d_gamma);
@@ -1045,11 +1046,13 @@ int test_norm_rope(std::mt19937& rng, cudaStream_t s) {
     return bad;
 }
 
-// ---- the int8 KV append: kv_append_q8_steps a token a launch  vs  all of them in one
+// ---- the INT8 and FP16 KV appends: kv_append_q8_steps a token a launch  vs  all of them in one  vs  the prompt's rows
+// form (kv_append_q8_rows); kv_append_steps  vs  kv_append_rows
 int test_kv_append(std::mt19937& rng, cudaStream_t s) {
-    const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_real_shapes();
+    namespace kn = lamina::kernels;
+    const kn::QsaShapes sh = kn::qsa_real_shapes();
     const int cells = 4096, pages = cells / (int) sh.page_size, per_tok = (int) (sh.n_head_kv * sh.head_dim);
-    const size_t codes = (size_t) cells * per_tok, scales = codes / lamina::kernels::KV_Q8_GROUP;
+    const size_t codes = (size_t) cells * per_tok, scales = codes / kn::KV_Q8_GROUP;
     std::vector<int32_t> table((size_t) pages);
     for (int i = 0; i < pages; ++i) table[(size_t) i] = pages - 1 - i;   // a permuted page table
     int32_t* d_table = dev<int32_t>(table.size());
@@ -1060,47 +1063,67 @@ int test_kv_append(std::mt19937& rng, cudaStream_t s) {
         std::vector<float> k((size_t) n_tok * per_tok), v((size_t) n_tok * per_tok);
         for (auto& x : k) x = edgy(rng);
         for (auto& x : v) x = edgy(rng);
-        std::vector<int32_t> steps((size_t) n_tok * lamina::kernels::kStepCount, 0);
-        for (int t = 0; t < n_tok; ++t)
-            steps[(size_t) t * lamina::kernels::kStepCount + lamina::kernels::kStepPos] = p0 + t;
+        std::vector<int32_t> steps((size_t) n_tok * kn::kStepCount, 0);
+        for (int t = 0; t < n_tok; ++t) steps[(size_t) t * kn::kStepCount + kn::kStepPos] = p0 + t;
         float *d_k = dev<float>(k.size()), *d_v = dev<float>(v.size());
         int32_t* d_steps = dev<int32_t>(steps.size());
         up(d_k, k);
         up(d_v, v);
         up(d_steps, steps);
-        int8_t* q[2][2];
-        uint16_t* sc[2][2];
-        for (int p = 0; p < 2; ++p)
-            for (int kv = 0; kv < 2; ++kv) {
-                q[p][kv] = dev<int8_t>(codes);
-                sc[p][kv] = dev<uint16_t>(scales);
-                check(cudaMemset(q[p][kv], 0, codes), "memset");
-                check(cudaMemset(sc[p][kv], 0, scales * 2), "memset");
+        // [form][side]: INT8 a token a launch, all in one, the rows form; FP16 the step form and the rows form
+        int8_t* q[3][2];
+        uint16_t* sc[3][2];
+        uint16_t* f16[2][2];
+        for (int kv = 0; kv < 2; ++kv) {
+            for (int f = 0; f < 3; ++f) {
+                q[f][kv] = dev<int8_t>(codes);
+                sc[f][kv] = dev<uint16_t>(scales);
+                check(cudaMemset(q[f][kv], 0, codes), "memset");
+                check(cudaMemset(sc[f][kv], 0, scales * 2), "memset");
             }
+            for (int f = 0; f < 2; ++f) {
+                f16[f][kv] = dev<uint16_t>(codes);
+                check(cudaMemset(f16[f][kv], 0, codes * 2), "memset");
+            }
+        }
         for (int t = 0; t < n_tok; ++t)
-            lamina::kernels::kv_append_q8_steps(q[0][0], q[0][1], sc[0][0], sc[0][1], d_table,
-                                                d_steps + t * lamina::kernels::kStepCount, 0,
-                                                d_k + (size_t) t * per_tok, d_v + (size_t) t * per_tok, 1, sh, s);
-        lamina::kernels::kv_append_q8_steps(q[1][0], q[1][1], sc[1][0], sc[1][1], d_table, d_steps,
-                                            lamina::kernels::kStepCount, d_k, d_v, n_tok, sh, s);
+            kn::kv_append_q8_steps(q[0][0], q[0][1], sc[0][0], sc[0][1], d_table, d_steps + t * kn::kStepCount, 0,
+                                   d_k + (size_t) t * per_tok, d_v + (size_t) t * per_tok, 1, sh, s);
+        kn::kv_append_q8_steps(q[1][0], q[1][1], sc[1][0], sc[1][1], d_table, d_steps, kn::kStepCount, d_k, d_v, n_tok,
+                               sh, s);
+        kn::kv_append_q8_rows(q[2][0], q[2][1], sc[2][0], sc[2][1], d_table, p0, n_tok, d_k, d_v, per_tok, sh, s);
+        kn::kv_append_steps(f16[0][0], f16[0][1], d_table, d_steps, kn::kStepCount, d_k, d_v, n_tok, sh, s);
+        kn::kv_append_rows(f16[1][0], f16[1][1], d_table, p0, n_tok, d_k, d_v, per_tok, sh, s);
         check(cudaStreamSynchronize(s), "kv append");
         for (int kv = 0; kv < 2; ++kv) {
-            if (down(q[0][kv], codes) != down(q[1][kv], codes) || down(sc[0][kv], scales) != down(sc[1][kv], scales)) {
-                std::fprintf(stderr, "kv_append: n_tok %d: the %s cells differ\n", n_tok, kv ? "V" : "K");
+            for (int f = 1; f < 3; ++f)
+                if (down(q[0][kv], codes) != down(q[f][kv], codes) ||
+                    down(sc[0][kv], scales) != down(sc[f][kv], scales)) {
+                    std::fprintf(stderr, "kv_append: n_tok %d: the %s INT8 cells of %s differ\n", n_tok, kv ? "V" : "K",
+                                 f == 1 ? "one launch" : "the rows form");
+                    ++bad;
+                }
+            if (down(f16[0][kv], codes) != down(f16[1][kv], codes)) {
+                std::fprintf(stderr, "kv_append: n_tok %d: the %s FP16 cells of the rows form differ\n", n_tok,
+                             kv ? "V" : "K");
                 ++bad;
             }
         }
-        for (int p = 0; p < 2; ++p)
-            for (int kv = 0; kv < 2; ++kv) {
-                cudaFree(q[p][kv]);
-                cudaFree(sc[p][kv]);
+        for (int kv = 0; kv < 2; ++kv) {
+            for (int f = 0; f < 3; ++f) {
+                cudaFree(q[f][kv]);
+                cudaFree(sc[f][kv]);
             }
+            for (int f = 0; f < 2; ++f) cudaFree(f16[f][kv]);
+        }
         cudaFree(d_k);
         cudaFree(d_v);
         cudaFree(d_steps);
     }
     cudaFree(d_table);
-    std::printf("kv_append_steps: %s\n", bad ? "MISMATCH" : "bitwise equal (1-8 tokens)");
+    std::printf("kv_append: %s\n", bad ? "MISMATCH"
+                                       : "bitwise equal (1-8 tokens: INT8 a token a launch, in one and as rows; FP16 "
+                                         "steps and rows)");
     return bad;
 }
 
@@ -1225,7 +1248,7 @@ int test_kv_q4(std::mt19937& rng, cudaStream_t s) {
         lamina::kernels::kv_append_q8_steps(q0, qv, s0, sv, d_table, d_steps, lamina::kernels::kStepCount, d_k, d_v,
                                             n_tok, sh, s);
         lamina::kernels::kv_append_q8_steps(q1, nullptr, s1, nullptr, d_table, d_steps, lamina::kernels::kStepCount,
-                                            d_k, d_v, n_tok, sh, s, 1);
+                                            d_k, d_v, n_tok, sh, s);
         check(cudaStreamSynchronize(s), "k8 append");
         if (down(q0, codes) != down(q1, codes) || down(s0, scales) != down(s1, scales)) {
             std::fprintf(stderr, "kv_q4: the INT8 append of K alone differs from both sides' K\n");
@@ -1736,15 +1759,14 @@ int test_kv_roundtrip(std::mt19937& rng, cudaStream_t s, int shape = lamina::cor
         lamina::kernels::QsaAttnPools pools;
         pools.page_table = d_table;
         if (fmt == 0) {
-            lamina::prefill::kv_append(d_k, d_v, cells, 0, d_table, sh.page_size, nullptr, nullptr, d_kq, d_vq, d_ks,
-                                       d_vs, s);
+            lamina::kernels::kv_append_q8_rows(d_kq, d_vq, d_ks, d_vs, d_table, 0, cells, d_k, d_v, per_tok, sh, s);
             pools.k_q = d_kq;
             pools.v_q = d_vq;
             pools.k_scale = d_ks;
             pools.v_scale = d_vs;
         } else if (fmt == 1) {
-            lamina::prefill::kv_append(d_k, d_v, cells, 0, d_table, sh.page_size, nullptr, nullptr, d_kq, nullptr, d_ks,
-                                       nullptr, s, 1);
+            lamina::kernels::kv_append_q8_rows(d_kq, nullptr, d_ks, nullptr, d_table, 0, cells, d_k, d_v, per_tok, sh,
+                                               s);
             lamina::kernels::kv_append_q4_rows(nullptr, nullptr, d_vq4, d_vs4, d_table, 0, cells, d_k, d_v, per_tok, sh,
                                                s);
             pools.k_q = d_kq;
