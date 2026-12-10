@@ -1536,21 +1536,17 @@ size_t ConversationSpill::open(const std::filesystem::path& dir, const std::stri
             it->idle_expiry = in.idle_expiry;
             const auto wt = std::filesystem::last_write_time(it->file, e2);
             if (!e2) {
-                // file_clock is not the system clock: convert, then bound by the file's age (the mtime can
-                // predate this tool's epoch after a copy or a clock change - an unknown-fresh entry expires
-                // never, which is the safe side of "chat history stays intact")
-                long long secs = -1;
-                try {
-                    secs = (long long) std::chrono::duration_cast<std::chrono::seconds>(
-                               std::chrono::clock_cast<std::chrono::system_clock>(wt).time_since_epoch())
-                               .count();
-                } catch (const std::exception&) {
-                    secs = -1;
-                }
+                // file_clock is not the system clock, and some libstdc++ toolchains have no
+                // std::chrono::clock_cast: carry the file time's offset from the file clock's now onto the
+                // system clock's now (the offset is the same on any clock), then bound by the file's age
+                // (the mtime can predate this tool's epoch after a copy or a clock change - an unknown-fresh
+                // entry expires never, which is the safe side of "chat history stays intact")
+                const auto wt_sys =
+                    std::chrono::system_clock::now() + (wt - std::filesystem::file_time_type::clock::now());
+                const long long secs =
+                    (long long) std::chrono::duration_cast<std::chrono::seconds>(wt_sys.time_since_epoch()).count();
                 if (secs < 0) it->idle_at = now_epoch();
                 else {
-                    // convert both sides to system_clock before subtracting: file_clock's epoch is not 1970
-                    const auto wt_sys = std::chrono::clock_cast<std::chrono::system_clock>(wt);
                     const auto age = std::chrono::system_clock::now() - wt_sys;   // positive: written in the past
                     long long age_s = (long long) std::chrono::duration_cast<std::chrono::seconds>(age).count();
                     if (age_s < 0) age_s = 0;
