@@ -555,6 +555,10 @@ if(LAMINA_ENABLE_CUDA)
 
   lamina_kernel_test(rope_parity tests/kernels/rope_parity.cpp ARGS --selftest)
   lamina_kernel_test(quantize_act_parity tests/kernels/quantize_act_parity.cpp ARGS --selftest)
+  # the Q2_0 blob experts' activation quantizer against the CPU pool's (its x86 kernels), byte for byte
+  if(LAMINA_CPU_X86)
+    lamina_kernel_test(q8_0_scaled_parity tests/kernels/q8_0_scaled_parity.cpp LIBS lamina_kernels_cpu)
+  endif()
   lamina_kernel_test(qsa_parity tests/kernels/qsa_parity.cpp ARGS --selftest)
 
   # ---- the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----

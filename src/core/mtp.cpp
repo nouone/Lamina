@@ -1214,11 +1214,12 @@ void MtpDrafter::set_sampling(const lamina::kernels::SamplerParams& sp) {
 }
 
 void MtpDrafter::stage_cell(int row, int64_t cell) {
-    using lamina::kernels::kStepCount;
-    io_.step.h[row * kStepCount + 0] = (int32_t) cell;
-    io_.step.h[row * kStepCount + 1] = (int32_t) (cell + 1);
-    io_.step.h[row * kStepCount + 2] = (int32_t) ((cell + 1) / 4);
-    io_.step.h[row * kStepCount + 3] = (int32_t) (cell + 1);
+    using namespace lamina::kernels;
+    int32_t* st = io_.step.h + row * kStepCount;
+    st[kStepPos] = (int32_t) cell;
+    st[kStepNKv] = (int32_t) (cell + 1);
+    st[kStepNBid] = (int32_t) ((cell + 1) / g_->idx_block);
+    st[kStepWidth] = (int32_t) (cell + 1);   // the draft layer's attention is dense: every cell
     const int64_t NH = g_->n_head;
     for (int64_t h = 0; h < NH; ++h) io_.pos.h[row * NH + h] = (int32_t) cell;
 }
