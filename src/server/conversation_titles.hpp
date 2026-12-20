@@ -27,10 +27,12 @@ void remember_title_prompt(const json& request, const json& messages);
 /// was never named, and has no stored state (done or failed).  One attempt per conversation, ever; a failure is
 /// recorded in the metadata and never retried, even after a restart.
 void remember_cached_conversation(const std::string& hash);
-/// The queued conversation's one title attempt: `generate(instruction, opening)` returns the model's title text
+/// The queued conversation's one title attempt after a non-empty assistant reply:
+/// `generate(instruction, opening, reply)` returns the model's title text
 /// ("": none).  A conversation that is not queued (never seen, named, generated or failed before) is left alone.
 void complete_conversation_title(const std::string& hash,
-                                 const std::function<std::string(std::string_view, std::string_view)>& generate);
+                                 std::string_view reply,
+                                 const std::function<std::string(std::string_view, std::string_view, std::string_view)>& generate);
 /// The title to show for a conversation the persistent tier is saving at shutdown: the manually assigned name
 /// first, the generated title second, the stored preview last; "" when none of the three exists.  `chat` is the
 /// tier entry's 64-hex identity hash, `chat_name` the client's own conversation id (either may be empty).
