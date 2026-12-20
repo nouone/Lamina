@@ -333,14 +333,14 @@ void get_props(Exchange& x) {
     // the conversation cache's control calls, in the shape the client's detectors read (props-compatibility
     // specs): each call its own endpoint, the parameter names the client sends, the formats it may name a
     // conversation by, and the error codes its 400/404/409 answers use.  supported/mode/naming/deletion are the
-    // top-level signals; naming and deletion are true only because the set_name and delete descriptors below are
-    // complete, so a client that checks both the boolean and its descriptor enables them.
+    // top-level signals; naming is independent of disk storage because titles live in the metadata store.
+    // Deletion remains gated by the persistent cache tier.
     const bool disk = !svc.spill_dir.empty();
     const json formats = json::array({"lowercase_sha256_hex", "cache_pill_id"});
     const json errors = {{"malformed", 400}, {"unknown_pill_id", 404}, {"ambiguous_pill_id", 409}};
     json conversation_cache = {{"supported", disk},
                                {"mode", disk ? "hybrid" : "ram"},
-                               {"naming", disk},
+                               {"naming", true},
                                {"deletion", disk},
                                {"get",
                                 {{"endpoint", kPromptTitlePath},

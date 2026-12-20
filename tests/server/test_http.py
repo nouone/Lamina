@@ -420,6 +420,34 @@ def config_file(**keys):
 
 
 @unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
+class RamTitleNaming(unittest.TestCase):
+    def test_generated_and_manual_rename_without_disk_spill(self):
+        import tempfile
+        from unittest.mock import patch
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with patch.dict(os.environ, {"LAMINA_CONVERSATION_METADATA_DIR": tmp.name}):
+            port, proc, log = mock_server(self, "--script", "Plain answer.")
+        wait_ready(port, proc, "lamina", log)
+        status, ctype, raw = call(port, "GET", "/props", None, {})
+        self.assertEqual(status, 200)
+        cap = parse_body(ctype, raw)["capabilities"]["conversation_cache"]
+        self.assertEqual((cap["mode"], cap["supported"], cap["naming"], cap["deletion"]),
+                         ("ram", False, True, False))
+        route = cap["set_name"]
+        hash_id = "a" * 64
+        for title in ("Generated lion story", "My lion story"):
+            body = {route["hash_parameter"]: hash_id, route["name_parameter"]: title}
+            status, ctype, raw = call(port, "POST", route["endpoint"], body, {})
+            self.assertEqual(status, 200)
+            self.assertEqual(parse_body(ctype, raw)["name"], title)
+            status, ctype, raw = call(port, "GET", "/api/prompt-title?hash=" + hash_id, None, {})
+            self.assertEqual(status, 200)
+            self.assertEqual(parse_body(ctype, raw)["title"], title)
+
+
+@unittest.skipUnless(os.environ.get("LAMINA_TEST_GGUF"), "LAMINA_TEST_GGUF names no model file")
 class TemplateFile(unittest.TestCase):
     def test_it_replaces_the_files_template(self):
         tpl = Path(os.environ.get("TEMP", "/tmp")) / "lamina_http_test_template.jinja"
