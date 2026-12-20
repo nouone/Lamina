@@ -19,23 +19,22 @@ namespace fs = std::filesystem;
 
 namespace {
 
-json request_with(const std::string& id) { return json{{"session_id", id}}; }
+std::string request_with(const std::string& id) { return json{{"session_id", id}}; }
 
 json messages_with(const std::string& opening) { return json::array({json{{"role", "user"}, {"content", opening}}}); }
 
 int generate_calls = 0;
 std::string generate_return;
-std::string seen_instruction, seen_opening, seen_reply;   // what the generator was handed
+std::string seen_instruction, seen_opening;   // what the generator was handed: the proof of what named the chat
 
-std::string counted(std::string_view, std::string_view, std::string_view) {
+std::string counted(std::string_view, std::string_view) {
     ++generate_calls;
     return generate_return;
 }
 
-std::string captured(std::string_view instruction, std::string_view opening, std::string_view reply) {
+std::string captured(std::string_view instruction, std::string_view opening) {
     seen_instruction = std::string(instruction);
     seen_opening = std::string(opening);
-    seen_reply = std::string(reply);
     ++generate_calls;
     return generate_return;
 }
@@ -90,9 +89,9 @@ int main(int argc, char** argv) {
         remember_cached_conversation("conv0001");   // generated before: stored done
         remember_cached_conversation("conv0002");   // failed before: stored failed
         remember_cached_conversation("conv0003");   // echoed before: stored failed
-        complete_conversation_title("conv0001", "A completed reply.", counted);
-        complete_conversation_title("conv0002", "A completed reply.", counted);
-        complete_conversation_title("conv0003", "A completed reply.", counted);
+        complete_conversation_title("conv0001", counted);
+        complete_conversation_title("conv0002", counted);
+        complete_conversation_title("conv0003", counted);
         CHECK(generate_calls == 0);
         const json titles = read_titles(dir);
         CHECK(state_of(titles, "conv0001") == "done");
@@ -105,7 +104,7 @@ int main(int argc, char** argv) {
     write_names(dir, "manualconv01 My manual name");
     remember_title_prompt(request_with("manualconv01"), messages_with("explain the rival caches in detail"));
     remember_cached_conversation("manualconv01");
-    complete_conversation_title("manualconv01", "A completed reply.", counted);
+    complete_conversation_title("manualconv01", counted);
     CHECK(generate_calls == 0);
     CHECK(read_titles(dir).contains("manualconv01") == false);
     {
@@ -116,16 +115,16 @@ int main(int argc, char** argv) {
     remember_title_prompt(request_with("conv0010"), messages_with("summarize the raid battery question"));
     write_names(dir, "conv0010 Named after the queueing");
     remember_cached_conversation("conv0010");
-    complete_conversation_title("conv0010", "A completed reply.", counted);
-    complete_conversation_title("conv0010", "A completed reply.", counted);
+    complete_conversation_title("conv0010", counted);
+    complete_conversation_title("conv0010", counted);
     CHECK(generate_calls == 0);
 
-    // A new conversation gets one attempt after the assistant reply.
+    // A new conversation gets one attempt before the engine reports that it has cached the prompt.
     remember_title_prompt(request_with("conv0001"),
                           messages_with("explain the difference between asus rog hero and dark"));
     CHECK(generate_calls == 0);
     generate_return = "Asus ROG Hero and Dark Compared";
-    complete_conversation_title("conv0001", "A completed reply.", counted);
+    complete_conversation_title("conv0001", counted);
     CHECK(generate_calls == 1);
     {
         const json titles = read_titles(dir);
@@ -137,19 +136,19 @@ int main(int argc, char** argv) {
     }
     // however many times it is queued or completed after: never a second attempt
     remember_cached_conversation("conv0001");
-    complete_conversation_title("conv0001", "A completed reply.", counted);
-    complete_conversation_title("conv0001", "A completed reply.", counted);
+    complete_conversation_title("conv0001", counted);
+    complete_conversation_title("conv0001", counted);
     CHECK(generate_calls == 1);
 
     // ---- a generation that yields nothing is a stored failure, said and kept: no retry, preview shown
     remember_title_prompt(request_with("conv0002"), messages_with("how do i configure raid on this server board"));
     remember_cached_conversation("conv0002");
     generate_return.clear();
-    complete_conversation_title("conv0002", "A completed reply.", counted);
+    complete_conversation_title("conv0002", counted);
     CHECK(generate_calls == 2);
-    complete_conversation_title("conv0002", "A completed reply.", counted);
+    complete_conversation_title("conv0002", counted);
     remember_cached_conversation("conv0002");
-    complete_conversation_title("conv0002", "A completed reply.", counted);
+    complete_conversation_title("conv0002", counted);
     CHECK(generate_calls == 2);
     {
         const json titles = read_titles(dir);
@@ -164,20 +163,20 @@ int main(int argc, char** argv) {
     remember_title_prompt(request_with("conv0003"), messages_with(echo_opening));
     remember_cached_conversation("conv0003");
     generate_return = echo_opening;
-    complete_conversation_title("conv0003", "A completed reply.", counted);
+    complete_conversation_title("conv0003", counted);
     CHECK(generate_calls == 3);
     CHECK(state_of(read_titles(dir), "conv0003") == "failed");
 
     // ---- a state stored under the client identity's hash (an older build's key) ends the conversation too
     write_titles(dir, json{{sha256_hex("client:conv0004"), {{"title", "Old named title"}, {"title_state", "done"}}}});
     remember_cached_conversation("conv0004");
-    complete_conversation_title("conv0004", "A completed reply.", counted);
+    complete_conversation_title("conv0004", counted);
     CHECK(generate_calls == 3);
 
     // ---- nothing queued, nothing generated: an unseen conversation, a hash never seen
-    complete_conversation_title("conv0099", "A completed reply.", counted);
+    complete_conversation_title("conv0099", counted);
     remember_cached_conversation("conv0088");
-    complete_conversation_title("conv0088", "A completed reply.", counted);
+    complete_conversation_title("conv0088", counted);
     CHECK(generate_calls == 3);
 
     // ---- conversation identity: every identifier is the 8-character canonical form
@@ -270,7 +269,7 @@ int main(int argc, char** argv) {
             messages_with(
                 "Based on the chat history, give this conversation a name. Use the first user message to identify the main topic or goal."));
         remember_cached_conversation("titlgen1");
-        complete_conversation_title("titlgen1", "A completed reply.", counted);
+        complete_conversation_title("titlgen1", counted);
         CHECK(generate_calls == 3);
         const json titles = read_titles(dir);
         CHECK(!titles.contains("titlgen1"));
@@ -282,13 +281,13 @@ int main(int argc, char** argv) {
             messages_with(
                 "Here's the conversation:\n\n```\nname this\n```\n\nName this conversation. Use English. Only give the name, nothing else.\n\nThe name is:"));
         remember_cached_conversation("titlgen2");
-        complete_conversation_title("titlgen2", "A completed reply.", counted);
+        complete_conversation_title("titlgen2", counted);
         CHECK(generate_calls == 3);
         json r3 = json::object();
         r3["session_id"] = "sumgen01";
         remember_title_prompt(r3, messages_with("Summarize the conversation so far"));
         remember_cached_conversation("sumgen01");
-        complete_conversation_title("sumgen01", "A completed reply.", counted);
+        complete_conversation_title("sumgen01", counted);
         CHECK(generate_calls == 3);
     }
 
@@ -301,10 +300,10 @@ int main(int argc, char** argv) {
         remember_title_prompt(r, messages_with("how do i configure raid on this server board"));
         remember_cached_conversation(hash);
         generate_return = "RAID Configuration Guide";
-        complete_conversation_title(hash, "A completed reply.", counted);
+        complete_conversation_title(hash, counted);
         const int calls = generate_calls;
         CHECK(calls == 4);
-        complete_conversation_title(hash, "A completed reply.", counted);
+        complete_conversation_title(hash, counted);
         remember_cached_conversation(hash);
         CHECK(generate_calls == calls);
         const json titles = read_titles(dir);
@@ -373,7 +372,7 @@ int main(int argc, char** argv) {
         remember_cached_conversation("stand001");
         generate_return = "Router 5GHz Band Drops";
         const int calls = generate_calls;
-        complete_conversation_title("stand001", "A completed reply.", captured);
+        complete_conversation_title("stand001", captured);
         CHECK(generate_calls == calls + 1);
         CHECK(seen_opening == real);
         CHECK(!seen_opening.starts_with("# System Instructions"));
@@ -388,7 +387,7 @@ int main(int argc, char** argv) {
         json r2 = request_with("stand002");
         remember_title_prompt(r2, messages_with(standing));
         remember_cached_conversation("stand002");
-        complete_conversation_title("stand002", "A completed reply.", captured);
+        complete_conversation_title("stand002", captured);
         CHECK(generate_calls == calls + 1);
         CHECK(!read_titles(dir).contains("stand002"));
 
@@ -438,21 +437,5 @@ int main(int argc, char** argv) {
         CHECK(!r12.contains("session_id"));   // any heading level, any case
     }
 
-    // A generic request remains untitled until the answer exists.
-    remember_title_prompt(request_with("story001"), messages_with("tell me a story"));
-    const int story_calls = generate_calls;
-    complete_conversation_title("story001", "", captured);
-    CHECK(generate_calls == story_calls);
-    CHECK(conversation_title("story001").empty());
-    CHECK(jstr(conversation_display_titles(cache_with({"story001"})), "story001") == "Untitled");
-    generate_return = "A Story About a Lion";
-    complete_conversation_title("story001", "A lion named Leo explored the savannah.", captured);
-    CHECK(generate_calls == story_calls + 1);
-    CHECK(seen_opening == "tell me a story");
-    CHECK(seen_reply.find("lion named Leo") != std::string::npos);
-    CHECK(conversation_title("story001") == "A Story About a Lion");
-    CHECK(jstr(conversation_display_titles(cache_with({"story001"})), "story001") == "A Story About a Lion");
-    complete_conversation_title("story001", "Another reply.", captured);
-    CHECK(generate_calls == story_calls + 1);
     return fails == 0 ? 0 : 1;
 }

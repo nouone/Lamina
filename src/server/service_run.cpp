@@ -637,8 +637,6 @@ private:
     json timings = nullptr;
     int recovery_count = 0, marker_names = 0;
     std::string reasoning_text;
-    std::string title_reply;   // bounded visible assistant text, never reasoning or tool arguments
-    bool title_tool_call = false;
     double repeat_coverage = 0.0;
     bool looped = false;
     int64_t next_loop_check = kLoopCheckEvery;
@@ -679,8 +677,6 @@ private:
     void bookkeeping();
     void start();
     void name_conversation();
-    bool emit_event(const Event& ev);
-    bool finish_reply_content();
     bool on_token(int32_t t);
     bool on_beat();
     void after_pass();
@@ -800,14 +796,6 @@ std::vector<Event> Service::Generation::cut(std::vector<Event> evs) {
         out.push_back(std::move(ev));
     }
     return out;
-}
-
-bool Service::Generation::emit_event(const Event& ev) {
-    constexpr size_t kTitleReplyBytes = 2048;
-    if (ev.kind == EventKind::kContent && title_reply.size() < kTitleReplyBytes)
-        title_reply.append(ev.text.substr(0, kTitleReplyBytes - title_reply.size()));
-    if (ev.kind == EventKind::kToolStart || ev.kind == EventKind::kToolCall) title_tool_call = true;
-    return sink(SinkKind::kEvent, nullptr, &ev);
 }
 
 void Service::Generation::outer_finally() {
@@ -1022,7 +1010,7 @@ bool Service::Generation::on_token(int32_t t) {
         if (!s.opt.reasoning_loop_recovery.empty() && ev.kind == EventKind::kReasoning) reasoning_text += ev.text;
         if (ev.kind == EventKind::kContent || ev.kind == EventKind::kToolStart || ev.kind == EventKind::kToolCall)
             answered = true;
-        if (!emit_event(ev)) {
+        if (!sink(SinkKind::kEvent, nullptr, &ev)) {
             leaving = true;
             return false;
         }
@@ -1119,7 +1107,7 @@ void Service::Generation::feed(const std::vector<int32_t>& tokens, bool own) {
                     ev.kind == EventKind::kToolCall)
                     answered = true;
             }
-            if (!emit_event(ev)) leaving = true;
+            if (!sink(SinkKind::kEvent, nullptr, &ev)) leaving = true;
         }
     }
 }
@@ -1324,9 +1312,9 @@ void Service::Generation::end_note() {
     }
 }
 
-bool Service::Generation::finish_reply_content() {
+void Service::Generation::reply_end() {
     for (const Event& ev : cut(parser->finish(finish)))
-        if (!emit_event(ev)) return false;
+        if (!sink(SinkKind::kEvent, nullptr, &ev)) return;
     if (parser->rescued || parser->refused) {
         {
             std::lock_guard<std::mutex> lk(s.status_mu);
@@ -1337,12 +1325,8 @@ bool Service::Generation::finish_reply_content() {
     }
     if (stops && !stops->hit && !stops->held().empty()) {
         const Event ev{EventKind::kContent, stops->flush(), nullptr};   // the held tail was not a stop string after all
-        if (!emit_event(ev)) return false;
+        if (!sink(SinkKind::kEvent, nullptr, &ev)) return;
     }
-    return true;
-}
-
-void Service::Generation::reply_end() {
     json done = {{"finish", finish},   {"completion_tokens", n},         {"reused", jint(jget(timings, "cache_n"))},
                  {"timings", timings}, {"reasoning_tokens", thinking_n}, {"reasoning_recoveries", recovery_count}};
     if (!segments.empty() && !segments.back().scores.is_null()) done["scores"] = segments.back().scores;
@@ -1351,11 +1335,10 @@ void Service::Generation::reply_end() {
 }
 
 void Service::Generation::name_conversation() {
-    if (conversation.empty() || par || cancel.is_set() || title_tool_call || truthy(jget(sampling, "score"))) return;
-    // The solo turn is still held. The conversation's cache is already recorded;
-    // title_tokens uses the existing non-cacheable utility generation path.
+    if (conversation.empty() || par || cancel.is_set() || truthy(jget(sampling, "score"))) return;
+    // The solo turn is held and the engine is loaded. Publish the title before sending any reply events.
     complete_conversation_title(
-        conversation, title_reply, [this](std::string_view instruction, std::string_view opening, std::string_view reply) -> std::string {
+        conversation, [this](std::string_view instruction, std::string_view opening) -> std::string {
             json messages = json::array();
             json message = json::object();
             message["role"] = "user";
@@ -1363,31 +1346,15 @@ void Service::Generation::name_conversation() {
             // with the opening asked bare, this model answers the conversation's question instead of
             // naming it (the 2026-12-05 108b788b failure); the fence and the trailing "The name is:" keep
             // it completing a title - the shape Lumina's own client's title request uses
+            message["content"] = std::string(instruction) + "\n\nHere's the conversation:\n\n```\n" +
+                                 std::string(opening.substr(0, 600)) + "\n```\n\nName this conversation. " +
+                                 "Use English. Only give the name, nothing else.\n\nThe name is:";
+            messages.push_back(std::move(message));
             json kwargs = json::object();
             kwargs["enable_thinking"] = false;   // the title needs no reasoning
             // store=false: the title's prompt is kept for no later request to continue (#567), and it is no
             // request of its own anywhere (the monitor, the history)
-            // TITLE accepts at most 464 input tokens. Shrink both excerpts until
-            // the actual rendered prompt fits, including instructions and template.
-            auto prefix = [](std::string_view text, size_t limit) {
-                size_t end = std::min(text.size(), limit);
-                while (end < text.size() && end > 0 && (static_cast<unsigned char>(text[end]) & 0xc0) == 0x80) --end;
-                return text.substr(0, end);
-            };
-            opening = prefix(opening, 600);
-            reply = prefix(reply, 1200);
-            std::vector<int32_t> title_ids;
-            do {
-                message["content"] = std::string(instruction) + "\n\nHere's the conversation:\n\n" +
-                                     "```\nUser request:\n" + std::string(opening) + "\n\nAssistant reply:\n" +
-                                     std::string(reply) + "\n```\n\nName this conversation. Only give the name, nothing else.\n\nThe name is:";
-                messages = json::array({message});
-                title_ids = s.encode_prompt(messages, json::array(), kwargs, false);
-                if (title_ids.size() <= 464) break;
-                opening = prefix(opening, opening.size() * 3 / 4);
-                reply = prefix(reply, reply.size() * 3 / 4);
-            } while (!opening.empty() && !reply.empty());
-            if (title_ids.size() > 464) return {};
+            const std::vector<int32_t> title_ids = s.encode_prompt(messages, json::array(), kwargs, false);
             if (title_ids.empty()) return {};
             const std::vector<int32_t> tokens = s.engine->title_tokens(title_ids);
             if (tokens.empty()) return {};
@@ -1405,8 +1372,9 @@ void Service::Generation::run() {
     // ---- the turn is held (one at a time), or not needed (batch slots)
     try {
         start();
+        name_conversation();
         for (const Event& ev : opening)
-            if (!emit_event(ev)) {
+            if (!sink(SinkKind::kEvent, nullptr, &ev)) {
                 leaving = true;
                 break;
             }
@@ -1421,7 +1389,6 @@ void Service::Generation::run() {
             if (next == Next::kBreak) break;
         }
         end_note();
-        if (!leaving && !finish_reply_content()) leaving = true;
     } catch (...) {
         if (finish == "length") finish = "error";
         bookkeeping();
@@ -1432,10 +1399,8 @@ void Service::Generation::run() {
     // the turn given back where the engine is done with the request: after its records (solo, `st` is the shared
     // status the next request rewrites), before the reply's end goes to the client (a slow reader holds no one up)
     bookkeeping();
-    if (!leaving && n > 0 && (finish == "stop" || finish == "length") && !truthy(jget(sampling, "score")) && !par) {
+    if (!leaving && n > 0 && (finish == "stop" || finish == "length") && !truthy(jget(sampling, "score")) && !par)
         for (const std::string& id : s.engine->newly_cached()) remember_cached_conversation(id);
-        name_conversation();
-    }
     turn.release();
     outer_finally();
     if (leaving) return;   // nothing more is sent to a client that left
