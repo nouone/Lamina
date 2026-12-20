@@ -52,6 +52,7 @@ private:
     lamina::kernels::PleTable& ple_table = eng.ple_table;
     lamina::core::ExpertSource*& srcp = eng.srcp;
     lamina::core::MtpDrafter& mtp = eng.mtp;
+    lamina::core::DFlashDrafter& dflash = eng.dflash;
     lamina::kernels::cpu::CorePlacement& placement = *eng.placement;
     lamina::kernels::cpu::ExpertPool& pool = *eng.pool;
     int64_t& n_vocab = eng.n_vocab;

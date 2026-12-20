@@ -101,7 +101,8 @@ public:
     /// cores, the first core stays free: where Windows sends interrupts first, and a place to move to.
     explicit CorePlacement(bool spare_first);
     int host() const { return host_; }
-    /// The workers' logical processors, by worker (the pool pins worker i to `workers()[i]`).
+    /// The workers' logical processors, by worker (the pool pins worker i to `workers()[i]`; a pool of fewer workers
+    /// leaves the rest free).
     const std::vector<int>& workers() const { return workers_; }
     /// At most once a second: samples each processor's interrupt and DPC time and moves the threads whose processors
     /// took them (`pool`'s workers; the calling thread for the host's).  Returns what moved, or an empty string.
@@ -109,7 +110,7 @@ public:
     int64_t moves = 0;
 
 private:
-    int quiet_processor(int from, const std::vector<double>& load) const;
+    int quiet_processor(int from, const std::vector<double>& load, int n_workers) const;
     std::vector<std::vector<int>> cores_;
     std::vector<int> core_of_;   // logical processor -> physical core, -1 when unknown
     int host_ = -1;
@@ -187,6 +188,8 @@ public:
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*) = nullptr,
                                 void* ctx = nullptr);
     static constexpr int kMaxSplitMulti = 96;
+    /// Parts a thread over a layer's experts (the two-phase path's, and the one phase's in each half)
+    static constexpr int kPartsPerThread = 3;
     /// The same layer as ONE phase (mode 7): every expert's gate/up parts, then every expert's down parts; the thread
     /// that finishes an expert's last gate/up part quantizes its h, and that expert's down parts wait for it.  No
     /// barrier between the halves and no serial quantization on the host in between.  The same bytes as
@@ -224,7 +227,11 @@ public:
 
 private:
     void worker();
-    void drain();
+    /// The phase's tasks this thread claims: nothing in them throws (a worker's error would end the process, and the
+    /// host's would leave the phase open while the workers write into the caller's jobs)
+    void drain() noexcept;
+    /// One phase: opened, `first(ctx)` on the host (its work beside the workers'), the host's share of the tasks, the
+    /// wait for the rest, closed; an error of `first` thrown once the phase is closed.
     void run_phase(int mode, int n_tasks, void (*first)(void*) = nullptr, void* ctx = nullptr);
     void open_phase();
     void close_phase();

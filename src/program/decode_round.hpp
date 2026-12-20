@@ -7,7 +7,7 @@
 #include "drive.hpp"
 #include "flash_options.hpp"
 
-#include "lamina/core/mtp.hpp"
+#include "lamina/core/drafter.hpp"
 #include "lamina/core/verify.hpp"
 #include "lamina/spec/suffix_drafter.hpp"
 
@@ -23,7 +23,7 @@ namespace lamina::program {
 struct DecodeRules {
     int first_T = 1;                  ///< the first window's width
     const int64_t* first = nullptr;   ///< its tokens (the serve loop's: the prompt's last ones; null: the last alone)
-    int bare_T = 1;                   ///< a window's width without a draft layer (its drafts zeros)
+    int bare_T = 1;                   ///< a window's width without a drafter (its drafts zeros)
     bool cut = false;                 ///< never past the output limit nor past a drafted end-of-turn token
     bool clamp = false;               ///< at the context's end the rows that fit (else the decode ends there)
     bool nonfinite = false;           ///< a window's non-finite logits end the decode
@@ -41,11 +41,12 @@ public:
     /// commit's wait
     enum class Fail { None, Run, Pool, Hook, Commit, Adapt, Draft };
 
-    /// `rounds`: the mode's count of decode windows (the adaptation's schedule; the serve loop's across requests);
-    /// `eos_ids`: the tokens an answer ends with, `max_context` the requests' context (Resolved's)
-    DecodeRound(lamina::core::Verifier& ver, lamina::core::MtpDrafter& mtp, Drive& drive,
+    /// `drafter`: the draft layer or block drafter (null: none); `rounds`: the mode's count of decode windows (the
+    /// adaptation's schedule; the serve loop's across requests); `eos_ids`: the tokens an answer ends with,
+    /// `max_context` the requests' context (Resolved's)
+    DecodeRound(lamina::core::Verifier& ver, lamina::core::Drafter* drafter, Drive& drive,
                 lamina::spec::SuffixDrafter& lookup, int64_t& rounds, const Options& o,
-                const std::vector<int64_t>& eos_ids, int64_t max_context, int adapt_every, bool use_mtp);
+                const std::vector<int64_t>& eos_ids, int64_t max_context, int adapt_every);
     /// Joins the tiers' update a window's tail started (Drive::start_adapt), on every way out of a step: an exception
     /// after the tail too, which unwinds the engine whose tiers the update reads
     ~DecodeRound();
@@ -67,13 +68,13 @@ public:
     std::function<void(int i, int32_t token)> on_token;        ///< its token i emitted
     std::function<bool(int T, int a, bool eos, std::string& err)> after_drafts;   ///< the next window's drafts made
 
-    std::vector<int32_t> window, outv, drafts, ldrafts;   // the window, its picks, the draft layer's and the lookup's
-    int kept = 0;               // the draft layer's drafts the last round kept: the next window's
-    int lk = 0;                 // the next window's drafts from the lookup (0: the draft layer's)
-    bool first_window = true;   // (until its commit)
-    int64_t p = 0;              // the window's first position
-    int32_t x = 0;              // ... and token
-    int64_t produced = 0;       // the tokens emitted
+    std::vector<int32_t> window, outv, drafts, ldrafts;   // the window, its picks, the drafter's and the lookup's
+    int kept = 0;                                         // the drafter's drafts the last round kept: the next window's
+    int lk = 0;                                           // the next window's drafts from the lookup (0: the drafter's)
+    bool first_window = true;                             // (until its commit)
+    int64_t p = 0;                                        // the window's first position
+    int32_t x = 0;                                        // ... and token
+    int64_t produced = 0;                                 // the tokens emitted
     int64_t max_new = 0;
     int64_t nonfinite_at = -1;   // Nonfinite: the first such position
     Fail fail = Fail::None;
@@ -82,7 +83,7 @@ private:
     bool is_eos(int64_t id) const;
 
     lamina::core::Verifier& ver_;
-    lamina::core::MtpDrafter& mtp_;
+    lamina::core::Drafter* const drafter_;
     Drive& drive_;
     lamina::spec::SuffixDrafter& lookup_;
     int64_t& rounds_;
@@ -90,7 +91,6 @@ private:
     DecodeRules r_;
     const int W_, S_, spec_lookup_, adapt_every_;
     const int64_t max_context_;
-    const bool use_mtp_;
 };
 
 }   // namespace lamina::program

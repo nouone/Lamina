@@ -28,9 +28,9 @@
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/native_router.hpp"
-#include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/warp.cuh"
+#include "lamina/kernels/warp_topk.cuh"
 #include "mmvf_multi.cuh"
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -46,7 +46,7 @@ constexpr float kBiasRate = 0.125f;   // the prediction bias's step: an eighth o
 static_assert(kRoutePrunedExperts == kRouteA3BExperts, "the bias update's smaller instance serves both routings");
 // One token, one warp: NE logits -> the top K ids and weights; ids2 and weights2 take copies when given.  The logits
 // load through the L2 (another block may have written them).  Each round takes the largest probability and, among
-// equal ones, the lowest expert (a lane's own best, then two warp reductions); only the winning lane rescans.
+// equal ones, the lowest expert (warp_topk).
 template <int NE, int K>
 __device__ __forceinline__ void route_token(const float* __restrict__ logits, int32_t* __restrict__ ids,
                                             float* __restrict__ weights, int32_t* ids2, float* weights2, int lane) {
@@ -70,33 +70,9 @@ __device__ __forceinline__ void route_token(const float* __restrict__ logits, in
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
-    float lbest = values[0];   // the lane's largest value, the lowest index among equal ones
-    int li = 0;
-#pragma unroll
-    for (int i = 1; i < NE / 32; ++i)
-        if (values[i] > lbest) {
-            lbest = values[i];
-            li = i;
-        }
     float selected = 0.0f, selected_sum = 0.0f;
-#pragma unroll 1
-    for (int rank = 0; rank < K; ++rank) {
-        const unsigned mine = order_key(lbest);
-        const unsigned top = __reduce_max_sync(0xffffffffu, mine);
-        const int expert = __reduce_min_sync(0xffffffffu, mine == top ? lane + li * 32 : 0x7fffffff);
-        const float best = order_key_float(top);
+    warp_topk<NE / 32, K>(values, lane, [&](int rank, int expert, float best) {
         if ((expert & 31) == lane) {
-#pragma unroll
-            for (int i = 0; i < NE / 32; ++i)
-                if (i == li) values[i] = -INFINITY;
-            lbest = values[0];
-            li = 0;
-#pragma unroll
-            for (int i = 1; i < NE / 32; ++i)
-                if (values[i] > lbest) {
-                    lbest = values[i];
-                    li = i;
-                }
             ids[rank] = expert;
             if (ids2 != nullptr) ids2[rank] = expert;
             // Deliberately accumulate by WINNING EXPERT lane, not output rank.
@@ -104,7 +80,7 @@ __device__ __forceinline__ void route_token(const float* __restrict__ logits, in
             selected_sum += best;
         }
         if (rank == lane) selected = best;
-    }
+    });
     selected_sum = max(warp_sum(selected_sum), kF16MinNormal);
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < K) {
@@ -113,20 +89,12 @@ __device__ __forceinline__ void route_token(const float* __restrict__ logits, in
         if (weights2 != nullptr) weights2[lane] = wv;
     }
 }
-template <int NE, int K>
-__launch_bounds__(256, 1) __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                                                float* __restrict__ weights) {
-    // Preserve the pinned 32x8 block geometry; only row zero is active here.  Block b routes token b.
-    if (threadIdx.y != 0) return;
-    route_token<NE, K>(logits + blockIdx.x * NE, ids + blockIdx.x * K, weights + blockIdx.x * K, nullptr, nullptr,
-                       threadIdx.x);
-}
 
 // ===================================== the verify window's router in one kernel ======================================
 //
 // For T tokens: the first blocks (scheduled first) write the input rows' other forms, and fence; then a block a row
-// of the logits (bf16_gemv_fp32_mmvf_multi's 256-thread block, mmvf_multi_row).  The last block to finish routes the
-// tokens (`route_token`, a warp each); the routing warps, which wrote the mapped ids and weights, fence; then the
+// of the logits (bf16_gemv_fp32_mmvf_multi's 256-thread block, mmvf_multi_rows<B, 1>).  The last block to finish routes
+// the tokens (`route_token`, a warp each); the routing warps, which wrote the mapped ids and weights, fence; then the
 // ring's number, and the plan of the main GPU's hits (hit_plan_block).  In place of the gemv, the top K,
 // doorbell_publish and verify_hit_plan.  A template of the routing's shape (NE experts, K picks: with_routing).
 //
@@ -179,13 +147,17 @@ __device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) 
 #pragma unroll
     for (int j = 0; j < kGroup; ++j) {
         if (j >= ns) break;
-        const unsigned ax = __float_as_uint(x[j]) & 0x7fffffffu;   // |x|, ordered as an integer
-        // q8_1 (q8_1_warp_block): d = amax / 127, q = round(x / d), both divisions approximate; the sum d times the
-        // codes'
+        // |x|, ordered as an integer: a NaN 0, dropped from the maximum as fmaxf (q8_1) and `ax > amax` (Q8_K) drop it
+        const unsigned bits = __float_as_uint(x[j]) & 0x7fffffffu;
+        const bool nan = bits > 0x7f800000u;
+        const unsigned ax = nan ? 0u : bits;
+        // q8_1 (q8_1_warp_block): d = amax / 127 (a block of NaN alone: NaN, fmaxf's), q = round(x / d), both
+        // divisions approximate, a NaN's code 0 (the conversion's); the sum d times the codes'
         const unsigned amax = __reduce_max_sync(0xffffffffu, ax);
-        const float d = q8_1_finite(div_approx(__uint_as_float(amax), 127.0f));   // #606: q8_1_finite.hpp
+        const float famax = __all_sync(0xffffffffu, nan) ? __uint_as_float(0x7fffffffu) : __uint_as_float(amax);
+        const float d = half_range(div_approx(famax, 127.0f));   // #606: q8_1_finite.hpp
         float q = 0.0f;
-        if (amax != 0u) {   // roundf: half away from zero
+        if (amax != 0u && !nan) {   // roundf: half away from zero
             const float v = div_approx(x[j], d), r = truncf(v);
             q = fminf(fmaxf(fabsf(v - r) >= 0.5f ? r + copysignf(1.0f, v) : r, -127.0f), 127.0f);
         }
@@ -247,6 +219,8 @@ __device__ __forceinline__ void quantize_rows(const VerifyRouterArgs& a, int b) 
 }
 template <int NE, int K, int TT>
 __global__ void __launch_bounds__(VR_THREADS) verify_router_kernel(VerifyRouterArgs a, int n_copy) {
+    static_assert(TT * K <= kHitPlanMax && VR_THREADS >= kHitPlanMax, "hit_plan_block: a thread an entry");
+    static_assert(TT <= VR_THREADS / 32, "the last block's warps route a token each");
     __shared__ bool s_last;
     const int t = (int) threadIdx.x, lane = t & 31, warp = t >> 5, b = (int) blockIdx.x;
     if (b < n_copy) {
@@ -256,7 +230,6 @@ __global__ void __launch_bounds__(VR_THREADS) verify_router_kernel(VerifyRouterA
             for (int i = b * VR_THREADS + t; i < TT * a.n_embd / 4; i += n_copy * VR_THREADS)
                 reinterpret_cast<float4*>(a.x_out)[i] = reinterpret_cast<const float4*>(a.x)[i];
         }
-        __threadfence_system();   // this thread's writes before the block counts as done
     } else {
         const int row = b - n_copy;
         float acc[1][kMmvfMaxRows];
@@ -264,20 +237,26 @@ __global__ void __launch_bounds__(VR_THREADS) verify_router_kernel(VerifyRouterA
         if (t == 0)
             for (int k = 0; k < TT; ++k)
                 a.logits[(size_t) k * a.n_expert + row] = a.bias ? acc[0][k] + a.bias[row] : acc[0][k];
-        __threadfence();
+    }
+    // Thread 0's release of the block's writes before its count, and the last block's acquire of the others' (the PTX
+    // memory model's patterns: a fence after the barrier orders the block's writes, as cooperative_groups' grid sync
+    // has it)
+    __syncthreads();
+    if (t == 0) {
+        if (b < n_copy) __threadfence_system();   // (the mapped copies: system scope)
+        else __threadfence();
+        s_last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+        if (s_last) __threadfence();
     }
     __syncthreads();
-    if (t == 0) s_last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
-    __syncthreads();
     if (!s_last) return;
-    if (warp < TT) {
+    if (warp < TT)
         route_token<NE, K>(a.logits + (size_t) warp * a.n_expert, a.ids + warp * K, a.weights + warp * K,
                            a.ids_out != nullptr ? a.ids_out + warp * K : nullptr,
                            a.w_out != nullptr ? a.w_out + warp * K : nullptr, lane);
-        __threadfence_system();
-    }
     __syncthreads();
-    if (t == 0) {   // warp 0 routed and fenced
+    if (t == 0) {
+        __threadfence_system();   // the release of the routing warps' mapped picks and, through the counts, the copies
         *(volatile uint32_t*) a.seq = a.ring;
         *a.counter = 0u;   // for the next launch
     }
@@ -291,60 +270,15 @@ __global__ void __launch_bounds__(NE) bias_update(const float* __restrict__ logi
     for (int t = 0; t < n_tok; ++t) d += logits[t * NE + e] - predicted[t * NE + e];
     bias[e] = fmaf(scale, d, bias[e]);
 }
-// The router's contract for the other (experts, top-k) shapes - Qwen3.6-35B-A3B's 256 / 8 - one warp per token, n_tok
-// tokens (8 per block).  The 512 / 10 shape keeps the Flash-Next kernels above.
+// The router's contract at a routing (NE experts, K a token): a warp a token, kRouteTokens tokens a block.
+constexpr int kRouteTokens = 8;
 template <int NE, int K>
-__launch_bounds__(256, 1) __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                                                     float* __restrict__ weights, int n_tok) {
-    static_assert(NE % 32 == 0 && K <= 32, "experts in whole warps, at most 32 picks");
-    constexpr int V = NE / 32;
-    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
-    if (tk >= n_tok) return;
-    logits += (size_t) tk * NE;
-    ids += (size_t) tk * K;
-    weights += (size_t) tk * K;
-    const int lane = threadIdx.x;
-    float values[V];
-#pragma unroll
-    for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 32];
-    float maximum = -INFINITY;
-#pragma unroll
-    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
-    maximum = warp_max(maximum);
-    float sum = 0.0f;
-#pragma unroll
-    for (int i = 0; i < V; ++i) {
-        values[i] = expf(values[i] - maximum);
-        sum += values[i];
-    }
-    const float reciprocal = 1.0f / warp_sum(sum);
-#pragma unroll
-    for (int i = 0; i < V; ++i) {
-        values[i] *= reciprocal;
-        if (__isnanf(values[i])) values[i] = -FLT_MAX;
-    }
-    float selected = 0.0f, selected_sum = 0.0f;
-    for (int rank = 0; rank < K; ++rank) {
-        float best = values[0];
-        int expert = lane;
-#pragma unroll
-        for (int i = 1; i < V; ++i) {
-            if (values[i] > best) {
-                best = values[i];
-                expert = lane + i * 32;
-            }
-        }
-        warp_argmax(best, expert);
-        if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
-            ids[rank] = expert;
-            selected_sum += best;
-        }
-        if (rank == lane) selected = best;
-    }
-    selected_sum = max(warp_sum(selected_sum), kF16MinNormal);
-    const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane < K) weights[lane] = selected * inverse_selected_sum;
+__launch_bounds__(32 * kRouteTokens, 1) __global__ void
+route_topk(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights, int n_tok) {
+    const int tk = (int) blockIdx.x * kRouteTokens + (int) threadIdx.y;
+    if (tk < n_tok)
+        route_token<NE, K>(logits + (size_t) tk * NE, ids + (size_t) tk * K, weights + (size_t) tk * K, nullptr,
+                           nullptr, (int) threadIdx.x);
 }
 // `nl` bytes of logits, `no` of ids and of weights: each span taken, the three apart
 bool router_spans_ok(const float* logits, size_t nl, const int32_t* ids, const float* weights, size_t no) {
@@ -355,41 +289,40 @@ bool router_spans_ok(const float* logits, size_t nl, const int32_t* ids, const f
 }   // namespace
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
                         void* stream) {
-    if (n_expert == kRouteExperts && k == kRoutePicks) {   // Flash-Next's kernels, unchanged
-        if (n_tok == 1) native_router_top10(logits, ids, weights, stream);
-        else native_router_top10_multi(logits, ids, weights, n_tok, stream);
-        return;
-    }
     const size_t nl = (size_t) n_tok * n_expert * 4, no = (size_t) n_tok * k * 4;
     if (!stream || n_tok < 1 || !native_router_topk_supported(n_expert, k) ||
         !router_spans_ok(logits, nl, ids, weights, no))
         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k), aligned buffers and "
                                     "disjoint outputs");
-    route_topk<kRouteA3BExperts, kRouteA3BPicks>
-        <<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights,
-                                                                                              n_tok);
+    const unsigned blocks = (unsigned) ((n_tok + kRouteTokens - 1) / kRouteTokens);
+    with_routing(n_expert, k, [&](auto ne, auto tk) {
+        route_topk<ne, tk>
+            <<<blocks, dim3(32, kRouteTokens), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+    });
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) cuda_failed("native_router_topk: %s", cudaGetErrorString(error));
-}
-void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream) {
-    constexpr size_t nl = kRouteExperts * 4, no = kRoutePicks * 4;
-    if (!stream || !router_spans_ok(logits, nl, ids, weights, no))
-        throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
-    route<kRouteExperts, kRoutePicks><<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) cuda_failed("native_router_top10: %s", cudaGetErrorString(error));
 }
 void verify_router(const VerifyRouterArgs& a, void* stream) {
     if (!stream || a.n_tok < 1 || a.n_tok > kMmvqMaxCols || !with_routing(a.n_expert, a.k, [](auto, auto) {}) ||
         a.n_embd <= 0 || a.n_embd % 512 != 0 || !a.x || !a.w || !a.logits || !a.ids || !a.weights || !a.seq ||
         !a.counter || (a.plan && (!a.res || !a.slot_ptr)))
-        throw std::invalid_argument("verify_router: 1..8 tokens, 512 experts and 10 picks (256 and 10 or 8), n_embd a "
-                                    "multiple of 512, and buffers");
+        refuse("verify_router: 1..%d tokens, %d experts and %d picks (%d and %d or %d), n_embd a multiple of 512, and "
+               "buffers",
+               kMmvqMaxCols, kRouteExperts, kRoutePicks, kRoutePrunedExperts, kRoutePicks, kRouteA3BPicks);
     if ((a.xk_out != nullptr &&
          (a.xq1 == nullptr || a.xk_stride < (a.n_embd / 256 * kQ8KBytes + 15) / 16 * 16 || a.xk_stride % 16)) ||
-        (a.xq1_out != nullptr && a.xq1 == nullptr))
+        (a.xq1_out != nullptr && a.xq1 == nullptr) || (a.x_out != nullptr && a.x_rows != nullptr))
         throw std::invalid_argument("verify_router: the Q8_K and mapped q8_1 rows come with the q8_1 rows, the Q8_K "
-                                    "rows a multiple of 16 bytes apart and at least a row's");
+                                    "rows a multiple of 16 bytes apart and at least a row's; no mapped copy of x "
+                                    "beside rotated rows");
+    // x moves as float2 (as float4 into x_out), the router's weights as pairs, the copies and rows as 16 bytes; the
+    // hit plan takes n_tok * k entries (hit_plan_block, verify_hit_plan's bound)
+    const auto at = [](const void* p, uintptr_t align) { return reinterpret_cast<uintptr_t>(p) % align == 0; };
+    if (!at(a.x, a.x_out != nullptr ? 16 : 8) || !at(a.w, 4) || !at(a.x_out, 16) || !at(a.xq1, 16) ||
+        !at(a.xq1_out, 16) || !at(a.xk_out, 16))
+        refuse("verify_router: x 8-byte aligned (16 with x_out), the weights 4, x_out and the q8_1 and Q8_K rows 16");
+    if (a.plan != nullptr && a.cap < a.n_tok * a.k)
+        refuse("verify_router: a hit plan of %d entries for %d tokens of %d picks", a.cap, a.n_tok, a.k);
     const auto st = static_cast<cudaStream_t>(stream);
     const int n_copy = a.xq1 != nullptr     ? a.n_tok * ((a.n_embd / 256 + kGroup - 1) / kGroup)
                        : a.x_out != nullptr ? (a.n_tok * a.n_embd / 4 + VR_THREADS - 1) / VR_THREADS
@@ -415,21 +348,5 @@ void verify_router_bias_update(const float* logits, const float* predicted, int 
     else bias_update<kRouteA3BExperts><<<1, kRouteA3BExperts, 0, st>>>(logits, predicted, n_tok, scale, bias);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) cuda_failed("verify_router_bias_update: %s", cudaGetErrorString(error));
-}
-void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream) {
-    native_router_route_multi(logits, ids, weights, kRouteExperts, kRoutePicks, n_tok, stream);
-}
-void native_router_route_multi(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok,
-                               void* stream) {
-    const size_t nl = size_t(n_tok) * n_expert * 4, no = size_t(n_tok) * k * 4;
-    if (!stream || n_tok < 1 ||
-        !with_routing(n_expert, k, [](auto, auto) {}) || !router_spans_ok(logits, nl, ids, weights, no))
-        throw std::invalid_argument("native router requires a stream, a routing it has, aligned spans, and disjoint "
-                                    "outputs");
-    with_routing(n_expert, k, [&](auto ne, auto tk) {
-        route<ne, tk><<<unsigned(n_tok), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
-    });
-    const auto error = cudaGetLastError();
-    if (error != cudaSuccess) cuda_failed("native_router_route_multi: %s", cudaGetErrorString(error));
 }
 }   // namespace lamina::kernels

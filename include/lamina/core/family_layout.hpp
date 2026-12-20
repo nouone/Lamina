@@ -6,7 +6,8 @@
 //   * geometry_from_gguf: fills core::ModelGeometry from "<arch>.*" keys: a qwen4exp file's through read_geometry
 //     (the Flash-Next path's reader); for qwen35moe and qwen35 (a dense FFN: no experts) every key is required
 //     (check_architecture_qwen35) but nextn_predict_layers: absent, the file holds no MTP block (in any family an MTP
-//     block inside the file, after the trunk, is counted in n_mtp_layers).
+//     block inside the file, after the trunk, is counted in n_mtp_layers), and rope.dimension_count: 64 where absent,
+//     the file's an even slice of the head; its pairs within the M-RoPE sections the rotary kernels take.
 //   * layer_tensors / global_tensors: the layout tables.  Names are GGUF names (blk.N.<suffix>), shapes are in
 //     GGUF order (dim 0 contiguous), as tools/gguf_reader.py prints them.
 //   * check_gguf_layout: every table entry present with its shape, inside its file, of a type with a known block
@@ -75,6 +76,7 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, s
     num("ssm.time_step_rank", g.ssm_v_heads);
     num("ssm.inner_size", g.ssm_value_dim);
     num("full_attention_interval", g.qsa_interval);
+    num("rope.dimension_count", g.n_rot);
     g.head_dim = key_length;
     const bool dense = family == lamina::ModelFamily::Qwen35;
     if (dense) {   // a dense FFN of feed_forward_length in every layer, no experts
@@ -102,6 +104,9 @@ inline bool geometry_from_gguf(const lamina::GgufFile& meta, ModelGeometry& g, s
     if (g.ssm_v_heads % g.ssm_k_heads) return bad("ssm.time_step_rank is not a multiple of ssm.group_count");
     if (g.n_head % g.n_head_kv) return bad("attention.head_count is not a multiple of attention.head_count_kv");
     if (g.n_layers % g.qsa_interval) return bad("the layer count is not a multiple of full_attention_interval");
+    if (meta.get(p + "rope.dimension_count") != nullptr && (g.n_rot <= 0 || g.n_rot > g.head_dim || g.n_rot % 2))
+        return bad("rope.dimension_count is not an even slice of the head width");
+    if (const std::string e = lamina::imrope_sections_problem(meta, p, g.n_rot); !e.empty()) return bad(e.c_str());
     return true;
 }
 

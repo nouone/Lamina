@@ -20,7 +20,6 @@ namespace lamina::kernels {
 
 inline constexpr int kMaxGridYZ = 65535;   ///< a grid's y and z extent at most (CUDA's limit)
 inline constexpr int kMaxDevices = 64;     ///< the per-device tables' size: the device ordinals they take
-static_assert((kMaxDevices & (kMaxDevices - 1)) == 0, "a table's index may be masked");
 
 // A wrapper's error is thrown to its caller, never the process's end (lamina's server runs the engine on a thread of
 // its own, and an error ends that engine alone): an argument it refuses as std::invalid_argument, before it launches

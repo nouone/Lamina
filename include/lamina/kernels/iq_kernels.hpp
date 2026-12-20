@@ -38,7 +38,8 @@ bool iq_mmvq_il_supported(int ggml_type) noexcept;
 void iq_mmvq_il(int ggml_type, const void* w, const void* x_q8_1, const void* x_il, float* y, int n_in, int n_out,
                 int ncols, void* stream, int rows);
 
-/// Dequantize `n` contiguous values (n a multiple of 256) to fp16 / fp32.
+/// Dequantize `n` contiguous values (n a multiple of 256) to fp16; to fp32, the tests' reference (the values the fp16
+/// form rounds).
 void iq_dequant_f16(int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream);
 void iq_dequant_f32(int ggml_type, const void* src, int64_t n, float* dst, void* stream);
 /// Rows `tokens[0..n_tok)` (device ids) of a GGUF embedding table of `n_rows` rows (`row_bytes` each; the table may
@@ -91,8 +92,8 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
                                         int d_act = -1);
 
 /// Whether --expert-math exact (cpu::NativeFmt::exact: the CPU pool's ggml arithmetic on the GPU) has bit-exact GPU
-/// kernels for these weight and CPU activation types (Q4_K/Q5_K gate/up with Q8_K, and Q5_1 + Q8_1, Q8_0 + Q8_0 or
-/// Q4_K/Q5_K + Q8_K down).  Other formats only have the fast kernels.
+/// kernels for these weight and CPU activation types (Q4_K/Q5_K gate/up with Q8_K, and Q5_1 + Q8_1 or Q8_0 + Q8_0
+/// down).  Other formats only have the fast kernels; native_expert_grouped refuses any other pair but q8_1's.
 bool native_expert_exact_supported(int gu_type, int d_type, int gu_act, int d_act) noexcept;
 /// Whether the GPU has the dot products (native_expert_grouped) and the dequantizers (the prompt path) for a layer's
 /// gate/up and down formats at this geometry.  `fp_rows`: BF16, MXFP4 and NVFP4 too - the Inkling 2 path's, which
@@ -107,11 +108,11 @@ void native_exact_dot_rows(int type, const void* rows, size_t row_bytes, int n_r
 /// Exact's Q8_0 quantizer of the hidden rows, for its test: n floats (device) -> n / 32 blocks of Q8_0 (device).
 void native_q8_0_contract_probe(const float* x, int64_t n, void* y, void* stream);
 
-/// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries.  The largest supported hidden
-/// activation format is selected automatically (Q8_K, Q8_0 or Q8_1).
+/// Bytes of scratch `native_expert_grouped` needs for `cap_entries` entries: the hidden activations in the larger of
+/// its formats (Q8_0 or Q8_1).
 size_t native_expert_scratch_bytes(int64_t cap_entries, int64_t n_ff, bool rotated = false);
 /// y = H_128 (signs * x), the Hadamard-folded experts' rotation (hadamard.hpp), per 128 values of each of
-/// `rows` rows of `width` floats, bitwise hadamard_rotate; x and y
+/// `rows` rows of `width` floats (a multiple of 128), bitwise hadamard_rotate; x and y
 /// may be the same.  `signs`: `width` floats on this device, or null.
 void hadamard_rows(const float* x, float* y, int64_t rows, int64_t width, const float* signs, void* stream);
 /// The same in place on FP16 rows: FP32 arithmetic, rounded once on the store.
@@ -135,5 +136,61 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 void native_expert_rows_out(const float* rows, const int32_t* n_groups, const int32_t* grp_start,
                             const int32_t* ent_dst, int64_t n_embd, int64_t max_rows, float* const* out,
                             uint32_t* const* flag, const int32_t* ring, unsigned* counter, void* stream);
+
+// NemoChonk fused grouped MoE (up + clamped_relu2 -> Q8_1, then down -> out) in 2 kernel launches.
+inline constexpr int kNemoMaxGrouped = 40;
+struct NemoExpertBatch {
+    const uint8_t* up[kNemoMaxGrouped];
+    const uint8_t* dn[kNemoMaxGrouped];
+    int32_t tok[kNemoMaxGrouped];
+    int32_t dst[kNemoMaxGrouped];
+    int32_t count = 0;
+};
+// Position-major Q8_1 for groups of eight prompt rows. Scratch is
+// rows * (width / 32) * 36 bytes, aligned to 16. Rows must be a multiple of 8.
+void nemo_pack_prompt(const float* x, void* packed, int width, int rows, void* stream);
+void nemo_dense_prompt(int type, const void* w, const void* packed, float* y, int width, int outputs,
+                       int rows, void* stream);
+
+// Interleaved 2-column Q8_1 packing (optionally writing plain Q8_1 and/or applying clamped_relu2)
+// and bit-exact 2-column dense IQ3_XXS / IQ2_S / IQ3_S GEMV for decode verify.
+void nemo_pack_pair(const float* x, void* packed, int width, void* plain_q8_1, bool relu2, void* stream);
+void nemo_pair_dense(int type, const void* w, const void* packed, float* y, int width, int outputs, void* stream,
+                     bool soa = false);
+
+// Deduplicated 2-token grouped IQ3_XXS MoE batch: each entry holds 1 or 2 tokens sharing one expert.
+inline constexpr int kNemoMaxDedup = 20;
+struct NemoDedupBatch {
+    const uint8_t* up[kNemoMaxDedup];
+    const uint8_t* dn[kNemoMaxDedup];
+    int32_t tok0[kNemoMaxDedup];
+    int32_t tok1[kNemoMaxDedup];   // -1 if only 1 token uses this expert
+    int32_t dst0[kNemoMaxDedup];
+    int32_t dst1[kNemoMaxDedup];
+    int32_t hq0[kNemoMaxDedup];
+    int32_t hq1[kNemoMaxDedup];
+    int32_t count = 0;
+};
+void nemo_grouped_iq3_xxs_dedup(size_t up_row, size_t down_row, int n_lat, int n_ff, const NemoDedupBatch& batch,
+                                const void* x_q8_1, void* h_q8_1, float* out, void* stream, bool soa = false);
+
+// Each run of cols consecutive slots shares weights. Up maps 768 -> 4096
+// from batch.tok, down maps 4096 -> 768 to batch.dst. cols = 1, 2, 4 or 8.
+void nemo_prompt_iq3_xxs(const NemoExpertBatch& batch, int cols, bool up, const void* xq, float* y, void* stream,
+                         bool soa = false);
+// Prompt-only tiles for IQ3_XXS experts staged from the CPU. A tile
+// addresses up to eight consecutive Q8_K rows and one resident matrix.
+struct NemoColdTile {
+    const uint8_t* weights;
+    int first, count;
+};
+void nemo_cold_iq3_xxs(const NemoColdTile* tiles, int ntiles, const void* q8k,
+                       bool up, float* output, void* stream);
+
+bool nemo_grouped_supported(int up_type, int down_type) noexcept;
+void nemo_grouped_moe(int up_type, int down_type, size_t up_row, size_t down_row, int n_lat, int n_ff,
+                      const NemoExpertBatch& batch, const void* x_q8_1, void* h_q8_1, float* out, void* stream,
+                      bool soa = false);
+void nemo_clamped_relu2_q8_1(const float* x, int64_t n, void* y_q8_1, void* stream);
 
 }   // namespace lamina::kernels

@@ -124,7 +124,8 @@ public:
     /// conversation only lends its start; the request runs in `*session`, which the engine has selected on return
     /// (session_select), and the calls below are that session's until the next begin().  -1: every session decodes.
     int64_t begin(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag = 0, uint64_t busy = 0,
-                  int* session = nullptr, const std::string& conversation_hash = {});
+                  int* session = nullptr, const std::string& conversation_hash = {},
+                  const std::string& chat_name = {});
     /// The cells [pos, pos + n) now hold `tokens`; pos <= live length, and anything after pos is gone.
     void set(int64_t pos, const int64_t* tokens, int64_t n);
     void set(int64_t pos, const int32_t* tokens, int64_t n);
@@ -233,8 +234,22 @@ public:
     void refresh_exclusions();
     /// The conversations currently excluded (the API's answer to a deletion).
     std::vector<std::string> excluded_chats() const;
-    /// One line per conversation the tier holds, for the shutdown report's console output.
+    /// One item per conversation the tier holds, for the shutdown report's console output and the Monitor's
+    /// pills: `hash:label:bytes` - the conversation's identity hash, its readable name (or the hash's 8 hex
+    /// when it has none), and its file's bytes.  A two-field item (a tier before sizes) still parses.
     std::string spill_chat_labels() const;
+    /// The park's conversations' identities: their hashes (the client's id when it has one), comma-joined (the
+    /// CACHE line's ram_ids/disk_ids read the same way).  Anonymous entries: none.
+    std::string parked_chat_ids() const;
+    /// One item per parked conversation with an identity: `hash:label:bytes` - its identity hash, its readable
+    /// name (or the hash's 8 hex when it has none), and the bytes it holds (the park's for a RAM copy, its
+    /// file's for one on the disk tier).  The Monitor's pills read these.
+    std::string parked_chat_labels() const;
+    /// Whether the checkpoint buffer pool is consistent: every buffer in circulation is accounted for exactly
+    /// once (the idle lists, the sessions' chains, the park's chains, the prepared copies), and the pinned
+    /// count matches the pinned buffers in circulation.  A buffer shared between two conversations or given
+    /// back twice fails (the 2026-11-27 ownership regression).  Between requests only.
+    bool pool_consistent() const;
     /// The tier's listed entries (copies): the shutdown report's per-conversation lines read their chat identity
     /// and file bytes from these.
     std::vector<SpillEntry> spill_entries() const { return spill_.entries(); }
@@ -263,6 +278,9 @@ public:
 
     std::function<void(const char*)> shutdown_notice;
     SpillReadProgress restore_progress;   ///< a disk restore's byte progress
+    /// A take's cell upload: the cells it brings back to the session (at its start), 0 at its end (the engine's
+    /// upload signal: it grows its K/V pools for them first).  Unset: no signal.
+    std::function<void(int64_t)> gpu_restore_progress;
 
     std::string identity_chat_, identity_name_;
     /// Whether any request has carried a conversation identity: until one has (the engine run without the server's

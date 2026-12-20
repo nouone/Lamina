@@ -117,7 +117,7 @@ public:
         lamina::kernels::SamplerParams q = p;
         q.counter = (uint64_t) at;
         q.penalty_last_n = h;
-        lamina::kernels::sample_tokens(logits, rows, n, hist, h, q, pick_d_ + first, st);
+        lamina::kernels::sample_tokens(logits, rows, n, hist, h, q, pick_d_ + first, st, split_lists(n, first));
         if (bad == nullptr) lamina::kernels::rows_nonfinite(logits, rows, n, flags, st);
     }
     /// Picks [0, rows) into out once the stream has them: each row's token, -1 where its logits hold a non-finite one
@@ -149,10 +149,22 @@ private:
             throw lamina::core::Fatal{1};
         }
     }
-    int cap_ = 0, dev_ = -1;
+    /// sample_tokens' scratch for rows of n ids from `first` (a span's own), made at the first sampled rows; null for a
+    /// vocabulary other than that first one's
+    void* split_lists(int n, int first) {
+        if (split_n_ == 0) {
+            split_n_ = n;
+            if (const size_t bytes = lamina::kernels::sample_tokens_scratch_bytes(cap_, n); bytes > 0)
+                split_ = lamina::core::dalloc<uint8_t>(bytes);
+        }
+        return split_ != nullptr && n == split_n_ ? split_ + lamina::kernels::sample_tokens_scratch_bytes(first, n)
+                                                  : nullptr;
+    }
+    int cap_ = 0, dev_ = -1, split_n_ = 0;
     int32_t *pick_d_ = nullptr, *pick_h_ = nullptr;   // [cap] picks, then [cap] non-finite flags
     int32_t *hist_d_ = nullptr, *hist_h_ = nullptr;   // [cap][kPenaltyWindow]: each row's history, staged by span
     uint8_t* argmax_scratch_ = nullptr;               // argmax_rows' for [cap] rows, a span's from its first row
+    uint8_t* split_ = nullptr;                        // sample_tokens' for [cap] rows of split_n_ ids
 };
 
 }   // namespace lamina::program

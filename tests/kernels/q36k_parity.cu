@@ -6,8 +6,9 @@
 //     native_quantize_q8_1 where it writes one (8, 15 and 1 picks; with and without the next norm; the picks in entry
 //     order and through a row table; the shared expert's gate in every row or every other);
 //   * k_route_group<HY>: the router's top 8 of 256 experts and their grouping against native_router_topk and
-//     group_serial (rows of 256 logits and of 257, the shared expert's gate last; ties and a NaN), every expert
-//     resident and some without a slot; group_rank<HY> against group_serial on the same picks.
+//     group_serial (rows of 256 logits and of 257, the shared expert's gate last; ties, a NaN and picks whose
+//     probabilities are subnormal), every expert resident and some without a slot; group_rank<HY> against
+//     group_serial on the same picks.
 #include "../../src/qwen35/q36_attn.cuh"   // (the old kernels' file reads it)
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/gdn_norm.cuh"
@@ -40,6 +41,7 @@ using lamina::kernels::gated;
 using lamina::kernels::sigmoid_expf;
 using lamina::kernels::silu_expf;
 using lamina::kernels::silu_rn;
+using lamina::kernels::warp_dot_f32;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 using lamina::qwen35::kChunkCells;   // (the constants q36_engine.cu's kernel block takes)
@@ -224,6 +226,8 @@ void route_group() {
         for (int T : {1, 2, 5, 8})
             for (int hy = 0; hy < 2; ++hy) {
                 std::vector<float> lg = normal((size_t) T * ld, 0.f, 2.f);
+                if (T >= 2)   // four experts within 87 of the largest logit: the other picks' probabilities subnormal
+                    for (int i = 0; i < 256; ++i) lg[(size_t) ld + i] = i % 85 == 0 ? (float) (i / 85) : -88.f - i % 15;
                 if (T >= 5) {
                     for (int i : {7, 9, 40}) lg[(size_t) 2 * ld + i] = 9.f;   // ties among the top picks
                     lg[(size_t) 3 * ld + 11] = NAN;
@@ -244,15 +248,15 @@ void route_group() {
                 if (hy) {
                     K::group_serial<512, true><<<1, kThreads, 0, g_st>>>(ida, T * 8, 8, 256, so, blobs, stride, ga.ptr,
                                                                          ga.start, ga.n, ga.dst, ga.tok);
-                    q36k::k_route_group<true><<<1, dim3(32, 8), 0, g_st>>>(dlg, idb, wb, T, ld, so, blobs, stride,
-                                                                           gb.ptr, gb.start, gb.n, gb.dst, gb.tok);
+                    q36k::k_route_group<true><<<1, dim3(32, q36k::kRouteGroupTokens), 0, g_st>>>(
+                        dlg, idb, wb, T, ld, so, blobs, stride, gb.ptr, gb.start, gb.n, gb.dst, gb.tok);
                     K::group_rank<true>
                         <<<1, 64, 0, g_st>>>(ida, T * 8, 8, so, blobs, stride, gr.ptr, gr.start, gr.n, gr.dst, gr.tok);
                 } else {
                     K::group_serial<512, false><<<1, kThreads, 0, g_st>>>(ida, T * 8, 8, 256, nullptr, blobs, stride,
                                                                           ga.ptr, ga.start, ga.n, ga.dst, ga.tok);
-                    q36k::k_route_group<false><<<1, dim3(32, 8), 0, g_st>>>(dlg, idb, wb, T, ld, nullptr, blobs, stride,
-                                                                            gb.ptr, gb.start, gb.n, gb.dst, gb.tok);
+                    q36k::k_route_group<false><<<1, dim3(32, q36k::kRouteGroupTokens), 0, g_st>>>(
+                        dlg, idb, wb, T, ld, nullptr, blobs, stride, gb.ptr, gb.start, gb.n, gb.dst, gb.tok);
                     K::group_rank<false><<<1, 64, 0, g_st>>>(ida, T * 8, 8, nullptr, blobs, stride, gr.ptr, gr.start,
                                                              gr.n, gr.dst, gr.tok);
                 }

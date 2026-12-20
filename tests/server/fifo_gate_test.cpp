@@ -361,18 +361,22 @@ int main() {
     }
 
     {   // 500 waiters on a real mutex, one hand-off chain: the arrival order exactly, within a ceiling (each hand-off
-        // scans the line and wakes everyone: O(n^2), the price of the order's simplicity)
+        // scans the line and wakes everyone: O(n^2), the price of the order's simplicity).  The ceiling is half of what
+        // the chain takes when each hand-off's wake is lost and its waiter waits out its re-check slice, several times
+        // what a slow CI runner takes
+        constexpr int kWaiters = 500;
+        const double ceiling_ms = 0.5 * kWaiters * Opts{}.tick_s * 1000.0;
         Fixture f;
         f.held = f.line.acquire(f.taken).first;
-        for (int k = 1; k <= 500; ++k) f.join(k);
+        for (int k = 1; k <= kWaiters; ++k) f.join(k);
         const double t0 = mono();
         f.held.release();
         std::vector<int> want;
-        for (int k = 1; k <= 500; ++k) want.push_back(k);
+        for (int k = 1; k <= kWaiters; ++k) want.push_back(k);
         CHECK(f.order() == want);
         const double ms = (mono() - t0) * 1000.0;
-        CHECK(ms < 1000.0);
-        std::printf("fifo_gate_test: 500 waiters handed off in %.0f ms\n", ms);
+        CHECK(ms < ceiling_ms);
+        std::printf("fifo_gate_test: %d waiters handed off in %.0f ms (ceiling %.0f)\n", kWaiters, ms, ceiling_ms);
     }
 
     {   // a request's places in the engine turn's line (Cancel::turn_place): its route's stamp for the waits before and

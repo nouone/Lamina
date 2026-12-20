@@ -3,7 +3,9 @@
 #include "http_exchange.hpp"
 
 #include "frontend.hpp"
+#include "http_server.hpp"
 #include "log.hpp"
+#include "model_router.hpp"
 #include "net.hpp"
 #include "responses.hpp"
 #include "structured.hpp"
@@ -162,10 +164,27 @@ Failure current_failure() {
 }
 
 // ============================================================================================ one request
-Exchange::Exchange(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res)
-    : svc(svc), server(server), req(req), res(res), ticket(svc.turn_tickets.fetch_add(1)), queued_at(mono()) {
+Exchange::Exchange(Service* svc, HttpServer& server, const httplib::Request& req, httplib::Response& res)
+    : svc(svc), server(server), req(req), res(res),
+      ticket(svc != nullptr ? svc->turn_tickets.fetch_add(1) : 0), queued_at(mono()) {
     path = req.path;
     while (!path.empty() && path.back() == '/') path.pop_back();
+}
+
+void Exchange::bind_model(Service& target, std::shared_ptr<ModelLease> held) {
+    svc = &target;
+    lease = std::move(held);
+    ticket = target.turn_tickets.fetch_add(1);
+}
+
+void Exchange::bind_model(std::shared_ptr<Service> target, std::shared_ptr<ModelLease> held) {
+    if (target == nullptr) return;
+    model = std::move(target);
+    bind_model(*model, std::move(held));
+}
+
+const ServiceOptions& Exchange::opts() const {
+    return svc != nullptr ? svc->opt : server.site();
 }
 
 Exchange::~Exchange() {
@@ -181,18 +200,18 @@ std::optional<std::string> Exchange::param(const char* name) const {
 
 void Exchange::note(const json& values) {
     if (record == nullptr) return;
-    std::lock_guard<std::mutex> lk(svc.status_mu);
+    std::lock_guard<std::mutex> lk(svc->status_mu);
     for (auto it = values.begin(); it != values.end(); ++it) (*record)[it.key()] = it.value();
 }
 
 void Exchange::cors() {
-    if (svc.opt.cors_origins.empty() || !starts_with(path, "/v1/")) return;
+    if (opts().cors_origins.empty() || !starts_with(path, "/v1/")) return;
     const std::string origin(rstrip_chars(header("Origin"), "/"));
     std::string allow;
-    if (std::find(svc.opt.cors_origins.begin(), svc.opt.cors_origins.end(), "*") != svc.opt.cors_origins.end()) {
+    if (std::find(opts().cors_origins.begin(), opts().cors_origins.end(), "*") != opts().cors_origins.end()) {
         allow = "*";
-    } else if (!origin.empty() && std::find(svc.opt.cors_origins.begin(), svc.opt.cors_origins.end(), origin) !=
-                                      svc.opt.cors_origins.end()) {
+    } else if (!origin.empty() && std::find(opts().cors_origins.begin(), opts().cors_origins.end(), origin) !=
+                                      opts().cors_origins.end()) {
         allow = origin;
         res.set_header("Vary", "Origin");
     } else {
@@ -208,7 +227,7 @@ void Exchange::cors() {
 
 void Exchange::reply(int code, const json& obj, const json& headers, std::optional<int> retry_after) {
     if (record != nullptr) {
-        std::lock_guard<std::mutex> lk(svc.status_mu);
+        std::lock_guard<std::mutex> lk(svc->status_mu);
         (*record)["http_status"] = code;
         const std::string raw = py_dumps(obj, false, false, 2);
         (*record)["response"] = head_chars(raw, kRecordMax);
@@ -230,7 +249,7 @@ void Exchange::raw(int code, std::string body, const char* type, const char* cac
 }
 
 bool Exchange::authorized() {
-    if (!truthy(svc.opt.api_key) || key_matches(given_key(req), svc.opt.api_key)) return true;
+    if (!truthy(opts().api_key) || key_matches(given_key(req), opts().api_key)) return true;
     reply(401, error_json("missing or wrong API key", "authentication_error"));
     return false;
 }
@@ -240,16 +259,16 @@ bool Exchange::foreign_origin() {
     if (origin.empty()) return false;
     const size_t sep = origin.find("://");
     const std::string rest = sep == std::string::npos ? origin : origin.substr(sep + 3);
-    return rest != header("Host") && std::find(svc.opt.trusted_origins.begin(), svc.opt.trusted_origins.end(),
-                                               origin) == svc.opt.trusted_origins.end();
+    return rest != header("Host") && std::find(opts().trusted_origins.begin(), opts().trusted_origins.end(),
+                                               origin) == opts().trusted_origins.end();
 }
 
 bool Exchange::foreign_page(bool json_body) {
     const std::string origin = header("Origin");
-    if (truthy(svc.opt.api_key) || origin.empty()) return false;
-    std::vector<std::string> origins = svc.opt.trusted_origins;
-    origins.insert(origins.end(), svc.opt.cors_origins.begin(), svc.opt.cors_origins.end());
-    if (!origin_allowed(origin, header("Host"), svc.opt.host_names, origins)) {
+    if (truthy(opts().api_key) || origin.empty()) return false;
+    std::vector<std::string> origins = opts().trusted_origins;
+    origins.insert(origins.end(), opts().cors_origins.begin(), opts().cors_origins.end());
+    if (!origin_allowed(origin, header("Host"), opts().host_names, origins)) {
         log_line("refused an API request from the web page " + py_repr_value(json(origin)) +
                  " (no API key; add its "
                  "host to \"allowed_hosts\" or its origin to \"cors_origins\" in the config)");
@@ -311,8 +330,8 @@ Cancel& Exchange::watch_client() {
     cancel->ticket = ticket;   // the request waits for the engine from when it came, not from when its prompt was read
     cancel->queued_at = queued_at;
     {
-        std::lock_guard<std::mutex> lk(svc.status_mu);
-        svc.active_cancels.insert(cancel.get());
+        std::lock_guard<std::mutex> lk(svc->status_mu);
+        svc->active_cancels.insert(cancel.get());
     }
     watch = std::make_shared<Watch>();
     Watch* w = watch.get();
@@ -321,7 +340,7 @@ Cancel& Exchange::watch_client() {
         while (!w->stop.wait(0.5) && !c->is_set()) {
             if (req.is_connection_closed()) {
                 note({{"outcome", "disconnected"}});
-                svc.note_client_disconnect(*c);
+                svc->note_client_disconnect(*c);
                 return;
             }
         }
@@ -332,14 +351,14 @@ Cancel& Exchange::watch_client() {
 void Exchange::finish() {
     if (finished) return;
     finished = true;
-    if (reserved) svc.release_inference();
+    if (reserved && svc != nullptr) svc->release_inference();
     watch.reset();
     if (cancel != nullptr) {
-        std::lock_guard<std::mutex> lk(svc.status_mu);
-        svc.active_cancels.erase(cancel.get());
+        std::lock_guard<std::mutex> lk(svc->status_mu);
+        svc->active_cancels.erase(cancel.get());
     }
     if (record != nullptr) {
-        std::lock_guard<std::mutex> lk(svc.status_mu);
+        std::lock_guard<std::mutex> lk(svc->status_mu);
         json& r = *record;
         r["wallclock_s"] = py_round(mono_s() - r["_clock"].get<double>(), 3);
         r["finished_at"] = now_s();
@@ -347,7 +366,14 @@ void Exchange::finish() {
                      : r.contains("outcome")  ? r["outcome"]
                                               : json("completed");
     }
-    svc.end_request();
+    if (svc != nullptr) svc->end_request();
+    // the routed server's hold on the model goes back last: the swap ends this model's engine only after this
+    // request is done with it, and `model` keeps its Service alive until the lease is back
+    if (lease != nullptr) {
+        std::shared_ptr<ModelLease> l = std::move(lease);
+        l->release();
+    }
+    model.reset();
 }
 
 void Exchange::capture(const std::string& api, const json& item) {
@@ -371,7 +397,7 @@ void Exchange::capture(const std::string& api, const json& item) {
         reasoning = jstr(d, "thinking");
         usage = jget(item, "usage");
     }
-    std::lock_guard<std::mutex> lk(svc.status_mu);
+    std::lock_guard<std::mutex> lk(svc->status_mu);
     json& r = *record;
     for (const auto& [name, value] :
          {std::pair<const char*, const std::string&>{"output", content}, {"reasoning", reasoning}}) {

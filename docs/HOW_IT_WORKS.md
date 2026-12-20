@@ -66,8 +66,8 @@ once. For each layer:
 4. The main GPU waits for the others' rows, adds them to its own and goes on with the next layer.
 
 The main GPU waits for the host and the other devices by spinning on flags in host memory: its graph never stops, so
-the hand-offs cost microseconds. It is also why nothing else may use that GPU: a display or another program makes the
-driver share it in time slices, and a spin that loses its slice stalls the pass.
+the hand-offs cost microseconds. A display or another program on that GPU takes its share of the GPU's time, and
+generation slows by about that share.
 
 A tier after the first gets only these short shares, and a driver may slow its card between them until its rows come
 late. A card's `clocks` lock a tier's clocks while the engine generates, `--clocks-hold` and `--clocks-lead` time
@@ -159,7 +159,13 @@ The 12 attention layers keep keys and values for every token: in 8 bits (`--kv i
 keys and 4-bit values (`k8v4`, 2.4 GiB) or 4 bits (`q4_0`, 1.7 GiB). The 4-bit formats rotate each head's values
 (Walsh-Hadamard) before rounding them, and the attention kernels read every format as stored. With `--kv-grow` the
 K/V takes VRAM only for the tokens the requests reach: the expert cache holds the rest and gives slots back as a
-conversation grows. The DeltaNet layers' states have one size at any length.
+conversation grows. Under Windows it gives slots back to other programs as well: each program sees the card's whole
+VRAM, and once together they need more, Windows moves memory out to system RAM, where the GPU reads it at the link's
+speed. Before each request, between a prompt's runs and before each verify window, the engine reads Windows' budget for
+it on the main GPU (DXGI's `QueryVideoMemoryInfo`); while its use passes the budget, the cache frees slots by the
+difference and 1 GiB more. Once the budget has had 2 GiB to spare for 2 s, 10 s after that, it maps slots again up to
+1 GiB under the budget, and the rest once the budget has been back at its highest for 30 s, filled with the experts
+the conversation used most. The DeltaNet layers' states have one size at any length.
 
 The configs allow 262,144 tokens, the context the model was trained for; YaRN (`--rope-scaling yarn`) extends it.
 

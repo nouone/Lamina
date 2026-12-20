@@ -14,6 +14,7 @@
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/core/verify.hpp"
+#include "lamina/platform/vram_budget.hpp"
 #include "lamina/program/head_sampler.hpp"
 #include "lamina/program/prompt_plan.hpp"
 #include "lamina/program/serve_io.hpp"
@@ -120,6 +121,11 @@ private:
     void lead_tick(double all);   ///< `all`: the share of the part read
     TierCounters tier_counters();
     bool enc_unlend(std::string& why);
+    /// Windows' VRAM budget for the main GPU, before a request and each verify window: the elastic K/V's slots give
+    /// VRAM back while it is short and take it back once it has room (KvGrow::give_vram, VramPolicy).  `settle`: the
+    /// card idle until now (VramBudget::read_settled); `may_take` false while a loan is out (a take's refill would
+    /// place experts the loan's slots get back).  False: a CUDA failure left the tier half-changed (`err` says it).
+    bool vram_check(std::string& err, bool settle = false, bool may_take = true);
 
     FlashEngine& eng;
     // what the loop reads of the start
@@ -137,6 +143,7 @@ private:
     lamina::core::ArenaExpertSource& arena_src = eng.arena_src;
     lamina::core::ExpertSource*& srcp = eng.srcp;
     lamina::core::MtpDrafter& mtp = eng.mtp;
+    lamina::core::DFlashDrafter& dflash = eng.dflash;
     lamina::kernels::cpu::ExpertPool& pool = *eng.pool;
     int64_t& n_vocab = eng.n_vocab;
     lamina::core::ExpertCache& xcache = eng.xcache;
@@ -153,9 +160,11 @@ private:
     std::vector<int32_t>& profile_rank = eng.profile_rank;
 
     // the session's, in the order the loop makes them
-    /// without the draft layer (said at its place in the start) the windows hold the last token alone, or prompt
-    /// lookup's drafts: the same tokens, a window each
-    bool use_mtp = false;
+    /// without a drafter (said at its place in the start) the windows hold the last token alone, or prompt lookup's
+    /// drafts: the same tokens, a window each
+    lamina::core::Drafter* drafter = nullptr;
+    bool use_mtp = false;      // the drafter is the MTP draft layer (its K/V the prompt cache's, the draft dump)
+    bool use_dflash = false;   // a DFlash2 block drafter (the trunk's rows from the batched prompt path)
     PromptPath pp;
     lamina::prefill::Prefill& prefill = pp.prefill;
     lamina::prefill::ExpertRunner& offload = pp.offload;
@@ -163,6 +172,9 @@ private:
     PromptBuffers& pbuf = pp.buf;
     DraftDump ddump;   // --dump-draft-data: every prompt position from the batched path, its final rows there
     KvGrow kvg;        // the elastic K/V (--kv-grow, kv_grow.hpp)
+    lamina::platform::VramBudget vram;          // Windows' report of the main GPU's budget (none elsewhere: vram_check)
+    lamina::platform::VramPolicy vram_policy;   // what to give and take back for it
+    bool vram_floor_said = false;               // the cache at its floor, said once until it takes VRAM back
     lamina::core::Verifier ver;
     /// #477 --expert-profile-save: the routing counted since the start (the verify windows' entries, and each
     /// prompt's as the tiers take it: kPromptUsage a layer), saved as a profile.  Off: nothing is counted or written.

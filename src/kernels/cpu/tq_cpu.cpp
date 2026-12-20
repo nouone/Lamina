@@ -12,6 +12,7 @@
 #include "swiglu.hpp"
 #include "tq_states.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -145,23 +146,25 @@ void tq_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const voi
 void tq_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                 float* const* ff, int r0, int r1) {
     const ActSet& s = unpack_all(act, n, nt);
-    thread_local std::vector<float> gbuf, ubuf;
-    const size_t nr = (size_t) r1;   // row r of token t at [t * r1 + r]
-    if (gbuf.size() < nr * kTqMaxTokens) {
-        gbuf.resize(nr * kTqMaxTokens);
-        ubuf.resize(nr * kTqMaxTokens);
-    }
+    const int kb = tq_kbits(ggml_type);
+    // a chunk of rows at a time, the gate dots into ff and the up dots beside them on the stack: nothing allocated
+    // (the pool's phases run it, which must not throw), each row's bits its own
+    constexpr int kChunk = 64;
+    float ub[kTqMaxTokens][kChunk];
     float* gp[kTqMaxTokens];
     float* up[kTqMaxTokens];
-    for (int t = 0; t < nt; ++t) {
-        gp[t] = gbuf.data() + (size_t) t * nr;
-        up[t] = ubuf.data() + (size_t) t * nr;
+    for (int c0 = r0; c0 < r1; c0 += kChunk) {
+        const int len = std::min(kChunk, r1 - c0);
+        for (int t = 0; t < nt; ++t) {
+            gp[t] = ff[t] + c0;
+            up[t] = ub[t];
+        }
+        const uint8_t* g = blob + (size_t) c0 * gu_row;
+        rows_on(kb, g, gu_row, n, s.act, nt, gp, 0, len);
+        rows_on(kb, g + up_off, gu_row, n, s.act, nt, up, 0, len);
+        for (int t = 0; t < nt; ++t)
+            for (int r = 0; r < len; ++r) gp[t][r] = swiglu(gp[t][r], ub[t][r]);
     }
-    const int kb = tq_kbits(ggml_type);
-    rows_on(kb, blob, gu_row, n, s.act, nt, gp, r0, r1);
-    rows_on(kb, blob + up_off, gu_row, n, s.act, nt, up, r0, r1);
-    for (int t = 0; t < nt; ++t)
-        for (int r = r0; r < r1; ++r) ff[t][r] = swiglu(gp[t][r], up[t][r]);
 }
 
 void tq_dequant_row(int ggml_type, const uint8_t* row, int n, float* out) {

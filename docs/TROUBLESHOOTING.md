@@ -152,6 +152,13 @@ projector) or the draft layer of another format: download the layer again with t
 2's DSpark, Hy4-flash's DFly2, Qwen3.8-Flash-Next's draft layer): the line names the model's own. Every model takes its
 drafter as `--drafter`, a config's `"drafter"`; `--mtp`, `--dspark` and `--dfly` are its earlier names.
 
+**"--drafter FILE is a drafter this engine does not run (...)".** The file is a drafter of a kind no model here
+runs (a DFlash drafter without DSpark's table or DFlash2's selector, EAGLE-3, another architecture's MTP head): the
+line names the model's own drafter.
+
+**"--drafter FILE is a DFlash2 block drafter, which this path does not run: ...".** A DFlash2 drafter (RadixArk's
+`dflash-*.gguf`) runs on Qwen4-35B-A3B alone; the line names the model's own drafter.
+
 **"this build has no kernels for its compute capability, ...".** The engine was built for other GPUs: a card added after
 the build, or a release's programs on a card other than the RTX 30, 40 and 50 series. Build again from the source
 (`build.bat`, `./build.sh`): the build is for this PC's GPUs. As the main GPU, such a card stops the start; as
@@ -215,10 +222,13 @@ what else uses that GPU.
 
 ## While it answers
 
-**Generation is far slower than expected, a few tokens a second.** Something else uses the main GPU: a display
-plugged into it, a browser or a game drawing on it, another CUDA program. The engine's GPU waits on the host by
-spinning, and a GPU shared in time slices stalls it. Plug the displays into another GPU (`-m` picks a GPU that drives
-no display as the main one) and check `nvidia-smi` for other processes on it.
+**Generation is far slower than expected, a few tokens a second.** Another program holds VRAM on the main GPU (a
+browser, a game, another CUDA program; `nvidia-smi` lists them), and under Windows the engine's memory no longer fits
+beside it: Windows moves part of it to system RAM, which the GPU reads at the link's speed. Flash-Next and Qwen4 give
+expert-cache VRAM back for it (`other programs need GPU N's VRAM` in the log) down to the cache's floor (`... at its
+floor`); past that, and on the other models, close that program or raise the card's `reserve=` by what it holds.
+A program that draws or computes there at full speed slows generation by its share of the GPU's time; plugging the
+displays into another GPU (`-m` picks one that drives no display as the main one) keeps the desktop off it.
 
 **It is slower than [COMPARISON.md](COMPARISON.md).** Those are the development PC's numbers: three GPUs holding most
 experts, a 3090's VRAM bandwidth, 8 cores and DDR5-5600 for the rest. Fewer or smaller GPUs leave more experts to the

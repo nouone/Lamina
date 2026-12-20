@@ -58,6 +58,8 @@ enum class DrafterKind {
     DSpark,       ///< Inkling 2's block drafter: a dflash GGUF with the Markov
                   ///< head's table, or the checkpoint's mtp.safetensors
     DFly2,        ///< Hy4-flash's DFly2: the tencent/Hy4-flash checkpoint's last shard (model.dfly_layers.*)
+    DFlash2,      ///< a DFlash2 block drafter: a dflash GGUF with the selector (selector_hidden.weight), which
+                  ///< Qwen4-35B-A3B's path runs (RadixArk's dflash-*.gguf)
 };
 
 /// `path`'s safetensors header, "" where it is no safetensors file (the header alone is read)
@@ -88,8 +90,8 @@ inline bool gguf_mtp_head(const GgufFile& f, const std::string& arch) {
     return any && !trunk;
 }
 
-/// `path`'s kind, from its contents: a GGUF's architecture (and a dflash file's Markov table, a qwen4exp file's MTP
-/// head), a safetensors header's tensor names, a folder's files
+/// `path`'s kind, from its contents: a GGUF's architecture (and a dflash file's Markov table or selector, a qwen4exp
+/// file's MTP head), a safetensors header's tensor names, a folder's files
 inline DrafterKind drafter_kind(const std::string& path) {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -108,6 +110,7 @@ inline DrafterKind drafter_kind(const std::string& path) {
         if (a == nullptr) return DrafterKind::Other;
         if (a->s == kDraftLayerArch || (a->s == "qwen4exp" && gguf_mtp_head(f, a->s))) return DrafterKind::DraftLayer;
         if (a->s == "dflash" && f.find("markov_w1.weight") != nullptr) return DrafterKind::DSpark;
+        if (a->s == "dflash" && f.find("selector_hidden.weight") != nullptr) return DrafterKind::DFlash2;
     } catch (const std::exception&) {}
     return DrafterKind::Other;
 }
@@ -118,20 +121,10 @@ inline const char* drafter_kind_name(DrafterKind k) {
         case DrafterKind::DraftLayer: return "Qwen3.8-Flash-Next's (or Qwen4-35B-A3B's) draft layer";
         case DrafterKind::DSpark: return "Inkling 2's block drafter (DSpark)";
         case DrafterKind::DFly2: return "Hy4-flash's drafter (DFly2)";
+        case DrafterKind::DFlash2: return "a DFlash2 block drafter";
         case DrafterKind::Missing: return "not there";
         default: return "no drafter this engine reads";
     }
-}
-
-/// A path's refusal of the file `flag` names, where it is not there or is another model's drafter: "" where it is of
-/// the kind `want`, or of no kind another path takes (the path's own loader says then what is wrong with it).
-/// `model`: the path's model; `its`: what its drafter is.
-inline std::string drafter_mismatch(const std::string& flag, const std::string& path, DrafterKind want,
-                                    const char* model, const char* its) {
-    const DrafterKind k = drafter_kind(path);
-    if (k == DrafterKind::Missing) return flag + " " + path + " is not there";
-    if (k == want || k == DrafterKind::Other) return {};
-    return flag + " " + path + " is " + drafter_kind_name(k) + ", another model's: " + model + "'s drafter is " + its;
 }
 
 /// A GGUF file that is a drafter rather than a model, and whether this engine reads it
@@ -146,8 +139,11 @@ struct GgufDrafter {
 /// dspark-).  A model's file, a split model's first shard among them, is none.
 inline GgufDrafter gguf_drafter(const std::string& path) {
     GgufDrafter d;
-    if (const DrafterKind k = drafter_kind(path); k == DrafterKind::DraftLayer || k == DrafterKind::DSpark) {
-        d.what = k == DrafterKind::DSpark ? "Inkling 2's DSpark" : "Qwen3.8-Flash-Next's draft layer";
+    if (const DrafterKind k = drafter_kind(path);
+        k == DrafterKind::DraftLayer || k == DrafterKind::DSpark || k == DrafterKind::DFlash2) {
+        d.what = k == DrafterKind::DSpark    ? "Inkling 2's DSpark"
+                 : k == DrafterKind::DFlash2 ? "DFlash2, Qwen4-35B-A3B's block drafter"
+                                             : "Qwen3.8-Flash-Next's draft layer";
         if (k == DrafterKind::DraftLayer) {   // or a qwen4exp model's MTP head (Qwen4-35B-A3B's)
             try {
                 const GgufFile f(path);
@@ -166,7 +162,7 @@ inline GgufDrafter gguf_drafter(const std::string& path) {
         if (arch == "eagle3" || arch == "eagle") {
             d.what = "EAGLE-3, architecture " + arch;
         } else if (arch == "dflash") {
-            d.what = "DFlash, architecture dflash without DSpark's table";
+            d.what = "DFlash, architecture dflash without DSpark's table or DFlash2's selector";
         } else if (arch.ends_with("_dfly") || arch.ends_with("-dfly")) {
             d.what = "DFly, architecture " + arch;
         } else if (arch.ends_with("_mtp") || arch.ends_with("-mtp")) {
@@ -185,6 +181,30 @@ inline GgufDrafter gguf_drafter(const std::string& path) {
         }
     } catch (const std::exception&) {}
     return d;
+}
+
+/// A path's refusal of the file `flag` names, where it is not there, another model's drafter, or a drafter of a kind no
+/// path runs (DFlash without DSpark's table or DFlash2's selector, EAGLE-3, another architecture's MTP head): "" where
+/// it is of one of the kinds `want`, or no drafter (the path's own loader says then what is wrong with it).  `model`:
+/// the path's model; `its`: what its drafter is.
+inline std::string drafter_mismatch(const std::string& flag, const std::string& path,
+                                    const std::vector<DrafterKind>& want, const char* model, const char* its) {
+    const DrafterKind k = drafter_kind(path);
+    if (k == DrafterKind::Missing) return flag + " " + path + " is not there";
+    if (std::find(want.begin(), want.end(), k) != want.end()) return {};
+    if (k == DrafterKind::Other) {
+        const GgufDrafter d = gguf_drafter(path);
+        if (d.what.empty()) return {};
+        return flag + " " + path + " is a drafter this engine does not run (" + d.what + "): " + model +
+               "'s drafter is " + its;
+    }
+    return flag + " " + path + " is " + drafter_kind_name(k) +
+           (k == DrafterKind::DFlash2 ? ", which this path does not run: " : ", another model's: ") + model +
+           "'s drafter is " + its;
+}
+inline std::string drafter_mismatch(const std::string& flag, const std::string& path, DrafterKind want,
+                                    const char* model, const char* its) {
+    return drafter_mismatch(flag, path, std::vector<DrafterKind>{want}, model, its);
 }
 
 }   // namespace lamina

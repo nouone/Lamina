@@ -10,8 +10,6 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <type_traits>
 
 namespace lamina::kernels {
@@ -39,10 +37,8 @@ __global__ void dequant_kernel(const uint8_t* __restrict__ blocks, int64_t row_b
 // ---- the wide kernels: a thread per 8 values ------------------------------------------------------------------------
 // dequant_kernel's thread writes its 32-value group's two-byte values one by one, 64 bytes from its neighbour's.  Here
 // a thread takes one piece of 8 and writes it in one 16-byte store, so a warp writes 512 consecutive bytes; the values
-// are the same.  Q8_0 always (a thread per block wrote 2-byte values 64 bytes apart: ~110 GB/s, a quarter of a prompt
-// projection's time); Q4_K, Q5_K, Q6_K and IQ4_XS on compute capability 8.6, where it was measured faster (an RTX
-// 3060's and an A4000's short prompts' first token 12-17% sooner); elsewhere as fast (an RTX 5070 Ti's IQ3_S prompt
-// the same either way); LAMINA_DEQUANT_WIDE=0 / =1 turns them off / on for every card.
+// are the same, and a launch 5-10 times sooner on an RTX 3090 and an RTX 5070 Ti (1,536 x 2,560 of any format: 0.011-
+// 0.020 ms against 0.10-0.11).  Every format where the output is 16-byte aligned; dequant_kernel otherwise.
 template <int TYPE>
 __global__ void dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, uint32_t rows,
                                     uint32_t groups_per_row, uint16_t* __restrict__ out) {
@@ -56,34 +52,6 @@ __global__ void dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t 
 #pragma unroll
     for (int k = 0; k < 8; ++k) put(h, k, v[k]);
     *(uint4*) (out + (int64_t) g * 32 + 8 * piece) = *(const uint4*) h;
-}
-// the formats with a wide kernel
-constexpr bool wide_type(int type) {
-    return type == GgmlType::Q8_0 || type == GgmlType::Q4_K || type == GgmlType::Q5_K || type == GgmlType::Q6_K ||
-           type == GgmlType::IQ4_XS;
-}
-bool dequant_wide_on() {
-    static const int env = [] {
-        const char* v = std::getenv("LAMINA_DEQUANT_WIDE");
-        return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1;
-    }();
-    if (env >= 0) return env != 0;
-    static int per_dev[kMaxDevices];   // 0 unknown, 1 no, 2 yes
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
-        (void) cudaGetLastError();
-        return false;
-    }
-    if (!per_dev[dev]) {
-        int major = 0, minor = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        per_dev[dev] = major == 8 && minor == 6 ? 2 : 1;
-    }
-    return per_dev[dev] == 2;
 }
 
 // f(std::integral_constant<int, type>) for the formats this file widens; false for another
@@ -116,18 +84,15 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     if ((reinterpret_cast<uintptr_t>(blocks) & 1) != 0) refuse("dequant: blocks at an odd address (GGUF's are even)");
     const int64_t row_bytes = cols / be * bb, gpr = cols / 32, total = rows * gpr;
     // the wide kernels: 16-byte stores (a row of 256-value blocks is whole stores), 32-bit indices
-    const bool wide = (reinterpret_cast<uintptr_t>(out) & 15) == 0 && 4 * total < (1ll << 31) &&
-                      (type == GgmlType::Q8_0 || dequant_wide_on());
+    const bool wide = (reinterpret_cast<uintptr_t>(out) & 15) == 0 && 4 * total < (1ll << 31);
     const uint8_t* p = (const uint8_t*) blocks;
     cudaStream_t st = (cudaStream_t) stream;
     with_type(type, [&](auto ty) {
         constexpr int TY = decltype(ty)::value;
-        if constexpr (wide_type(TY)) {
-            if (wide) {
-                dequant_wide_kernel<TY><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(
-                    p, row_bytes, row0, (uint32_t) rows, (uint32_t) gpr, out);
-                return;
-            }
+        if (wide) {
+            dequant_wide_kernel<TY><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(
+                p, row_bytes, row0, (uint32_t) rows, (uint32_t) gpr, out);
+            return;
         }
         dequant_kernel<TY><<<(unsigned) ((total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
     });

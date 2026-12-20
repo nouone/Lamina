@@ -7,8 +7,6 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 
 namespace lamina::kernels {
 namespace {
@@ -25,8 +23,12 @@ void check(const char* what) {
 constexpr int kHeadDim = 256, kGroups = kHeadDim / KV_Q8_GROUP;
 
 void validate(const QsaShapes& s, const char* what) {
-    if (s.head_dim != kHeadDim || s.n_head_kv <= 0 || s.page_size <= 0) {
+    if (s.head_dim != kHeadDim) {
         refuse("kv_q8: %s: head_dim %lld must be %d (the INT8 attention's)", what, (long long) s.head_dim, kHeadDim);
+    }
+    if (s.n_head_kv <= 0 || s.page_size <= 0) {
+        refuse("kv_q8: %s: %lld KV heads, pages of %lld cells: both positive", what, (long long) s.n_head_kv,
+               (long long) s.page_size);
     }
 }
 

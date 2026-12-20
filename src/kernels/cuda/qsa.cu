@@ -12,8 +12,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 
 namespace lamina::kernels {
 namespace {
@@ -80,7 +78,10 @@ void append(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const
 }   // namespace
 
 void kv_page_table(int32_t* page_table, int64_t pages, int64_t first, void* stream) {
-    if (page_table == nullptr || pages < 0 || pages > INT32_MAX || first < 0) fail("kv_page_table: no table");
+    if (page_table == nullptr) fail("kv_page_table: no table");
+    if (pages < 0 || pages > INT32_MAX || first < 0)
+        refuse("qsa: kv_page_table: %lld pages (0 to INT32_MAX), the first at %lld (not negative)", (long long) pages,
+               (long long) first);
     if (pages == 0) return;
     kv_page_table_kernel<<<grid_for(pages, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
         page_table, (int) pages, (int) std::min<int64_t>(first, pages));
@@ -108,7 +109,7 @@ void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s) {
     if (pos < 0) fail("qsa_step_fill: pos < 0");
     // ONE PLACE COMPUTES ALL FOUR, which is the whole reason the step state is a BUFFER rather than four separate
     // parameters: `n_kv`, `n_bid` and `width` are DERIVED from `pos`, so a caller filling them in itself could fill
-    // them inconsistently.  One H2D per token updates all of them and no entry point takes a per-token scalar.
+    // them inconsistently.  One copy of the record updates all of them and no entry point takes a per-token scalar.
     const int64_t n_kv = pos + 1;
     host_step[kStepPos] = (int32_t) pos;
     host_step[kStepNKv] = (int32_t) n_kv;

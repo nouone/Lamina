@@ -459,7 +459,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     const std::string p = lamina::architecture(gm.meta()) + ".";
     if (const lamina::MetaValue* v = gm.meta().get(p + "attention.layer_norm_rms_epsilon")) m.eps = (float) v->num();
     if (const lamina::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
-    if (const lamina::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
+    m.n_rot = (int) g.n_rot;   // (with its M-RoPE sections, checked by the geometry's reader)
     m.end_ids = gm.meta().end_ids();
     m.chat = gm.meta().chat_tokens();
     m.special_ids = gm.meta().special_ids();

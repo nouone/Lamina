@@ -82,6 +82,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 using lamina::program::serve_print;
@@ -383,6 +384,25 @@ int FlashEngine::read_model() {
             std::fprintf(stderr, "lamina: %s\n", e.c_str());
             return 1;
         }
+    }
+    // the drafter named: not there, another model's or of a kind no path runs, said before the weights load;
+    // Qwen4-35B-A3B's DFlash2 block drafter in the draft layer's place
+    if (!rv.mtp.empty()) {
+        const int shape = lamina::core::compiled_shape(g);   // (one of them: flash_file_problem refuses another)
+        const bool flash_next = shape == lamina::core::kShapeFlashNext;
+        using K = lamina::DrafterKind;
+        if (const std::string e = lamina::drafter_mismatch(
+                o.mtp_flag, rv.mtp,
+                flash_next ? std::vector<K>{K::DraftLayer} : std::vector<K>{K::DraftLayer, K::DFlash2},
+                lamina::core::kShapeTitles[shape],
+                flash_next ? (std::string("its draft layer, ") + kDraftLayerFile).c_str()
+                           : "its MTP block, in the model's file or an mtp-*.gguf of its own, or a DFlash2 block "
+                             "drafter");
+            !e.empty()) {
+            std::fprintf(stderr, "lamina: %s\n", e.c_str());
+            return 1;
+        }
+        if (lamina::drafter_kind(rv.mtp) == K::DFlash2) rv.dflash = std::exchange(rv.mtp, std::string());
     }
     // --serve without a --max-context serves the model's trained context (Qwen4-35B-A3B's 1,048,576; Flash-Next's
     // 262,144, as the option's default) as far as the QSA selection takes cells; KvGrow fits it to the main GPU, and
@@ -812,36 +832,29 @@ int FlashEngine::place_experts() {
     return 0;
 }
 
-// the MTP draft layer
+// the drafter: the MTP draft layer or a DFlash2 block drafter
 int FlashEngine::load_drafter() {
-    // The MTP draft layer, loaded before the VRAM expert tier is sized from what is left: the one named, else the model
-    // file's own MTP block (Qwen4-35B-A3B's; not with --no-mtp)
-    const int shape = lamina::core::compiled_shape(g);   // (one of them: read_model refuses another)
-    const bool flash_next = shape == lamina::core::kShapeFlashNext;
+    // The drafter, loaded before the VRAM expert tier is sized from what is left: the one named (its kind checked by
+    // read_model), else the model file's own MTP block (Qwen4-35B-A3B's; not with --no-mtp)
+    const bool flash_next = lamina::core::compiled_shape(g) == lamina::core::kShapeFlashNext;
+    if (!rv.dflash.empty()) {
+        if (!dflash.load(rv.dflash, g, o.spec, o.max_window(), err)) {
+            std::fprintf(stderr, "lamina: %s\n", err.c_str());
+            return 1;
+        }
+        dflash.set_prompt(o.tokens.data(), 0, (int64_t) o.tokens.size());
+        return 0;
+    }
     if (rv.file_mtp(o) && g.n_mtp_layers > 0) {
         rv.mtp = native_shards[0];
         std::fprintf(stderr, "lamina: the model file's MTP block (blk.%lld) drafts\n", (long long) g.n_layers);
     }
     if (!rv.mtp.empty()) {
-        if (o.spec < 2) {
-            std::fprintf(stderr, "lamina: %s is ignored without --spec T (T >= 2)\n", o.mtp_flag.c_str());
-            rv.mtp.clear();
-        }
-        // a file that is not there, or another model's drafter: said as that
-        if (!rv.mtp.empty())
-            if (const std::string e = lamina::drafter_mismatch(
-                    o.mtp_flag, rv.mtp, lamina::DrafterKind::DraftLayer, lamina::core::kShapeTitles[shape],
-                    flash_next ? (std::string("its draft layer, ") + kDraftLayerFile).c_str()
-                               : "its MTP block, in the model's file or an mtp-*.gguf of its own");
-                !e.empty()) {
-                std::fprintf(stderr, "lamina: %s\n", e.c_str());
-                return 1;
-            }
-        if (!rv.mtp.empty() && !mtp.load(rv.mtp, g, ss, o.max_window(), err, o.mtp_window)) {
+        if (!mtp.load(rv.mtp, g, ss, o.max_window(), err, o.mtp_window)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
         }
-        if (!rv.mtp.empty()) mtp.set_prompt(0, (int64_t) o.tokens.size());
+        mtp.set_prompt(o.tokens.data(), 0, (int64_t) o.tokens.size());
     } else if (o.serve && !flash_next) {
         std::fprintf(stderr, "lamina: WARNING: no drafter (--no-mtp): every verify window holds one token, or prompt "
                              "lookup's drafts (--spec-lookup), and generation is slower\n");
@@ -1036,7 +1049,8 @@ int FlashEngine::make_host() {
             auto sh = std::make_unique<lamina::core::SplitHead>();
             std::string e2;
             const bool ok =
-                (rv.mtp.empty() || mtp.bind_head(&native_head, e2)) && (rv.mtp.empty() || mtp.has_draft_head()) &&
+                rv.dflash.empty() && (rv.mtp.empty() || mtp.bind_head(&native_head, e2)) &&
+                (rv.mtp.empty() || mtp.has_draft_head()) &&
                 sh->init(rv.second_gpu, native_head, rv.main_gpu, g.n_embd, n_vocab, split, o.max_window(), e2) &&
                 native_head.keep_rows(split, e2);
             if (ok) {
@@ -1047,7 +1061,9 @@ int FlashEngine::make_host() {
                 split_head = std::move(sh);
             } else {
                 std::fprintf(stderr, "lamina: the head stays on the main GPU: %s\n",
-                             e2.empty() ? "the draft layer has no draft head of its own" : e2.c_str());
+                             !e2.empty()          ? e2.c_str()
+                             : !rv.dflash.empty() ? "the DFlash2 drafter scores every token with it"
+                                                  : "the draft layer has no draft head of its own");
             }
         }
     }
@@ -2085,7 +2101,7 @@ PromptPath::Inputs FlashEngine::prompt_inputs() {
 // the verifier over the main GPU's expert cache (its residency and hits, the split head) and the draft layer bound to
 // its rows, for the serve loop and the one-shot run alike
 
-bool FlashEngine::make_verifier(lamina::core::Verifier& ver, bool use_mtp) {
+bool FlashEngine::make_verifier(lamina::core::Verifier& ver) {
     lamina::core::VerifyHits vh;
     vh.res = host_res.data();
     vh.cache_base = thits.cache_base;
@@ -2112,7 +2128,11 @@ bool FlashEngine::make_verifier(lamina::core::Verifier& ver, bool use_mtp) {
         split_head->set_source(on ? ver.head_mixed() : nullptr);
         ver.set_head_peer(on);
     }
-    return !use_mtp || mtp.bind(wt, native_embed, &native_head, ver.final_R_all(), err);
+    if (!rv.dflash.empty()) {   // the trunk's rows it reads, written by every window
+        if (!dflash.bind(native_embed, native_head, err)) return false;
+        ver.set_taps(dflash.tap_layers(), dflash.tap_rows());
+    }
+    return rv.mtp.empty() || mtp.bind(wt, native_embed, &native_head, ver.final_R_all(), err);
 }
 
 int FlashEngine::pcie_share() const {

@@ -65,8 +65,14 @@ struct SamplerParams {
 // recent tokens that row's pick follows, with any unused slots set to -1; only the last `p.penalty_last_n` of
 // each row are counted, and ids outside [0, n_vocab) are ignored.  Pass nullptr and 0 when no penalties apply.
 // A verify window's rows need DIFFERENT histories: row t follows the window's drafts 1..t (`penalty_rows`).
+//
+// `scratch`: device memory of sample_tokens_scratch_bytes(n_tokens, n_vocab) the caller owns, for the sampled path's
+// split top_k (launches on one stream reuse it in order; capturable); null, or 0 bytes, runs the one-block kernel.
 void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
-                   const SamplerParams& p, int* out, void* stream);
+                   const SamplerParams& p, int* out, void* stream, void* scratch = nullptr);
+/// The bytes of sample_tokens' scratch for `n_tokens` rows of `n_vocab` ids (a row's at n_tokens = 1 times its index
+/// apart); 0 where the split does not apply (a vocabulary past what its merge holds)
+size_t sample_tokens_scratch_bytes(int n_tokens, int n_vocab);
 
 // flags[t] = 1 where row t of `logits` (n floats a row) holds a NaN or an infinity, else 0.  Device pointers; the
 // launch zeroes the flags first.

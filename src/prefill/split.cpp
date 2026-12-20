@@ -137,6 +137,9 @@ struct PromptSplit::Impl::St final : public SplitOut {
     core::QsaState draft2;
     core::MtpPromptKv dkv2;
     uint8_t *w_base = nullptr, *draft_base = nullptr;
+    // the DFlash2 drafter's rows its layers write (Prefill::taps): the main GPU's window, laid out as the main GPU's
+    // rows, in this stage's region (rows null: none of the drafter's layers here, or no drafter)
+    core::DFlashPromptTaps taps2;
     // its stage stream and copy stream; the main GPU's stream for the copies to and from its session
     core::Stream s2, cp2, back;
     std::vector<core::Event> ev_in;   // its GPU: a piece of the residual is in the stage's buffers
@@ -301,7 +304,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
         const lamina::kernels::QsaShapes& s = im->shapes;
         const core::ModelGeometry& g = *im->geo;
         const uint64_t row = (uint64_t) s.idx_dim * 4;
-        const int64_t r0 = c0 / s.idx_block, r1 = c1 / s.idx_block + 1;   // the open block's row too
+        const int64_t r0 = c0 / s.idx_block, r1 = c1 / s.idx_block;   // the blocks the run completes
         for (size_t i = 0; i < qsa2.size(); ++i) {
             const auto a2 = core::qsa_kv_arrays(qsa2[i], g), am = core::qsa_kv_arrays(main_qsa(i), g);
             for (size_t k = 0; k < a2.size(); ++k)
@@ -315,7 +318,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
         }
     }
 
-    /// The fixed-size state of the layers here: the GDN states and the indexers' tails, spare keys and block positions.
+    /// The fixed-size state of the layers here: the GDN states and the indexers' tails and open blocks' keys.
     void state_runs(bool back_to_main, std::vector<Run>& runs) const {
         const lamina::kernels::QsaShapes& s = im->shapes;
         const core::ModelGeometry& g = *im->geo;
@@ -343,10 +346,39 @@ struct PromptSplit::Impl::St final : public SplitOut {
                                             core::qsa_draft_kv_format());
     }
 
+    /// The DFlash2 drafter's rows of the main GPU's prompt path (Prefill::taps) where a layer of it is here: their
+    /// window, whose columns of its layers this stage writes (0: none here, or no drafter).
+    uint64_t taps_bytes() const {
+        const core::DFlashPromptTaps* tp = im->p1->taps;
+        if (tp == nullptr) return 0;
+        for (const int64_t l : tp->layers)
+            if (l >= at && l < end) return (uint64_t) tp->cap * tp->layers.size() * (uint64_t) im->geo->n_embd * 2;
+        return 0;
+    }
+
+    /// The rows its layers wrote at positions [c0, c1) of the drafter's window, back to the main GPU's: a run a
+    /// position (its columns), runs that meet merged (one for the range where every tap's layer is here).
+    void tap_runs(int64_t c0, int64_t c1, std::vector<Run>& runs) const {
+        const core::DFlashPromptTaps& tm = *im->p1->taps;
+        const int64_t lo = std::max(c0, tm.first), hi = std::min(c1, tm.first + tm.cap);
+        const uint64_t row = (uint64_t) im->geo->n_embd * 2, nt = tm.layers.size();
+        for (int64_t q = lo; q < hi; ++q)
+            for (uint64_t k = 0; k < nt; ++k) {
+                if (tm.layers[k] < at || tm.layers[k] >= end) continue;
+                const uint64_t o = ((uint64_t) (q - tm.first) * nt + k) * row;
+                const uint8_t* s = (const uint8_t*) taps2.rows + o;
+                uint8_t* d = (uint8_t*) tm.rows + o;
+                Run* b = runs.empty() ? nullptr : &runs.back();
+                if (b != nullptr && b->src + b->bytes == s && b->dst + b->bytes == d) b->bytes += row;
+                else runs.push_back({s, d, row});
+            }
+    }
+
     uint64_t bytes_for(int64_t chunk, int64_t cells) const {
         uint64_t n = up(p.bytes_for(chunk)) + up(wbytes);
         n += (uint64_t) qsa2.size() * up(core::qsa_state_prompt_bytes(*im->geo, cells, 0, true, core::qsa_kv_format()));
         n += up((uint64_t) gdn_count * core::gdn_state_floats(*im->geo) * 4);
+        n += up(taps_bytes());
         if (last && im->mtp != nullptr) n += up(draft_bytes(chunk, cells));
         return n;
     }
@@ -420,6 +452,10 @@ struct PromptSplit::Impl::St final : public SplitOut {
         }
         dkv2.kv = &draft2;
         dkv2.first_cell = im->first_cell;
+        if (taps2.rows != nullptr) {   // the window the drafter set for this prompt
+            taps2.first = im->p1->taps->first;
+            taps2.cap = im->p1->taps->cap;
+        }
         p.set_in_events(ev_in.data(), n);
         p.set_run_end(j.run_end);
         run_p0 = j.p0;
@@ -439,13 +475,14 @@ struct PromptSplit::Impl::St final : public SplitOut {
             return false;
         }
         for (const auto& [pos, host] : at_end)
-            if (!core::session_ckpt_save_layers(ss2, g, pos, host, s2, at, end, at)) {
+            if (!core::session_ckpt_save_layers(ss2, g, host, s2, at, end, at)) {
                 e = "prompt split: a stage's part of a checkpoint";
                 return false;
             }
-        // the chunk's cells to the main GPU's session
+        // the chunk's cells to the main GPU's session, and its rows of the DFlash2 drafter's window
         std::vector<Run> runs;
         qsa_runs(j.p0, j.p0 + j.T, true, runs);
+        if (taps2.rows != nullptr) tap_runs(j.p0, j.p0 + j.T, runs);
         if (drafts) {
             const core::QsaState& dm = im->mtp->kv_state();
             const auto a2 = core::qsa_kv_arrays(draft2, g), am = core::qsa_kv_arrays(dm, g);
@@ -469,7 +506,7 @@ struct PromptSplit::Impl::St final : public SplitOut {
                         break;
                     }
             }
-            if (host != nullptr && !core::session_ckpt_save_layers(ss2, g, pos, host, s2, at, end, at)) {
+            if (host != nullptr && !core::session_ckpt_save_layers(ss2, g, host, s2, at, end, at)) {
                 e = "prompt split: a stage's part of the checkpoint";
                 return false;
             }
@@ -859,6 +896,11 @@ bool PromptSplit::begin(const std::vector<Region>& regions, int64_t chunk, int64
             }
             t.ss2.gdn_state = (float*) p;
             p += up((uint64_t) t.gdn_count * core::gdn_state_floats(*m.geo) * 4);
+            const uint64_t tb = t.taps_bytes();
+            t.taps2.rows = tb > 0 ? (uint16_t*) p : nullptr;
+            if (tb > 0) t.taps2.layers = m.p1->taps->layers;
+            t.p.taps = tb > 0 ? &t.taps2 : nullptr;
+            p += up(tb);
             t.draft_base = p;
         }
     }

@@ -561,6 +561,7 @@ private:
     bool ple_block();
     bool sub_chunk(int64_t t0);
     bool hc_read(int half, int64_t t0);
+    void tap_rows(int64_t t0, int64_t P);
     bool gdn_mixer(int64_t t0);
     bool qsa_mixer(int64_t t0);
     bool router(int64_t t0);
@@ -579,7 +580,7 @@ private:
     void new_layer();
     void pace();
     void mark(int section);
-    void mark_copy(int64_t pos, void* host, int64_t l, int what);
+    void mark_copy(void* host, int64_t l, int what);
     void by_marks(int64_t at, int64_t P, int64_t l, int what, const std::function<void(int64_t, int64_t)>& step);
     void ple_start(int64_t c, int buf);
 
@@ -943,6 +944,7 @@ bool Prefill::ChunkRun::sub_chunk(int64_t t0) {
         mark(half == 0 ? kPsHcRead : kPsHcFfn);
         if (!hc_read(half, t0)) return false;
         if (half == 1) break;
+        if (pf.taps != nullptr) tap_rows(t0, P);
 
         if (!(L.qsa ? qsa_mixer(t0) : gdn_mixer(t0))) return false;
         // ---- the hyper-connection write of the mixer half, with the FFN half's norm
@@ -964,6 +966,17 @@ bool Prefill::ChunkRun::sub_chunk(int64_t t0) {
         }
     }
     return router(t0);
+}
+
+// ---- the DFlash2 drafter's rows (Prefill::taps): the sub-chunk's mixer input at the positions it names
+void Prefill::ChunkRun::tap_rows(int64_t t0, int64_t P) {
+    const core::DFlashPromptTaps& tp = *pf.taps;
+    const int k = tp.tap_of(L.layer);
+    const int64_t lo = std::max(p0 + t0, tp.first), hi = std::min(p0 + t0 + P, tp.first + tp.cap);
+    if (k < 0 || lo >= hi) return;
+    const int64_t nt = (int64_t) tp.layers.size();
+    cudaMemcpy2DAsync(tp.rows + ((lo - tp.first) * nt + k) * N, (size_t) (nt * N) * 2, b.mixed_h + (lo - p0) * N,
+                      (size_t) N * 2, (size_t) N * 2, (size_t) (hi - lo), cudaMemcpyDeviceToDevice, m.cs);
 }
 
 // ---- the hyper-connection read of a half (the FFN half's norm came with the mixer's write)
@@ -1042,15 +1055,15 @@ bool Prefill::ChunkRun::qsa_mixer(int64_t t0) {
     rope(b.q, P, NH, HD, NH * HD, pp, lamina::kernels::rope_scaling(), m.cs);
     rms_rows(b.q_idx, (const float*) wiqn->data, P * IQ, ID, ID, EPS, m.cs);
     rope(b.q_idx, P, IQ, ID, IQ * ID, pp, lamina::kernels::rope_scaling(), m.cs);
-    // the indexer appends of the sub-chunk; then scores + selection for many queries at once: a query reads completed
-    // blocks (final once completed) and `dead` for its own tail block
+    // the indexer appends of the sub-chunk (its cells consecutive: a run); then scores + selection for many queries at
+    // once: a query reads completed blocks (final once completed) and `dead` for its own tail block
     const lamina::kernels::QsaIndexerBuffers ib = core::qsa_indexer_buffers(st);
     mark(kPsQsaIndexer);
     try {   // (set_marks: in pieces, the layer's state copied out at each mark)
         by_marks(pp, P, l, mark_what, [&](int64_t a, int64_t z) {
-            lamina::kernels::native_qsa_indexer_append_multi(
-                b.idx_raw + a * ID, steps + a * SC + lamina::kernels::kStepPos, (int) SC, (int) (z - a), 0,
-                (const float*) wikn->data, EPS, ib, s, st.max_cells, lamina::kernels::rope_scaling(), m.cs);
+            lamina::kernels::native_qsa_indexer_append_run(b.idx_raw + a * ID, (int32_t) (pp + a), (int) (z - a),
+                                                           (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                           lamina::kernels::rope_scaling(), m.cs);
         });
     } catch (const std::exception& e) {
         err = std::string("prefill indexer: ") + e.what();
@@ -1319,7 +1332,7 @@ void Prefill::ChunkRun::checkpoint(int64_t l) {
     if (m.ck_host != nullptr && c0 + T >= n && pos0 + n == m.ck_pos) {
         cudaEventRecord(m.ck_ev, m.cs);
         cudaStreamWaitEvent(m.ck_s, m.ck_ev, 0);
-        if (!core::session_ckpt_queue_layers(ss, g, m.ck_pos, m.ck_host, m.ck_s, l, l + 1, L0)) m.ck_failed = true;
+        if (!core::session_ckpt_queue_layers(ss, g, m.ck_host, m.ck_s, l, l + 1, L0)) m.ck_failed = true;
     }
 }
 
@@ -1496,11 +1509,11 @@ void Prefill::ChunkRun::mark(int section) {
 // the next of the device buffers, which goes out to the host on the copy stream: the state changes on right after,
 // and nothing waits for the host's copy but that buffer's next use.  (This stream waiting for each copy to the host
 // held a video's first read back 0.15 s.)
-void Prefill::ChunkRun::mark_copy(int64_t pos, void* host, int64_t l, int what) {
+void Prefill::ChunkRun::mark_copy(void* host, int64_t l, int what) {
     const int slot = m.mk_next++ % kMarkSlots;
     if (m.mk_used[slot]) cudaStreamWaitEvent(m.cs, m.mk_free[slot], 0);
     uint8_t* const stage = m.mk_ring.as<uint8_t>() + (size_t) slot * m.mk_slot;
-    const std::vector<core::CkptPart> parts = core::session_ckpt_parts(ss, g, pos, l, l + 1, L0, what);
+    const std::vector<core::CkptPart> parts = core::session_ckpt_parts(ss, g, l, l + 1, L0, what);
     uint64_t at = 0;
     for (const core::CkptPart& p : parts) {
         cudaMemcpyAsync(stage + at, p.dev, (size_t) p.bytes, cudaMemcpyDeviceToDevice, m.cs);
@@ -1528,7 +1541,7 @@ void Prefill::ChunkRun::by_marks(int64_t at, int64_t P, int64_t l, int what,
         const int64_t r = pos - at;
         if (r < 0 || r >= P) continue;
         if (r > from) step(from, r);
-        mark_copy(pos, host, l, what);
+        mark_copy(host, l, what);
         from = r;
     }
     if (P > from) step(from, P);

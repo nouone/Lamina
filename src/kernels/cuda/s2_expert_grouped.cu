@@ -27,8 +27,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace lamina::kernels {
 namespace {
@@ -170,6 +170,28 @@ GroupedScratch grouped_scratch(int64_t n_hits, int64_t n_ff) {
 }
 
 }   // namespace
+
+void q2_blob(const uint8_t* gu, const uint8_t* dn, uint8_t* blob) {
+    using cpu::BB;
+    uint8_t* codes = blob + cpu::O_GU_CODES;
+    uint8_t* scales = blob + O_GU_SCALES;
+    for (int r = 0; r < 2 * FF; ++r) {
+        const uint8_t* row = gu + (size_t) ((r & 1) ? FF + r / 2 : r / 2) * SC_GU * BB;
+        for (int b = 0; b < SC_GU; ++b, codes += BB - 2, scales += 2) {
+            std::memcpy(codes, row + b * BB + 2, BB - 2);
+            std::memcpy(scales, row + b * BB, 2);
+        }
+    }
+    codes = blob + O_D_CODES;
+    scales = blob + O_D_SCALES;
+    for (int r = 0; r < H; ++r) {
+        const uint8_t* row = dn + (size_t) r * SC_D * BB;
+        for (int b = 0; b < SC_D; ++b, codes += BB - 2, scales += 2) {
+            std::memcpy(codes, row + b * BB + 2, BB - 2);
+            std::memcpy(scales, row + b * BB, 2);
+        }
+    }
+}
 
 uint64_t moe_hit_grouped_scratch_bytes(int64_t n_hits, int64_t n_ff) {
     if (n_hits <= 0) return 0;
@@ -389,7 +411,7 @@ void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t*
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,
                         int32_t* ent_tok, void* stream) {
     if (n < 1 || n > kResidentEntries) {
-        refuse("moe_group_resident: n must be 1..128");
+        refuse("moe_group_resident: n must be 1..%d", kResidentEntries);
     }
     group_resident_kernel<<<1, kResidentEntries, 0, (cudaStream_t) stream>>>(
         ids, n, k_per_tok, base, (long long) blob, grp_ptr, grp_start, counts, ent_dst, ent_tok);

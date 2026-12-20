@@ -55,6 +55,7 @@ using namespace lamina::kernels;
 namespace {
 
 constexpr float EPS = lamina::core::kRmsEps;
+static_assert(kTierListHeader == kListedHeader, "fetch_listed_rows reads the GPU tiers' list (GpuPlanSink::gpu2_list)");
 using Clock = std::chrono::steady_clock;
 enum : int {                // (prvalues: a duration's constructor binds them, as it did the literals)
     kLayerQueryUs = 2000,   // a wait asks the window's stream and the GPU tiers for a fault this often
@@ -283,6 +284,8 @@ bool Verifier::init(const WeightTable& wt, const NativeEmbed& embed, const Model
 bool Verifier::check(std::string& err) const {
     const ModelGeometry& g = *g_;
     static_assert(lamina::kernels::kVerifyMaxT <= lamina::kernels::cpu::MAXT, "the CPU's experts take a whole window");
+    static_assert(lamina::kernels::kVerifyMaxT <= lamina::kernels::PleTable::kAheadSlots,
+                  "a window's PLE rows read ahead, a token a slot");
     if (max_t_ < 2 || max_t_ > lamina::kernels::kVerifyMaxT) {
         err = "verify: the window must hold 2.." + std::to_string(lamina::kernels::kVerifyMaxT) + " tokens";
         return false;
@@ -533,6 +536,8 @@ void Verifier::carve(Bump& b) {
     sh_g_ = b.take<float>(T + 4);
     head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
     arg_scratch_ = b.take<uint8_t>(lamina::kernels::argmax_rows_scratch_bytes((int) T));
+    if (const size_t sb = sample_tokens_scratch_bytes((int) T, (int) n_vocab_); sb > 0)
+        sample_scratch_ = b.take<uint8_t>(sb);
     if (shead_ != nullptr) head_full_ = b.take<float>(T * (uint64_t) n_vocab_);
     one_ = b.take<int32_t>(4);
     hist_snap_ = b.take<float>(T * d.HS);
@@ -761,6 +766,8 @@ bool Verifier::WindowRecorder::pre(int64_t l, int grp) {
     hc_read(grp, L.hc[0], pending, ver.inj2_, ver.inj_, nullptr, nullptr, nullptr);
     stamp(l, kAtMixerRead, cs);
     float* xm = ver.mixed_ + tb * N;
+    if (const int k = ver.tap_of_.empty() ? -1 : ver.tap_of_[(size_t) l]; k >= 0)   // the drafter's (set_taps)
+        copy_rows(ver.taps_ + ((size_t) tb * ver.n_taps_ + k) * N, ver.n_taps_ * N, xm, N, N, tg.end[grp] - tb, cs);
     if (!(L.qsa ? qsa(L, grp, xm) : gdn(L, grp, xm))) return false;
     stamp(l, kAtMixer, cs);
     // the FFN read, and the next layer's estimated FFN input for the prediction (set_predict)
@@ -918,7 +925,7 @@ bool Verifier::WindowRecorder::qsa(const FlashLayer& L, int grp, float* xm) {
                               (const uint16_t*) wiq->data, ver.qidx_ + tb * IQ * ID, IQ * ID);
     if (!mark(ver.side_, ver.iproj_)) return false;
     const QsaIndexerBuffers ib = qsa_indexer_buffers(st);
-    native_qsa_indexer_append_multi(idx_raw + tb * ID, ver.step_ + tb * kStepCount + kStepPos, (int) kStepCount, n, 0,
+    native_qsa_indexer_append_multi(idx_raw + tb * ID, ver.step_ + tb * kStepCount + kStepPos, (int) kStepCount, n,
                                     (const float*) wikn->data, EPS, ib, s, st.max_cells, rope_scaling(), ver.side_,
                                     grp == 0 ? ver.tail_snap_ + (size_t) qi * TS : nullptr);
     norm_rope(ver.qidx_ + tb * IQ * ID, (int) ID, ver.qidx_ + tb * IQ * ID, wiqn, (int) IQ, (int) ID, ver.side_);
@@ -1117,7 +1124,8 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
             const int64_t per = tg.staging_blobs();
             uint8_t* stage = ver.staging_ + (size_t) (grp * per) * lay.max_blob;
             fetch_blobs(pcie.ptr2, pcie.counts + 2, stage, (int64_t) lay.blob_bytes(l), (int) per, cs);
-            rebase_ptrs((unsigned long long*) pcie.ptr2, pcie.counts + 2, stage, (int64_t) lay.blob_bytes(l), cs);
+            rebase_ptrs((unsigned long long*) pcie.ptr2, pcie.counts + 2, (int) per, stage, (int64_t) lay.blob_bytes(l),
+                        cs);
         }
         grouped(pcie, pcie.ptr2, pcie.start2, pcie.counts + 2);
     } else {
@@ -1242,7 +1250,7 @@ bool Verifier::capture_commit(std::string& err) {
                 copy_from_mapped(st.idx_tail, tail_snap_ + (size_t) qsa_index * d.TS, d.TS, cs_);
                 const QsaIndexerBuffers ib = qsa_indexer_buffers(st);
                 native_qsa_indexer_append_multi(idx_raw_L_ + (size_t) (qsa_index * d.MT) * d.ID, commit_ + 2, 1,
-                                                (int) d.MT, 0, (const float*) wikn->data, EPS, ib, d.s, st.max_cells,
+                                                (int) d.MT, (const float*) wikn->data, EPS, ib, d.s, st.max_cells,
                                                 rope_scaling(), cs_);
                 ++qsa_index;
             }
@@ -1588,7 +1596,7 @@ bool Verifier::WindowRun::finish_head(int32_t* out) {
         sp.counter = (uint64_t) pos0;
         if (v.hist_d_ != nullptr) copy_from_mapped(v.hist_d_, v.hist_rows_, (int64_t) T * v.hist_len_, v.cs_);
         sample_tokens(v.shead_ != nullptr ? v.head_full_ : v.head_logits_, T, (int) v.n_vocab_, v.hist_d_, v.hist_len_,
-                      sp, v.io_.out.d, v.cs_);
+                      sp, v.io_.out.d, v.cs_, v.sample_scratch_);
         if (cudaStreamSynchronize(v.cs_) != cudaSuccess) {
             err = "verify: the head sampling failed";
             return false;
@@ -1646,6 +1654,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return false;
     }
     return WindowRun(*this, T, pos0, err).run(tokens, pool, user, out);
+}
+
+void Verifier::set_taps(const std::vector<int64_t>& layers, float* out) {
+    before_capture("set_taps");
+    tap_of_.assign((size_t) g_->n_layers, -1);
+    for (size_t k = 0; k < layers.size(); ++k)
+        if (layers[k] >= 0 && layers[k] < g_->n_layers) tap_of_[(size_t) layers[k]] = (int) k;
+    n_taps_ = (int) layers.size();
+    taps_ = out;
 }
 
 bool Verifier::copy_logits(int T, float* out, std::string& err) const {

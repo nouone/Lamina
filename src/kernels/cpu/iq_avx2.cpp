@@ -371,7 +371,7 @@ bool vnni_on() { return LAMINA_AVXVNNI && cpu_avxvnni_ok(); }
 // the same clamp - so the bytes are identical (q8k_quant_parity checks it).  The block's sign-carrying max is the
 // FIRST value of the largest magnitude, as in the scalar loop; NaNs are skipped as there (`ax > amax` is false for
 // them, and max_ps returns its second operand for a NaN first one).  A zero block leaves bsums as the reference
-// does.  A verify window quantizes up to 6 tokens per layer on the host before the pool can start.
+// does.
 void q8k_quant_avx2(const float* x, void* vy, int64_t k) {
     block_q8_K* y = (block_q8_K*) vy;
     const int64_t nb = k / QK_K;
@@ -485,7 +485,7 @@ void iq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
 
 void iq4nl256_down_rows_v(int variant, const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt,
                           float* const* out, int r0, int r1) {
-    const block_q8_0* y[8];
+    const block_q8_0* y[MAXT];
     for (int t = 0; t < nt; ++t) y[t] = (const block_q8_0*) hq[t];
 #if LAMINA_AVXVNNI
     if (variant & kIq256Vnni) {

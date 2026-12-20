@@ -7,13 +7,11 @@
 // share t and differ in h and w (mtmd: t = p, h = p + y, w = p + x), and the text after it continues at
 // p + max(nx, ny), not at its cell index.
 //
-// The table: nullptr (the default) keeps every kernel exactly as before - the position a caller passes is the
-// rotary position.  Set, it is a DEVICE int32 [cells][3] (t, h, w) and the position a caller passes is read as a
-// CELL index; pair i rotates by mrope_pos(tab, cell, i).  Every caller in the engine passes
-// cell indices (pos_base is 0 everywhere), so the table covers the prompt path, the verify window and the MTP drafter
-// at once.
-// The pointer must be set before any CUDA graph is captured (kernels take it as an argument); the contents may
-// change between requests.
+// The table: nullptr (the default): the position a caller passes is the rotary position.  Set, it is a DEVICE int32
+// [cells][3] (t, h, w) and the position a caller passes is read as a CELL index; pair i rotates by mrope_pos(tab, cell,
+// i).  Every caller in the engine passes cell indices, so the table covers the prompt path, the verify window and the
+// MTP drafter at once. The pointer must be set before any CUDA graph is captured (kernels take it as an argument); the
+// contents may change between requests.
 #pragma once
 
 #include <cstdint>
@@ -23,7 +21,7 @@
 namespace lamina::kernels {
 
 /// The M-RoPE sections (rotated pairs of t, h, w and a fourth stream) of qwen4exp's and qwen35's files, the only ones
-/// their rotary kernels take (mrope_pos): read_geometry refuses others
+/// their rotary kernels take (mrope_pos): the geometry readers refuse others (imrope_sections_problem)
 inline constexpr int64_t kImropeSections[4] = {11, 11, 10, 0};
 
 /// Interleaved M-RoPE: the stream rotated pair `pair` takes its position from (0 t, 1 h, 2 w) under sections
@@ -57,12 +55,11 @@ __device__ __forceinline__ int mrope_pos(const int32_t* tab, int pos, int pair) 
     return tab ? __ldg(tab + (size_t) pos * 3 + pair % 3) : pos;
 }
 /// The rotation's cos and sin for `pair` at rotary position `p`, the angle in FP32 as llama.cpp's: unscaled,
-/// p * theta_scale^pair through cosf / sinf; SCALED, rope_scaled_angle with `k`.  The fast-math files (decode) take
+/// p * k.theta_scale^pair through cosf / sinf; SCALED, rope_scaled_angle with `k`.  The fast-math files (decode) take
 /// the approximate cosf / sinf, the prompt path the precise ones.
 template <bool SCALED>
-__device__ __forceinline__ void rope_cs(const RopeKernelArgs& k, float theta_scale, int p, int pair, float& c,
-                                        float& s) {
-    const float theta = p * powf(theta_scale, float(pair));
+__device__ __forceinline__ void rope_cs(const RopeKernelArgs& k, int p, int pair, float& c, float& s) {
+    const float theta = p * powf(k.theta_scale, float(pair));
     if constexpr (!SCALED) {
         c = cosf(theta);
         s = sinf(theta);

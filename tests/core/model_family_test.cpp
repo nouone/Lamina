@@ -5,7 +5,8 @@
 //     Flash-Next's;
 //   * geometry_from_gguf reads Qwen3.6-35B-A3B's real metadata values (hidden 2048, 40 + 1 MTP layers, 32 GDN V
 //     heads, conv 8192, no hyper-connections, no indexer) and Flash-Next's as exactly the compiled defaults, and
-//     refuses a key past kGeometryKeyMax by its name (before the products of it overflow);
+//     refuses a key past kGeometryKeyMax by its name (before the products of it overflow), and a rotary slice or
+//     M-RoPE sections the kernels do not take, in either family;
 //   * the layout tables, on tiny files of either family: a complete file passes, a wrong shape, a missing tensor
 //     and (qwen35moe) a tensor the table does not name are refused, naming the tensor; a qwen35moe file without
 //     nextn_predict_layers (converted without its MTP block) is its trunk alone.
@@ -236,6 +237,31 @@ int main(int argc, char** argv) {
         eh = huge("block_count", uint64_t(1) << 63);
         check(eh.find("qwen35moe.block_count is out of range") != std::string::npos,
               "a block_count of 2^63 is refused, naming the key: " + eh);
+        // the rotary slice and its M-RoPE sections, as the qwen35 path's kernels take them (a picture's positions
+        // would rotate other pairs): "n_rot N" where taken, else the problem
+        auto rotary = [&](uint64_t n_rot, std::vector<uint64_t> sections) {
+            std::vector<Kv> kv = metadata("qwen35moe", kQwen36, 8);
+            kv.push_back(fixture::u32("qwen35moe.rope.dimension_count", n_rot));
+            kv.push_back(fixture::u32s("qwen35moe.rope.dimension_sections", std::move(sections)));
+            const fs::path path = d.path / "rotary.gguf";
+            fixture::write(path, kv, {});
+            lamina::core::ModelGeometry g;
+            std::string err;
+            return lamina::core::geometry_from_gguf(lamina::GgufFile(path.string()), g, err)
+                       ? "n_rot " + std::to_string(g.n_rot)
+                       : err;
+        };
+        std::string ep = rotary(64, {11, 11, 10, 0});
+        check(ep == "n_rot 64", "a qwen35moe file's 64 rotated dims and sections 11/11/10/0 are taken: " + ep);
+        ep = rotary(64, {12, 10, 10, 0});
+        check(ep.find("qwen35moe.rope.dimension_sections = 12/10/10/0 over 32 rotated pairs") != std::string::npos,
+              "other M-RoPE sections are refused in a qwen35moe file, naming the key: " + ep);
+        ep = rotary(96, {11, 11, 10, 0});
+        check(ep.find("over 48 rotated pairs") != std::string::npos,
+              "more rotated pairs than the sections cover are refused: " + ep);
+        ep = rotary(63, {11, 11, 10, 0});
+        check(ep.find("rope.dimension_count is not an even slice") != std::string::npos,
+              "an odd rotary slice is refused: " + ep);
     }
     {
         // the geometry of the real models, from their metadata values

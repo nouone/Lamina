@@ -30,6 +30,8 @@ template <int P, int KS, int U, int NV, bool GUARD, class Logit>
 __device__ __forceinline__ void step(const __half* q, const __half* k, const __half* v, __half* p,
                                      float (&red)[2][4][kRows], int base, Logit logit, float& mA, float& mB, float& lA,
                                      float& lB, float (&o)[2 * NV][4]) {
+    static_assert(KS % 2 == 0 && P % 8 == 0 && P >= KS * 16,
+                  "fa32::step: the scores' steps two at a time, over rows of 16-byte chunks that hold them");
     const int w = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31;
     const int li = lane >> 3, lr = lane & 7, tig = lane & 3;
     const int mt = w & 1, nt = w >> 1;

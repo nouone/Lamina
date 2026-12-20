@@ -36,8 +36,10 @@ predate: an RTX 5060 Ti in the Gyro-L section's runs, now a second RTX 3090, the
   (UD-Q6_K_M, the full context on both GPUs): Lamina writes code 48% faster than llama.cpp, thinks 63% faster, edits
   63% faster and reads prompts 35-46% faster.
 - [Qwen4-35B-A3B](#qwen4-35b-a3b) (unsloth's UD-Q4_K_XL on Flash-Next's path, its experts over the three GPUs):
-  Lamina generates 1.5-2.9x as fast as llama.cpp with its MTP drafts (code 228 tok/s against 126, after a 131K
-  prompt 177 against 84; edits 3.1x) and reads long prompts within 3% of llama.cpp without them (9% behind at 16K).
+  Lamina generates 1.33-1.83x as fast as llama.cpp with its faster drafter for each request (code 267 tok/s against
+  184, after a 131K prompt 202 against 131; edits 1.8x) and reads 16-131K-token prompts 1.22-1.85x as fast as
+  llama.cpp without drafts, 1.5-2.5x as fast as with them. Both run the model's MTP block and RadixArk's DFlash2
+  drafter.
 - [Hy4-flash](#hy4-flash) (Tencent's model, its Q4_K_M with 83 GiB of experts over the three GPUs and the RAM):
   Lamina writes 4.7-6.1x as fast as llama.cpp's PR #32517 and reads prompts 17-31x as fast (its 64K prompt in 35 s
   against 18 minutes).
@@ -366,36 +368,46 @@ the thinking task and the edit, 348 on the code request (where a near-tie parts 
 ## Qwen4-35B-A3B
 
 Flash-Next's path at a second compiled shape (`src/program`: hidden width 2048, 256 experts, a token's 8) on unsloth's
-UD-Q4_K_XL (23.0 GB, its Engram table a second shard of 11.5 GB), measured on 2026-12-04. Lamina with the development
-PC's config (`examples/qwen4-35b-a3b-ud-q4_k_xl.json`): the RTX 3090 with an expert cache of ~6,800 slots (14.5 GiB),
-the RTX 5070 Ti and the other RTX 3090 as tiers, every expert on a GPU after the first requests, K and V in int8, the
-Engram table read from the drive, the file's MTP block drafting. Mainline llama.cpp at 74e7f4465 (PR #33626, the first
-to read the model; build 12969) on the RTX 5070 Ti and the RTX 3090, `--fit` placing every layer on a GPU, q8_0 K and
-V, 200,192 cells, with and without its MTP drafts (`--spec-type draft-mtp`, up to 3). The same requests through each
-server's API, greedy, the prompt cache off.
+UD-Q4_K_XL (23.0 GB, its Engram table a second shard of 11.5 GB), measured on 2026-12-11. Lamina with the development
+PC's config (`examples/qwen4-35b-a3b-ud-q4_k_xl.json`): the RTX 3090 with an expert cache of ~9,800 slots (19.0 GiB),
+the RTX 5070 Ti and the other RTX 3090 as tiers, every expert on a GPU after the first requests, a prompt of more than
+one chunk in two stages (the 5070 Ti running each chunk's layers 16-39) and a one-chunk part of 8K tokens or more in two
+halves, K and V in int8, the Engram table read from the drive, the file's MTP block drafting (Qwen's update of
+2026-12-07); and the same with
+RadixArk's DFlash2 drafter in the block's place (`--drafter dflash-Qwen4-35B-A3B-Q8_0.gguf`, windows of up to 6
+tokens). Mainline llama.cpp at 5303dd9c7 with PR #33695 merged (the DFlash2 drafter's features; build 13202) on the
+RTX 5070 Ti and the RTX 3090, `--fit` placing every layer on a GPU, q8_0 K and V, 200,192 cells: without drafts, with
+the MTP block's (`--spec-type draft-mtp`, up to 3) and with the DFlash2 drafter's (`--spec-type draft-dflash2`, up to
+7, the drafter's block). The same requests through each server's API, greedy, the prompt cache off (on for the
+follow-up turn).
 
-| | llama.cpp | llama.cpp, MTP drafts | Lamina |
-|---|---|---|---|
-| Generation: code, 39-token prompt (t/s) | 122.7 | 126.4 | 228.2 |
-| Generation: thinking (3,000 tokens) | 122.6 | 119.5 | 191.5 |
-| Edit: prompt / generation (t/s) | 4,139 / 120.6 | 3,644 / 145.2 | 4,364 / 444.3* |
-| 16K-token prompt / generation after it (t/s) | 5,856 / 108.7 | 4,533 / 124.3 | 5,331 / 201.5 |
-| 32K-token prompt / generation after it | 5,744 / 100.1 | 4,316 / 119.6 | 5,728 / 193.3 |
-| 64K-token prompt / generation after it | 5,843 / 81.8 | 4,327 / 109.0 | 5,655 / 185.0 |
-| 131K-token prompt / generation after it | 5,548 / 61.6 | 4,034 / 84.2 | 5,515 / 176.9 |
-| A follow-up turn after the 16K prompt: its 32 new tokens / generation | 0.13 s / 108.9 | 0.16 s / 101.4 | 0.07 s / 178.7 |
+| | llama.cpp | llama.cpp, MTP drafts | llama.cpp, DFlash2 drafts | Lamina | Lamina, DFlash2 drafts |
+|---|---|---|---|---|---|
+| Generation: code, 39-token prompt (t/s) | 121.1 | 158.2 | 183.6 | 267.1 | 266.1 |
+| Generation: thinking (3,000 tokens) | 124.6 | 146.3 | 155.2 | 205.8 | 232.3 |
+| Edit: prompt / generation (t/s) | 4,217 / 123.9 | 3,777 / 204.1 | 3,897 / 252.4 | 3,886 / 462.2* | 4,080 / 491.7* |
+| 16K-token prompt / generation after it (t/s) | 6,292 / 118.4 | 4,840 / 158.6 | 5,054 / 138.2 | 7,662 / 227.8 | 7,433 / 238.4 |
+| 32K-token prompt / generation after it | 6,426 / 118.8 | 4,907 / 156.1 | 5,103 / 135.8 | 9,193 / 219.2 | 9,195 / 212.1 |
+| 64K-token prompt / generation after it | 6,305 / 110.1 | 4,712 / 129.8 | 4,953 / 112.4 | 10,331 / 219.0 | 10,300 / 213.4 |
+| 131K-token prompt / generation after it | 5,884 / 108.4 | 4,324 / 130.5 | 4,616 / 117.5 | 10,877 / 202.3 | 10,875 / 201.1 |
+| A follow-up turn after the 16K prompt: its 32 new tokens / generation | 0.13 s / 118.5 | 0.15 s / 122.7 | 0.17 s / 113.2 | 0.07 s / 211.6 | 0.06 s / 195.5 |
 
-The MTP block's drafts pass at 0.76-0.80 on Lamina's fixed texts (2.3-2.7 tokens a pass; llama.cpp 0.49-0.51, its
-2.3-2.5 tokens a pass from up to 3 drafts). Lamina's generation after a 131K-token prompt is 78% of its speed after a
-short one (llama.cpp's 50%, with drafts 67%). Along fixed text (the model's own greedy continuations): code 240-243
-tok/s, thinking 228-232, after the 16K prompt 214, the edit 452-453.
+Tokens a pass: Lamina's MTP block 2.2-3.2, its DFlash2 drafter 2.4-3.2; llama.cpp's MTP drafts 2.7-3.1 (4.0 on the
+edit), its DFlash2 drafts 2.6-4.2 (5.8 on the edit). At llama.cpp's default of 3 DFlash2 drafts: code 168.4 t/s,
+thinking 152.6, the edit 207.1, after 16K / 32K / 64K / 131K 145.3 / 143.4 / 121.7 / 120.6. Lamina's generation after a
+131K-token prompt is 76% of its speed after a short one, with either drafter (llama.cpp's 90% without drafts, 82% with
+MTP drafts, 64% with DFlash2's: its layers see the last 2,048 positions). Single runs: Lamina's generation after
+16-131K spread ±5% between runs here, the thinking task's more (206-229 t/s in five runs with the MTP block, 2.2-2.7
+tokens a pass): the greedy texts part at near-ties, and the drafts passed with them. In two rounds of each drafter
+after 64K / 131K the MTP block made 204 / 196 tok/s, DFlash2 203 / 201. Short prompts read about as fast as llama.cpp's
+(the edit's 2,444 tokens 3,795-4,185 t/s in four runs here, llama.cpp's 4,177-4,217): one chunk on the RTX 3090.
 
-\* With prompt lookup, 7.3 tokens a pass.
+\* With prompt lookup, 7.6 tokens a pass.
 
-Agreement with llama.cpp (along llama.cpp's own greedy text): argmax 99.25% / 98.58% / 99.0% of the positions on the
-code request, the thinking task and after the 16K prompt (400 / 1,200 / 300), mean KL 1.9e-3 / 4.9e-3 / 6.3e-3; Lamina
-in one-token windows against its four-token windows, its own rounding's spread, 99.0% / 98.3% / 98.3%, 1.1e-3 / 4.5e-3
-/ 2.6e-3.
+Agreement with llama.cpp (along llama.cpp's own greedy text): argmax 99.50% / 97.92% / 98.33% of the positions on the
+code request, the thinking task and after the 16K prompt (400 / 1,200 / 300), mean KL 3.2e-3 / 5.7e-3 / 5.4e-3 (the
+16K prompt in one stage: 97.33%, 6.2e-3); Lamina in one-token windows against its four-token windows, its own
+rounding's spread, 98.25% / 98.75% / 98.0%, 1.3e-3 / 4.0e-3 / 3.3e-3.
 
 ## Hy4-flash
 

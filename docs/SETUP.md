@@ -148,7 +148,8 @@ at a pinned revision, checked by its SHA-256 and a broken download resumed. A co
 takes `Lamina-Qwen3.8-Flash-Next-MTP.gguf` from beside the model, else from beside the server, and the server's window
 says which; elsewhere the `args` name it: `"drafter": "<folder>/Lamina-Qwen3.8-Flash-Next-MTP.gguf"` (`"mtp"`, its
 earlier name, still works: `--drafter` is every model's drafter file, `--mtp`, `--dspark` and `--dfly` its earlier names
-on every path, and a model refuses another model's drafter by name). A folder of the layer's earlier layout
+on every path, and a model refuses another model's drafter by name, as it does a drafter of a kind no model here
+runs, such as DFlash). A folder of the layer's earlier layout
 (`dense.txt`, `dense.bin`, `experts.bin`, `draft_vocab.bin`), as earlier versions downloaded it to `mtp/rt-distilled`,
 still works as `--drafter`. Flash-Next's server starts without the layer too, when none is found or the named file or
 folder is not there, and warns in its window with the script's command. It then generates a token a verify window, or
@@ -298,10 +299,16 @@ after its name:
 A card is named by its name or a part only its name has (`"RTX 3090"`), its UUID or the start of it (`nvidia-smi -L`
 lists them), its PCI bus id, or its number as `nvidia-smi` numbers the GPUs (a number moves when a card is added).
 
-**The first card runs the model.** On Flash-Next nothing else should use it: its host loop and the GPU synchronize
-through spin-waits, and a display or another program on the same GPU makes the driver time-slice it, which slows
-generation to a few tokens per second. The qwen35 path has no such waits (the development PC runs Qwen3.8-27B with the
-RTX 5070 Ti that drives its display first). It leaves 700 MiB of its VRAM free (1.5 GiB where the desktop or another graphics program
+**The first card runs the model.** It may drive the display: what other programs draw or compute there takes its
+share of the card's time (on the development PC's RTX 5070 Ti, Flash-Next generated as fast beside the desktop and a
+video, and at 43 instead of 112 tokens/s beside a WebGL page drawing at full speed). Under Windows every program sees
+the card's whole VRAM, and when together they need more than it has, Windows moves some of it to system RAM, the
+engine's too, and generation slows to stalls of seconds. Flash-Next's and Qwen4's expert cache (with `--kv-grow`, the
+default) gives its VRAM back meanwhile, by what Windows' budget for the engine falls short and 1 GiB more, and takes
+it back a few seconds after the other programs free it, refilled with the hottest experts; the log names each.
+Generation may stay ~25% slower for half a minute after that: what Windows moved out before the budget could tell,
+it brings back late. For the other models
+the card's `reserve=` has to hold what else runs there. It leaves 700 MiB of its VRAM free (1.5 GiB where the desktop or another graphics program
 draws on it, or where NVML cannot say) and fills the rest with experts.
 
 **The cards after it are expert tiers**; `auto` after the first (the examples' setting) makes every other GPU one, the

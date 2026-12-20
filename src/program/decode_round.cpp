@@ -6,17 +6,17 @@
 
 namespace lamina::program {
 
-DecodeRound::DecodeRound(lamina::core::Verifier& ver, lamina::core::MtpDrafter& mtp, Drive& drive,
+DecodeRound::DecodeRound(lamina::core::Verifier& ver, lamina::core::Drafter* drafter, Drive& drive,
                          lamina::spec::SuffixDrafter& lookup, int64_t& rounds, const Options& o,
-                         const std::vector<int64_t>& eos_ids, int64_t max_context, int adapt_every, bool use_mtp)
+                         const std::vector<int64_t>& eos_ids, int64_t max_context, int adapt_every)
     : window((size_t) o.max_window()), outv((size_t) o.max_window()), drafts((size_t) o.max_window(), 0),
-      ldrafts((size_t) o.max_window(), 0), ver_(ver), mtp_(mtp), drive_(drive), lookup_(lookup), rounds_(rounds),
-      eos_ids_(eos_ids), W_(o.max_window()), S_(o.spec), spec_lookup_(o.spec_lookup), adapt_every_(adapt_every),
-      max_context_(max_context), use_mtp_(use_mtp) {}
+      ldrafts((size_t) o.max_window(), 0), ver_(ver), drafter_(drafter), drive_(drive), lookup_(lookup),
+      rounds_(rounds), eos_ids_(eos_ids), W_(o.max_window()), S_(o.spec), spec_lookup_(o.spec_lookup),
+      adapt_every_(adapt_every), max_context_(max_context) {}
 
 DecodeRound::~DecodeRound() {
     drive_.join_adapt();
-    mtp_.on_draft = nullptr;
+    if (drafter_ != nullptr) drafter_->on_draft = nullptr;
 }
 
 void DecodeRound::begin(int64_t p0, int32_t x0, int64_t max_out, const DecodeRules& r) {
@@ -27,9 +27,10 @@ void DecodeRound::begin(int64_t p0, int32_t x0, int64_t max_out, const DecodeRul
     first_window = true;
     produced = 0;
     lk = 0;
-    mtp_.on_draft = [this](int j, int32_t tok, bool keeps) {   // the drafts the next window will verify
-        if (lk == 0 && keeps) ver_.ple_ahead(j + 1, tok);
-    };
+    if (drafter_ != nullptr)
+        drafter_->on_draft = [this](int j, int32_t tok, bool keeps) {   // the drafts the next window will verify
+            if (lk == 0 && keeps) ver_.ple_ahead(j + 1, tok);
+        };
 }
 
 bool DecodeRound::is_eos(int64_t id) const { return std::find(eos_ids_.begin(), eos_ids_.end(), id) != eos_ids_.end(); }
@@ -51,7 +52,7 @@ DecodeRound::Step DecodeRound::step(std::string& err) {
         fail = f;
         return Step::Failed;
     };
-    int T = use_mtp_ ? 1 + kept : r_.bare_T;
+    int T = drafter_ != nullptr ? 1 + kept : r_.bare_T;
     if (lk > 0) T = 1 + lk;
     if (first_window) T = r_.first_T;
     const std::vector<int32_t>& dr = lk > 0 ? ldrafts : drafts;
@@ -94,19 +95,19 @@ DecodeRound::Step DecodeRound::step(std::string& err) {
         eos = r_.eos && is_eos(outv[(size_t) i]);
     }
     ++rounds_;
-    // the next window's drafts: the lookup's when they are more than the draft layer's chain allows (the chain stops
-    // at its first draft then); none after an end of turn
+    // the next window's drafts: the lookup's when they are more than the drafter's chain allows (the drafter keeps
+    // up with the accepted rows then: Drafter::Round::lookup); none after an end of turn
     lk = 0;
     if (spec_lookup_ > 0 && !eos && produced < max_new) {
         lk = lookup_.propose(W_ - 1, ldrafts.data());
         if (lk < S_) lk = 0;
         for (int j = 0; j < lk; ++j) ver_.ple_ahead(j + 1, ldrafts[(size_t) j]);
     }
-    if (fw)   // the draft layer catches up on the prompt tokens: each position's next token is the prompt's
+    if (fw)   // the drafter catches up on the prompt tokens: each position's next token is the prompt's
         for (int i = 0; i < T - 1; ++i) outv[(size_t) i] = (int32_t) r_.first[i + 1];
     bool drafted = true;
-    if (!eos && produced < max_new && use_mtp_) {   // (no layer: kept stays 0)
-        const int k = mtp_.draft({outv.data(), p, a, lk > 0 ? 1 : S_ - 1, r_.min_p}, drafts.data(), r_.dprob, err);
+    if (!eos && produced < max_new && drafter_ != nullptr) {   // (no drafter: kept stays 0)
+        const int k = drafter_->draft({outv.data(), p, a, S_ - 1, r_.min_p, lk > 0}, drafts.data(), r_.dprob, err);
         drafted = k >= 0;
         if (drafted) kept = k;
     }

@@ -367,7 +367,7 @@ int test_mmvf_multi(std::mt19937& rng, cudaStream_t s) {
     return bad;
 }
 
-// ---- the top-10 router: one launch per token  vs  native_router_top10_multi
+// ---- the top-10 router: one launch per token  vs  one for them all (native_router_topk)
 int test_router_multi(std::mt19937& rng, cudaStream_t s) {
     int bad = 0;
     for (int n_tok = 1; n_tok <= 8; ++n_tok) {
@@ -381,8 +381,8 @@ int test_router_multi(std::mt19937& rng, cudaStream_t s) {
         int32_t *d_ia = dev<int32_t>((size_t) n_tok * 10), *d_ib = dev<int32_t>((size_t) n_tok * 10);
         up(d_l, logits);
         for (int t = 0; t < n_tok; ++t)
-            lamina::kernels::native_router_top10(d_l + t * 512, d_ia + t * 10, d_wa + t * 10, s);
-        lamina::kernels::native_router_top10_multi(d_l, d_ib, d_wb, n_tok, s);
+            lamina::kernels::native_router_topk(d_l + t * 512, d_ia + t * 10, d_wa + t * 10, 512, 10, 1, s);
+        lamina::kernels::native_router_topk(d_l, d_ib, d_wb, 512, 10, n_tok, s);
         check(cudaStreamSynchronize(s), "router");
         int b = bitwise_diff(down(d_wa, (size_t) n_tok * 10), down(d_wb, (size_t) n_tok * 10), "router weights");
         if (down(d_ia, (size_t) n_tok * 10) != down(d_ib, (size_t) n_tok * 10)) {
@@ -397,8 +397,7 @@ int test_router_multi(std::mt19937& rng, cudaStream_t s) {
 }
 
 // ---- a layer's router: the gemv, the top K, doorbell_publish and verify_hit_plan  vs  verify_router, at a routing of
-// with_routing's (NE experts, K a token) on rows of N; the top K's reference native_router_top10_multi (512 / 10), the
-// qwen35 path's native_router_topk (256 / 8), native_router_route_multi (another)
+// with_routing's (NE experts, K a token) on rows of N; the top K's reference native_router_topk
 int test_verify_router(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 512, int K = 10) {
     const int slots = 300;
     const lamina::kernels::PlanLayout at{8 * K};
@@ -456,9 +455,7 @@ int test_verify_router(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE =
             }
             // the kernels verify_router stands in for
             lamina::kernels::bf16_gemv_fp32_mmvf_multi(d_x, d_w, d_logits[0], N, NE, n_tok, s);
-            if (NE == 512) lamina::kernels::native_router_top10_multi(d_logits[0], d_ids[0], d_wts[0], n_tok, s);
-            else if (K == 8) lamina::kernels::native_router_topk(d_logits[0], d_ids[0], d_wts[0], NE, K, n_tok, s);
-            else lamina::kernels::native_router_route_multi(d_logits[0], d_ids[0], d_wts[0], NE, K, n_tok, s);
+            lamina::kernels::native_router_topk(d_logits[0], d_ids[0], d_wts[0], NE, K, n_tok, s);
             lamina::kernels::doorbell_publish(d_x, d_ids[0], d_wts[0], (int64_t) n_tok * N, (int64_t) n_tok * K, m_x[0],
                                               m_ids[0], m_w[0], m_seq[0], s);
             lamina::kernels::verify_hit_plan(d_ids[0], n_tok * K, K, d_res, NE, d_sp, d_plan[0], cap, s);
@@ -582,12 +579,22 @@ int test_router_rows(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 5
     check(cudaHostGetDevicePointer((void**) &m_seq, h_seq, 0), "mapped");
     int bad = 0;
     for (int n_tok = 1; n_tok <= 8; ++n_tok) {
-        for (int rep = 0; rep < 4; ++rep) {
+        for (int rep = 0; rep < 5; ++rep) {
             std::vector<float> x((size_t) n_tok * N);
             for (auto& v : x) v = rng() % 32 == 0 ? edgy(rng) : std::normal_distribution<float>(0.0f, 1.0f)(rng);
             if (rep == 1) std::fill(x.begin(), x.begin() + 256, 0.0f);   // a zero block (and eight q8_1 ones)
-            if (rep == 2) {                                              // the largest magnitude twice, in two
-                                                                         // warps and in one: the first one counts
+            if (rep == 4) {   // NaN (the GPU's, every payload bit): out of its block's maximum; a q8_1 block of NaN
+                              // alone
+                float nan_pos, nan_neg;
+                const uint32_t pos = 0x7fffffffu, neg = 0xffffffffu;
+                std::memcpy(&nan_pos, &pos, 4);
+                std::memcpy(&nan_neg, &neg, 4);
+                x[3] = nan_pos;
+                x[256 + 40] = nan_neg;
+                std::fill(x.begin() + 512, x.begin() + 544, nan_pos);
+            }
+            if (rep == 2) {   // the largest magnitude twice, in two
+                              // warps and in one: the first one counts
                 x[7] = 5e4f;
                 x[40] = -5e4f;
                 x[256 + 3] = -6e4f;
@@ -626,13 +633,16 @@ int test_router_rows(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 5
                 std::fprintf(stderr, "router_rows: n_tok %d rep %d: the q8_1 rows differ\n", n_tok, rep);
                 ++b;
             }
-            for (size_t i = 0; i < ref.size(); i += 36)   // every scale and sum a finite half
+            for (size_t i = 0; i < ref.size(); i += 36) {   // every scale and sum a finite half (a block of NaN alone:
+                const float* xb = x.data() + i / 36 * 32;   // NaN, fmaxf's maximum)
+                if (std::all_of(xb, xb + 32, [](float v) { return std::isnan(v); })) continue;
                 if ((ref[i + 1] & 0x7c) == 0x7c || (ref[i + 3] & 0x7c) == 0x7c) {
                     std::fprintf(stderr, "router_rows: n_tok %d rep %d: q8_1 block %zu's scale or sum is not finite\n",
                                  n_tok, rep, i / 36);
                     ++b;
                     break;
                 }
+            }
             for (int t = 0; t < n_tok && rep != 3; ++t) {
                 std::vector<uint8_t> want(lamina::kernels::cpu::kNativeActBytes, 0);
                 lamina::kernels::cpu::native_quant_act(f, x.data() + (size_t) t * N, want.data());
@@ -704,7 +714,7 @@ int test_router_rows(std::mt19937& rng, cudaStream_t s, int N = 2560, int NE = 5
     std::printf("router_rows (rows of %d): %s\n", N,
                 bad ? "MISMATCH"
                     : "the q8_1 rows bitwise quantize_q8_1_rows', the Q8_K rows ggml's, the float "
-                      "copy the input (1-8 tokens, denormals, zero blocks, tied maxima; scales "
+                      "copy the input (1-8 tokens, denormals, zero blocks, tied maxima, NaN; scales "
                       "and sums past 65504 held finite; a sweep of 409,600 blocks)");
     return bad;
 }
@@ -1271,7 +1281,8 @@ int test_kv_q4(std::mt19937& rng, cudaStream_t s) {
 }
 
 // ---- the indexer append: one call per token  vs  native_qsa_indexer_append_multi (blocks completed inside the
-// window, the first cell, and rejected tokens' -1 positions)
+// window, the first cell, and rejected tokens' -1 positions) and native_qsa_indexer_append_run (the consecutive cells
+// alone, up to a prompt's sub-chunk)
 int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
     const lamina::kernels::QsaShapes sh = lamina::kernels::qsa_real_shapes();
     const int D = 128, max_cells = 4096;
@@ -1281,14 +1292,14 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
     float* d_gamma = dev<float>(gamma.size());
     up(d_gamma, gamma);
     int bad = 0;
-    for (int n_tok = 1; n_tok <= 8; ++n_tok) {
+    for (int n_tok : {1, 2, 3, 4, 5, 6, 7, 8, 13, 61, 2048}) {
         for (int start : {0, 1, 2, 3, 5, 6, 7, 1022}) {
             for (int rejected = 0; rejected < 2; ++rejected) {
                 std::vector<float> raw((size_t) n_tok * D);
                 for (auto& x : raw) x = std::normal_distribution<float>(0.0f, 1.0f)(rng);
                 std::vector<int32_t> pos((size_t) n_tok);
                 for (int t = 0; t < n_tok; ++t) pos[(size_t) t] = rejected && t >= (n_tok + 1) / 2 ? -1 : start + t;
-                // the state both paths start from: a random earlier tail, spare and pooled blocks
+                // the state both paths start from: a random earlier tail, open block key and pooled blocks
                 std::vector<float> tail((size_t) 3 * D), dead((size_t) D), pooled(pooled_n);
                 for (auto& x : tail) x = edgy(rng);
                 for (auto& x : dead) x = edgy(rng);
@@ -1297,8 +1308,8 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
                 int32_t* d_pos = dev<int32_t>(pos.size());
                 up(d_raw, raw);
                 up(d_pos, pos);
-                float* bufs[2][3];
-                for (int p = 0; p < 2; ++p) {
+                float* bufs[3][3];   // per token, multi, run
+                for (int p = 0; p < 3; ++p) {
                     bufs[p][0] = dev<float>(tail.size());
                     bufs[p][1] = dev<float>(dead.size());
                     bufs[p][2] = dev<float>(pooled.size());
@@ -1308,12 +1319,16 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
                 }
                 const lamina::kernels::QsaIndexerBuffers ib0{bufs[0][0], bufs[0][1], bufs[0][2]};
                 const lamina::kernels::QsaIndexerBuffers ib1{bufs[1][0], bufs[1][1], bufs[1][2]};
+                const lamina::kernels::QsaIndexerBuffers ib2{bufs[2][0], bufs[2][1], bufs[2][2]};
                 for (int t = 0; t < n_tok; ++t)
-                    lamina::kernels::native_qsa_indexer_append(d_raw + (size_t) t * D, d_pos + t, 0, d_gamma, 1e-6f,
-                                                               ib0, sh, max_cells, kTestRope, s);
+                    lamina::kernels::native_qsa_indexer_append(d_raw + (size_t) t * D, d_pos + t, d_gamma, 1e-6f, ib0,
+                                                               sh, max_cells, kTestRope, s);
                 float* d_snap = dev<float>(tail.size());
-                lamina::kernels::native_qsa_indexer_append_multi(d_raw, d_pos, 1, n_tok, 0, d_gamma, 1e-6f, ib1, sh,
+                lamina::kernels::native_qsa_indexer_append_multi(d_raw, d_pos, 1, n_tok, d_gamma, 1e-6f, ib1, sh,
                                                                  max_cells, kTestRope, s, d_snap);
+                if (!rejected)
+                    lamina::kernels::native_qsa_indexer_append_run(d_raw, start, n_tok, d_gamma, 1e-6f, ib2, sh,
+                                                                   max_cells, kTestRope, s);
                 check(cudaStreamSynchronize(s), "indexer");
                 if (down(d_snap, tail.size()) != tail) {
                     std::fprintf(stderr, "indexer: n_tok %d start %d: the tail snapshot differs\n", n_tok, start);
@@ -1322,14 +1337,15 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
                 cudaFree(d_snap);
                 const size_t sizes[3] = {tail.size(), dead.size(), pooled.size()};
                 const char* names[3] = {"tail", "dead", "pooled"};
-                for (int o = 0; o < 3; ++o) {
-                    const int b = bitwise_diff(down(bufs[0][o], sizes[o]), down(bufs[1][o], sizes[o]), names[o]);
-                    if (b)
-                        std::fprintf(stderr, "indexer: n_tok %d start %d rejected %d: %s differ\n", n_tok, start,
-                                     rejected, names[o]);
-                    bad += b;
-                }
-                for (int p = 0; p < 2; ++p) {
+                for (int path = 1; path < (rejected ? 2 : 3); ++path)
+                    for (int o = 0; o < 3; ++o) {
+                        const int b = bitwise_diff(down(bufs[0][o], sizes[o]), down(bufs[path][o], sizes[o]), names[o]);
+                        if (b)
+                            std::fprintf(stderr, "indexer: %s n_tok %d start %d rejected %d: %s differ\n",
+                                         path == 1 ? "multi" : "run", n_tok, start, rejected, names[o]);
+                        bad += b;
+                    }
+                for (int p = 0; p < 3; ++p) {
                     for (float* q : bufs[p]) cudaFree(q);
                 }
                 cudaFree(d_raw);
@@ -1338,8 +1354,9 @@ int test_indexer_append(std::mt19937& rng, cudaStream_t s) {
         }
     }
     cudaFree(d_gamma);
-    std::printf("indexer_append_multi: %s\n",
-                bad ? "MISMATCH" : "bitwise equal (1-8 tokens, 8 starts, rejected cells), the tail snapshot the tail");
+    std::printf("indexer_append_multi, _run: %s\n",
+                bad ? "MISMATCH"
+                    : "bitwise equal (1-2048 tokens, 8 starts, multi's rejected cells), the tail snapshot the tail");
     return bad;
 }
 
@@ -2121,6 +2138,40 @@ int test_argmax(std::mt19937& rng, cudaStream_t s) {
     return bad;
 }
 
+// counts read on the device past a block's threads or a capacity: map_ids over more entries than its block has threads;
+// fetch_blobs and rebase_ptrs at most `cap` blobs of a larger count, the pointers past it left as they were
+int test_counts(cudaStream_t s) {
+    using namespace lamina::kernels;
+    constexpr int kN = 200, kCap = 150, kBlob = 16;
+    std::vector<int32_t> ids(kN), table(kN);
+    std::vector<uint8_t> src((size_t) kN * kBlob);
+    for (int i = 0; i < kN; ++i) {
+        ids[i] = kN - 1 - i;
+        table[i] = 1000 + i;
+    }
+    for (size_t i = 0; i < src.size(); ++i) src[i] = (uint8_t) (1 + i % 251);
+    DevBuf<int32_t> d_ids(ids), d_table(table), d_n(std::vector<int32_t>{kN});
+    DevBuf<uint8_t> d_src(src), d_dst(std::vector<uint8_t>(src.size(), 0));
+    std::vector<unsigned long long> ptr(kN);
+    for (int k = 0; k < kN; ++k) ptr[k] = (unsigned long long) (d_src.p + (size_t) k * kBlob);
+    DevBuf<unsigned long long> d_ptr(ptr);
+    map_ids(d_ids.p, d_table.p, kN, s);
+    fetch_blobs(d_ptr.p, d_n.p, d_dst.p, kBlob, kCap, s);
+    rebase_ptrs(d_ptr.p, d_n.p, kCap, d_dst.p, kBlob, s);
+    check(cudaStreamSynchronize(s), "counts");
+    int bad = 0;
+    const std::vector<int32_t> mapped = d_ids.get();
+    for (int i = 0; i < kN; ++i) bad += mapped[i] != 1000 + kN - 1 - i;
+    const std::vector<uint8_t> dst = d_dst.get();
+    for (size_t i = 0; i < dst.size(); ++i) bad += dst[i] != (i < (size_t) kCap * kBlob ? src[i] : 0);
+    const std::vector<unsigned long long> rebased = d_ptr.get();
+    for (int k = 0; k < kN; ++k)
+        bad += rebased[k] != (k < kCap ? (unsigned long long) (d_dst.p + (size_t) k * kBlob) : ptr[k]);
+    std::printf("map_ids, fetch_blobs, rebase_ptrs: %s\n",
+                bad ? "MISMATCH" : "every entry past the block's threads, none past the capacity");
+    return bad;
+}
+
 }   // namespace
 
 int main(int argc, char** argv) {
@@ -2153,6 +2204,7 @@ int main(int argc, char** argv) {
     bad += test_prefill_gdn(rng, s);
     bad += test_gdn_q8(rng, s);
     bad += test_argmax(rng, s);
+    bad += test_counts(s);
     // the other routings and compiled shapes: Flash-Next's pruned files (256 experts, 10 a token), Qwen4-35B-A3B's
     std::mt19937 rng2(20261204);
     bad += test_verify_router(rng2, s, 2560, 256, 10);

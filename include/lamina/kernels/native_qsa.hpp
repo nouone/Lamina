@@ -4,8 +4,8 @@
 
 namespace lamina::kernels {
 
-// Pinned single-token CUDA F32 arithmetic from llama.cpp
-// 3cf03257f219afbe7334045ff7c6a06ac68c627d. No allocation or synchronization;
+// CUDA F32 arithmetic of llama.cpp 3cf03257f219afbe7334045ff7c6a06ac68c627d,
+// over rows of tokens x heads. No allocation or synchronization;
 // both functions require a nonnull caller-owned stream and four-byte alignment.
 // Positive dimensions with n_cols*n_rows (or head_dim*n_head) <= INT_MAX.
 // Finite inputs and finite intermediate sums/products are caller preconditions.

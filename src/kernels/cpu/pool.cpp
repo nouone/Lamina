@@ -15,6 +15,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <exception>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -230,11 +231,11 @@ CorePlacement::CorePlacement(bool spare_first) {
 }
 
 // A quiet processor for a thread on `from`: the first of the quietest free core whose processors are all quiet, else
-// the other processor of `from`'s own core, or -1.
-int CorePlacement::quiet_processor(int from, const std::vector<double>& load) const {
+// the other processor of `from`'s own core, or -1.  The host and the first `n_workers` workers take their cores.
+int CorePlacement::quiet_processor(int from, const std::vector<double>& load, int n_workers) const {
     auto quiet = [&](int p) { return p < (int) load.size() && load[(size_t) p] < kQuiet && hot_[(size_t) p] == 0; };
     std::vector<char> taken(cores_.size(), 0);
-    for (int p : workers_) taken[(size_t) core_of_[(size_t) p]] = 1;
+    for (int i = 0; i < n_workers; ++i) taken[(size_t) core_of_[(size_t) workers_[(size_t) i]]] = 1;
     taken[(size_t) core_of_[(size_t) host_]] = 1;
     int best = -1;
     double best_load = 0;
@@ -274,11 +275,12 @@ std::string CorePlacement::tick(ExpertPool& pool) {
     hot_.resize(busy_.size(), 0);
     for (size_t p = 0; p < hot_.size(); ++p) hot_[p] = !fresh && load[p] > kBusy ? hot_[p] + 1 : 0;
     std::string moved;
-    for (int t = -1; t < (int) workers_.size(); ++t) {   // the host, then the workers
+    const int n_workers = std::min((int) workers_.size(), pool.workers());   // (fewer with --pool-workers)
+    for (int t = -1; t < n_workers; ++t) {                                   // the host, then the workers
         int& at = t < 0 ? host_ : workers_[(size_t) t];
         // (-1: no processor known for the host, which HostPin leaves unpinned)
         if (at < 0 || at >= (int) hot_.size() || hot_[(size_t) at] < 2) continue;
-        const int to = quiet_processor(at, load);
+        const int to = quiet_processor(at, load, n_workers);
         if (to < 0) continue;
         if (t < 0) pin_current_thread(to);
         else pool.pin_worker(t, to);
@@ -541,7 +543,7 @@ void ExpertPool::close_phase() {
         cpu_relax();
 }
 
-void ExpertPool::drain() {
+void ExpertPool::drain() noexcept {
     for (;;) {
         const uint32_t i = head_.fetch_add(1, std::memory_order_relaxed);
         if (i >= (uint32_t) njobs_) break;
@@ -589,11 +591,19 @@ void ExpertPool::run_phase(int mode, int n_tasks, void (*first)(void*), void* ct
     // late simply claims nothing; `done_` stays the completion signal, a release from whichever thread ran a task,
     // since the outputs are read after the phase.
     open_phase();
-    if (first != nullptr) first(ctx);
+    std::exception_ptr failed;   // (the workers run on: the phase ends before the error reaches the caller)
+    if (first != nullptr) {
+        try {
+            first(ctx);
+        } catch (...) {
+            failed = std::current_exception();
+        }
+    }
     drain();
     while (done_.load(std::memory_order_acquire) != (uint32_t) n_tasks) cpu_relax();
     // Closed, not only done: see pool.hpp's phase protocol.
     close_phase();
+    if (failed) std::rethrow_exception(failed);
 }
 
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n, void (*first)(void*),
@@ -609,7 +619,7 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         const int nb = std::min(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
         nfmt_ = &f;
-        mtasks_ = 3 * threads();
+        mtasks_ = kPartsPerThread * threads();
         mrows_ = (int64_t) nb * f.n_ff;
         const auto a = std::chrono::steady_clock::now();
         run_phase(5, mtasks_, b0 == 0 ? first : nullptr, ctx);
@@ -686,8 +696,8 @@ void ExpertPool::run_fused_native(const NativeFmt& f, ExpertJobMulti* jobs, int 
     mjobs_ = jobs;
     nfmt_ = &f;
     fn_ = n;
-    // about three parts per thread over the layer's experts in each half, as the two-phase path cuts them
-    fa_ = std::max(1, (3 * threads() + n - 1) / n);
+    // kPartsPerThread over the layer's experts in each half, as the two-phase path cuts them
+    fa_ = std::max(1, (kPartsPerThread * threads() + n - 1) / n);
     fb_ = fa_;
     for (int e = 0; e < n; ++e) {   // every worker is parked (the previous phase closed): published by open_phase
         fstate_[(size_t) e].gu_done.store(0, std::memory_order_relaxed);

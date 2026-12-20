@@ -18,6 +18,11 @@
 
 namespace lamina::program {
 
+/// --spec's default with a DFlash2 block drafter, whose blocks draft up to 7 tokens: windows of 6 were the fastest on
+/// Qwen4-35B-A3B (with 8, prompt lookup's drafts, 7 at most, are never the longer ones and the drafter takes every
+/// window)
+inline constexpr int kDFlashSpec = 6;
+
 struct Options {
     std::vector<int64_t> tokens;   // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
@@ -84,7 +89,8 @@ struct Options {
     /// --serve: a throw-away prompt part through the prompt path before READY (the kernels its first part loads);
     /// `--no-warmup` leaves that to the first request.
     bool no_warmup = false;
-    /// verify windows of up to this many tokens: the last emitted one and spec - 1 drafts
+    /// verify windows of up to this many tokens: the last emitted one and spec - 1 drafts (kDFlashSpec with a
+    /// DFlash2 drafter, unless given)
     int spec = 4;
     /// Benchmarks: the run emits this continuation (token ids) instead of the window's pick, and a draft is
     /// accepted when it matches it, so runs with different speculation settings process the same text.
@@ -276,6 +282,7 @@ struct Resolved {
     double pcie_frac;
     double prompt_tiers;
     std::string mtp;
+    std::string dflash;   // the drafter named, where it is a DFlash2 block drafter (in mtp's place)
     std::vector<Options::TierSet> tier_set;
     int expert_cache;
     int vram_reserve_mib;   // the main GPU's, the card's own where the command line gave none (select_gpus)
@@ -290,7 +297,7 @@ struct Resolved {
     lamina::ChatTokens chat;        // the model's chat tokens (the prompt plan's turns, the pictures' pads)
     /// Whether the model file's own MTP block drafts, where it has one (Qwen4-35B-A3B's): no drafter named, not
     /// --no-mtp.  The start's file check asks it, as the drafter's load does.
-    bool file_mtp(const Options& o) const { return mtp.empty() && !o.no_mtp; }
+    bool file_mtp(const Options& o) const { return mtp.empty() && dflash.empty() && !o.no_mtp; }
 };
 
 /// The tiers by their GPU: the first tier is the second GPU.

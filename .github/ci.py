@@ -8,6 +8,8 @@ and the compilers' warnings as errors, the tests that need no GPU, and the relea
                                                  links; the tools requirements-lint.txt pins)
     python .github/ci.py toolkit --dest DIR     the toolkit for this OS and CPU into DIR (in GitHub Actions also
                                                  CUDA_PATH and PATH for the later steps; elsewhere CUDACXX names it)
+    python .github/ci.py ccache --dest DIR      ccache's Windows release for this CPU into DIR (in GitHub Actions
+                                                 also PATH for the later steps)
     python .github/ci.py build                  build-portable/: every program and test, and the image encoder (the
                                                  portable preset: the release's GPUs, for other PCs), a C++ warning
                                                  or nvcc's an error (LAMINA_WERROR)
@@ -47,6 +49,14 @@ BUILD = ROOT / "build-portable"   # the portable preset's (CMakePresets.json)
 CUDA_REDIST = "13.4.1"
 REDIST_URL = "https://developer.download.nvidia.com/compute/cuda/redist"
 COMPONENTS = ("cuda_nvcc", "cuda_crt", "libnvvm", "cuda_cudart", "cccl")
+# ccache for the Windows runners, where ccache-action's own install unpacks its download with an unzip Git Bash lacks
+# (the Linux runners' is apt's): the release ccache-action installs, so the caches it saved stay valid
+CCACHE = "4.13.6"
+CCACHE_URL = "https://github.com/ccache/ccache/releases/download"
+CCACHE_ZIPS = {   # CPU: (size, SHA-256) of ccache-<version>-windows-<CPU>.zip
+    "x86_64": (1783060, "3d7cebb05850ad704e197b3f1d3f0f924ab6c9fdfc561578e146184fe9d89380"),
+    "aarch64": (1260508, "bec01846b06d6d87bf35eda50544d7c8bf9b9a4859f218417a7081aa45d7fd47"),
+}
 # What each archive holds (cmake --install's components): checked before it is written.  The server alone: the
 # engine runs in its process (the engine alone, lamina-engine, is for tests and measurements)
 EXECUTABLES = [f"lamina{EXE}"]
@@ -126,7 +136,7 @@ def download(url: str, dst: Path, size: int, sha256: str):
             why = str(e)
         dst.unlink(missing_ok=True)
         if attempt == 2:
-            fail(f"{url}: {why}, not the archive NVIDIA's manifest names")
+            fail(f"{url}: {why}, not the {size} bytes, SHA-256 {sha256} expected")
         say(f"  {dst.name}: {why}; trying again")
         time.sleep(10)
 
@@ -138,7 +148,7 @@ def redist_platform() -> str:
 
 
 def extract(arc: Path, dest: Path):
-    """An archive's files into dest, without its top folder (<component>-<platform>-<version>-archive)."""
+    """An archive's files into dest, without its top folder."""
     if arc.name.endswith(".zip"):
         with zipfile.ZipFile(arc) as z:
             for m in z.infolist():
@@ -180,11 +190,33 @@ def toolkit(dest: Path, version: str):
         mark.write_text(key + "\n")
     say(f"  ok: CUDA {version} ({plat}) in {dest}")
     export("CUDA_PATH", str(dest))
-    if os.environ.get("GITHUB_PATH"):
-        with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as f:
-            f.write(f"{dest / 'bin'}\n")
-    else:
+    if not add_path(dest / "bin"):
         say(f"  for the next steps: CUDACXX={dest / 'bin' / ('nvcc' + EXE)}")
+
+
+def install_ccache(dest: Path):
+    if not WIN:
+        fail("ccache's release is installed on Windows alone; elsewhere, the package manager's")
+    cpu = "aarch64" if ARM else "x86_64"
+    size, sha256 = CCACHE_ZIPS[cpu]
+    name = f"ccache-{CCACHE}-windows-{cpu}.zip"
+    dest.mkdir(parents=True, exist_ok=True)
+    arc = dest.parent / name
+    download(f"{CCACHE_URL}/v{CCACHE}/{name}", arc, size, sha256)
+    extract(arc, dest)
+    arc.unlink()
+    say(f"  ok: ccache {CCACHE} ({cpu}) in {dest}")
+    if not add_path(dest):
+        say(f"  for the next steps: {dest} on the PATH")
+
+
+def add_path(folder: Path) -> bool:
+    """folder on the PATH of the job's later steps, in GitHub Actions; False elsewhere."""
+    if not os.environ.get("GITHUB_PATH"):
+        return False
+    with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as f:
+        f.write(f"{folder}\n")
+    return True
 
 
 def engine_version() -> str:
@@ -339,6 +371,7 @@ def main() -> int:
     t = sub.add_parser("toolkit")
     t.add_argument("--dest", required=True)
     t.add_argument("--version", default=CUDA_REDIST, help=f"NVIDIA's redistrib_<version>.json (default {CUDA_REDIST})")
+    sub.add_parser("ccache").add_argument("--dest", required=True)
     sub.add_parser("build")
     sub.add_parser("test")
     p = sub.add_parser("package")
@@ -348,6 +381,8 @@ def main() -> int:
         lint()
     elif a.cmd == "toolkit":
         toolkit(Path(a.dest).resolve(), a.version)
+    elif a.cmd == "ccache":
+        install_ccache(Path(a.dest).resolve())
     elif a.cmd == "build":
         build()
     elif a.cmd == "test":

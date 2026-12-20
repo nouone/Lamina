@@ -521,7 +521,7 @@ std::vector<std::string> unknown_keys(const json& cfg) {
     if (!cfg.is_object()) return out;
     for (auto it = cfg.begin(); it != cfg.end(); ++it) {
         const std::string& k = it.key();
-        if (k == "args" || k == "mcpServers") continue;
+        if (k == "args" || k == "mcpServers" || k == "models") continue;
         bool known = false;
         for (const Param& p : kParams) {
             const std::string_view top = p.key.substr(0, p.key.find('.'));

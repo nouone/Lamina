@@ -358,10 +358,13 @@ int w4_of(int shape) {
     return w4;
 }
 
+// the types whose rows the proxy packs and the exact rescoring reads
+bool proxy_type(int ggml_type) { return ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::Q8_0; }
+
 }   // namespace
 
 bool draft_proxy_supported(int ggml_type, int n_in) noexcept {
-    return lamina::core::shape_of_width(n_in) >= 0 && (ggml_type == GgmlType::Q6_K || ggml_type == GgmlType::Q8_0);
+    return lamina::core::shape_of_width(n_in) >= 0 && proxy_type(ggml_type);
 }
 
 size_t draft_proxy_bytes(int64_t n_rows, int shape) {
@@ -374,7 +377,7 @@ size_t draft_proxy_scratch_bytes(int64_t n_rows) {
 }
 
 void draft_proxy_pack(int ggml_type, const void* rows, int64_t n_rows, void* proxy, void* stream, int shape) {
-    if ((ggml_type != GgmlType::Q6_K && ggml_type != GgmlType::Q8_0) || n_rows <= 0)
+    if (!proxy_type(ggml_type) || n_rows <= 0)
         refuse("draft_proxy_pack: type %d or %lld rows unsupported", ggml_type, (long long) n_rows);
     const int64_t tiles = tiles_of(n_rows);
     cudaMemsetAsync(proxy, 0, draft_proxy_bytes(n_rows, shape), (cudaStream_t) stream);
@@ -396,8 +399,8 @@ void draft_proxy_pack(int ggml_type, const void* rows, int64_t n_rows, void* pro
 void draft_proxy_top1(int ggml_type, const void* proxy, const void* rows, const void* x_q8_1, int64_t n_rows,
                       const int32_t* map, int32_t* out_id, float* out_prob, void* scratch, void* stream, int shape) {
     const int64_t tiles = tiles_of(n_rows);
-    if (n_rows <= 0 || n_rows > INT32_MAX)   // the kernels' row ids are ints
-        refuse("draft_proxy_top1: %lld rows out of range", (long long) n_rows);
+    if (!proxy_type(ggml_type) || n_rows <= 0 || n_rows > INT32_MAX)   // the kernels' row ids are ints
+        refuse("draft_proxy_top1: type %d or %lld rows unsupported", ggml_type, (long long) n_rows);
     shape_or_throw(shape, "draft_proxy_top1");
     const uint4* wq = (const uint4*) proxy;
     const uint32_t* sc = (const uint32_t*) ((const char*) proxy + (size_t) tiles * w4_of(shape) * 32 * 16);

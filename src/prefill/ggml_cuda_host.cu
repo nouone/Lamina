@@ -3,6 +3,7 @@
 #include "common.cuh"
 #include "graph.cuh"   // ggml_cuda_stream_context, which the context owns
 #include "lamina/core/emulate.hpp"
+#include "lamina/kernels/launch.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -21,9 +22,16 @@
 bool ggml_cuda_kernel_can_use_pdl(const void*) { return false; }
 #endif
 
+// MMQ's code indexes ggml's per-device tables (ggml_cuda_info().devices, CUDA_SET_SHARED_MEMORY_LIMIT's flags) with
+// this ordinal, and they hold GGML_CUDA_MAX_DEVICES: a GPU past them is refused, not read out of bounds
 int ggml_cuda_get_device() {
     int id = 0;
     CUDA_CHECK(cudaGetDevice(&id));
+    if (id >= ggml_cuda_info().device_count) {
+        lamina::kernels::refuse("prompt kernels: llama.cpp's MMQ keeps tables for %d GPUs, and this is GPU %d "
+                                "(CUDA_VISIBLE_DEVICES can name fewer)",
+                                GGML_CUDA_MAX_DEVICES, id);
+    }
     return id;
 }
 
@@ -32,9 +40,9 @@ const ggml_cuda_device_info& ggml_cuda_info() {
         ggml_cuda_device_info in = {};
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess) n = 0;
+        in.physical_device_count = n;   // every GPU the process sees; device_count: those the tables hold
         n = n > GGML_CUDA_MAX_DEVICES ? GGML_CUDA_MAX_DEVICES : n;
         in.device_count = n;
-        in.physical_device_count = n;
         for (int id = 0; id < n; ++id) {
             cudaDeviceProp prop;
             CUDA_CHECK(cudaGetDeviceProperties(&prop, id));

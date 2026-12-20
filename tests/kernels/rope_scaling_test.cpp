@@ -3,7 +3,8 @@
 //
 //   * YaRN's correction dims (kernel_args' corr_low and corr_high) are ggml_rope_yarn_corr_dims' (truncated, as the
 //     rope ops take them), bit for bit, over bases, trained contexts and betas; among the bases, ones whose dims lie
-//     within float32's rounding of an integer, where float64 floors or ceils a pair off ggml's
+//     within float32's rounding of an integer, where float64 floors or ceils a pair off ggml's;
+//   * rope_scaling_invalid refuses a trained context past int32's, which corr_dims converts to int
 #include "lamina/kernels/rope_scaling.hpp"
 
 #include <cstdio>
@@ -43,5 +44,14 @@ int main() {
                 }
             }
     std::printf("  YaRN's correction dims as ggml's over %d configurations %s\n", n, fails ? "FAIL" : "ok");
+    kn::RopeScaling big;
+    big.type = kn::RopeScalingType::YaRN;
+    big.factor = 4.0;
+    big.orig_ctx = 2147483647.0;
+    const bool takes_max = kn::rope_scaling_invalid(big) == nullptr;
+    big.orig_ctx = 3e9;
+    const bool refuses_past = kn::rope_scaling_invalid(big) != nullptr;
+    std::printf("  a trained context of 2^31 - 1 taken, 3e9 refused %s\n", takes_max && refuses_past ? "ok" : "FAIL");
+    fails += !takes_max || !refuses_past;
     return fails ? 1 : 0;
 }

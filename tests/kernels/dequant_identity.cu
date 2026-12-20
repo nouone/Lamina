@@ -1,8 +1,7 @@
 // tests/kernels/dequant_identity.cu - the three ways a format's blocks become FP16, on random blocks (any scale bits):
-// dequant_f16's wide kernel (an output 16-byte aligned; LAMINA_DEQUANT_WIDE=1 here, as on compute capability 8.6), its
-// narrow one (the output shifted by an element) and the grouped experts' iq_dequant_f16 (the formats it shares), each
-// format's the same FP16 bytes: one dequant8.cuh transcription, three addressings.  Prints the wide and narrow
-// kernels' times.  Exit 0 when every format matches.
+// dequant_f16's wide kernel (an output 16-byte aligned), its narrow one (the output shifted by an element) and the
+// grouped experts' iq_dequant_f16 (the formats it shares), each format's the same FP16 bytes: one dequant8.cuh
+// transcription, three addressings.  Prints the wide and narrow kernels' times.  Exit 0 when every format matches.
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/dequant_f16.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -20,19 +19,14 @@ namespace {
 struct Format {
     const char* name;
     int type, block_values, block_bytes;
-    bool wide, experts;   // a wide kernel; iq_dequant_f16 takes it
+    bool experts;   // iq_dequant_f16 takes it
 };
 constexpr Format kFormats[] = {
-    {"Q2_0", lamina::GgmlType::Q2_0, 64, 18, false, true},
-    {"Q4_0", lamina::GgmlType::Q4_0, 32, 18, false, false},
-    {"Q5_0", lamina::GgmlType::Q5_0, 32, 22, false, true},
-    {"Q8_0", lamina::GgmlType::Q8_0, 32, lamina::kQ8_0Bytes, true, true},
-    {"IQ4_NL", lamina::GgmlType::IQ4_NL, 32, 18, false, true},
-    {"Q3_K", lamina::GgmlType::Q3_K, 256, 110, false, true},
-    {"Q4_K", lamina::GgmlType::Q4_K, 256, 144, true, true},
-    {"Q5_K", lamina::GgmlType::Q5_K, 256, 176, true, true},
-    {"Q6_K", lamina::GgmlType::Q6_K, 256, 210, true, true},
-    {"IQ4_XS", lamina::GgmlType::IQ4_XS, 256, 136, true, true},
+    {"Q2_0", lamina::GgmlType::Q2_0, 64, 18, true},     {"Q4_0", lamina::GgmlType::Q4_0, 32, 18, false},
+    {"Q5_0", lamina::GgmlType::Q5_0, 32, 22, true},     {"Q8_0", lamina::GgmlType::Q8_0, 32, lamina::kQ8_0Bytes, true},
+    {"IQ4_NL", lamina::GgmlType::IQ4_NL, 32, 18, true}, {"Q3_K", lamina::GgmlType::Q3_K, 256, 110, true},
+    {"Q4_K", lamina::GgmlType::Q4_K, 256, 144, true},   {"Q5_K", lamina::GgmlType::Q5_K, 256, 176, true},
+    {"Q6_K", lamina::GgmlType::Q6_K, 256, 210, true},   {"IQ4_XS", lamina::GgmlType::IQ4_XS, 256, 136, true},
 };
 constexpr int64_t kRows = 1536, kCols = 2560;
 constexpr int kTimed = 20;
@@ -68,11 +62,6 @@ template <class F> float take(F&& run, uint8_t* out, size_t bytes, std::vector<u
 }   // namespace
 
 int main() {
-#ifdef _WIN32
-    _putenv_s("LAMINA_DEQUANT_WIDE", "1");
-#else
-    setenv("LAMINA_DEQUANT_WIDE", "1", 1);
-#endif
     const size_t n = (size_t) (kRows * kCols), bytes = n * 2;
     uint8_t* o = nullptr;
     check(cudaMalloc(&o, bytes + 16), "output");
@@ -97,8 +86,7 @@ int main() {
                  false);
             same = same && std::memcmp(wide.data(), experts.data(), bytes) == 0;
         }
-        std::printf("%-7s %s | %s %.3f ms, narrow %.3f ms\n", f.name, same ? "identical" : "DIFFERENT",
-                    f.wide ? "wide" : "narrow", ms_w, ms_n);
+        std::printf("%-7s %s | wide %.3f ms, narrow %.3f ms\n", f.name, same ? "identical" : "DIFFERENT", ms_w, ms_n);
         bad += same ? 0 : 1;
         cudaFree(db);
     }

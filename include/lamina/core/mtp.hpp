@@ -29,6 +29,7 @@
 
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/draft_pass.hpp"
+#include "lamina/core/drafter.hpp"
 #include "lamina/core/layer.hpp"
 #include "lamina/core/session.hpp"
 #include "lamina/kernels/fused_gr.hpp"
@@ -112,12 +113,10 @@ struct MtpTensor {
 /// or of another kind or shape; "" when none is (one it does not read is left alone)
 std::string mtp_tensors_problem(const std::vector<MtpTensor>& t, const ModelGeometry& g);
 
-class MtpDrafter {
+class MtpDrafter final : public Drafter {
 public:
     MtpDrafter() = default;
-    ~MtpDrafter();
-    MtpDrafter(const MtpDrafter&) = delete;
-    MtpDrafter& operator=(const MtpDrafter&) = delete;
+    ~MtpDrafter() override;
 
     /// Loads the layer (`path`: its file, the GGUF tools/mtp_rt.py writes, artifact/draft_layer.hpp; or a folder of its
     /// earlier layout; or a qwen4exp GGUF with an MTP block of the model's geometry, load_nextn) and allocates the
@@ -127,16 +126,16 @@ public:
     /// The prompt: cells [reused, n).  Its K/V skip the cells the request's attention window never reaches (prompt_kv's
     /// first_cell); the loaded layer's cells there are zeroed instead: a prompt cache keeps them with a conversation's,
     /// and a later request continued inside the prompt reads them (zeros pass the drafts the cells would, what another
-    /// conversation left there fewer).
-    void set_prompt(int64_t reused, int64_t n);
+    /// conversation left there fewer).  (The layer's K/V are the prompt cache's: the ids are not read.)
+    void set_prompt(const int64_t* ids, int64_t reused, int64_t n) override;
     /// The request's sampling.  A sampled one (a temperature above 0, no penalties) keeps its drafts by their chance
     /// to pass under the number each position is drawn with (core/draft_pass.hpp, `draft`'s `min_p`); the draft
     /// stays the layer's likeliest token.  LAMINA_DRAFT_PASS=0: by their probability, as a greedy request's.
-    void set_sampling(const lamina::kernels::SamplerParams& sp);
+    void set_sampling(const lamina::kernels::SamplerParams& sp) override;
     /// What the last round's drafts were kept by: a sampled request's chances to pass, else their probabilities
     /// (0 past its chain).
     const float* chances() const { return chances_; }
-    uint64_t vram_bytes() const { return vram_; }
+    uint64_t vram_bytes() const override { return vram_; }
     /// The layer's own K/V cells (the prompt cache stashes them with the model's).
     QsaState& kv_state() { return st_; }
     /// The weights and cells the batched prompt path computes the prompt's K/V with (after load and set_prompt_len).
@@ -148,26 +147,18 @@ public:
     bool bind(const WeightTable& wt, const NativeEmbed& embed, const NativeHead* head, const float* window_R,
               std::string& err);
 
-    /// A draft round: the window at cell `p` (its rows the window's final residuals, `tokens` its argmaxes: row t pairs
-    /// R_{p+t} with the token at p+t+1), its last accepted row `a`, the chain's limit (0: max_t - 1) and the
-    /// probability a kept draft needs.
-    struct Round {
-        const int32_t* tokens = nullptr;
-        int64_t p = 0;
-        int a = 0;
-        int max_drafts = 0;
-        float min_p = 0.0f;
-    };
-    /// Round `r`: the catch-up over the cells up to row a (the rejected rows' cells are written by the draft chain or
-    /// the next round before anything reads them), then the draft chain from row a at cells p+a+1 ... into `drafts`
+    /// Round `r` (Drafter::Round: the window's rows its final residuals, row t pairing R_{p+t} with the token at
+    /// p+t+1): the catch-up over the cells up to row a (the rejected rows' cells are written by the draft chain or the
+    /// next round before anything reads them), then the draft chain from row a at cells p+a+1 ... into `drafts`
     /// (their probabilities into `probs`, if given).  The chain goes on past a draft that is kept: one with at least
     /// the probability `min_p` under the draft layer, or in a sampled request (`set_sampling`) one whose chance to
     /// pass under its own number is at least the chance a draft of probability `min_p` has under an average number.
-    /// The drafts kept (the next window's), -1 with `err`.
-    int draft(const Round& r, int32_t* drafts, float* probs, std::string& err);
+    /// A lookup round's chain is its first draft (the round's graph makes it).  The drafts kept (the next window's), -1
+    /// with `err`.
+    int draft(const Round& r, int32_t* drafts, float* probs, std::string& err) override;
     /// A prompt window's catch-up alone: the layer's front over its T cells from `p` (their K/V) from the window's
     /// final residuals and `tokens` as a round reads them, and no draft (the prompt's own tokens come next)
-    bool catch_up(const int32_t* tokens, int64_t p, int T, std::string& err);
+    bool catch_up(const int32_t* tokens, int64_t p, int T, std::string& err) override;
 
     /// The draft head's rows gathered from the main head now (before the main GPU keeps only part of it); `bind`
     /// then takes them as they are.  All of it or nothing: a call that fails keeps no part (the split head's setup
@@ -175,16 +166,9 @@ public:
     bool bind_head(const NativeHead* head, std::string& err);
     bool has_draft_head() const { return dhead_ != nullptr; }
 
-    /// Called with each draft as soon as it is known (j = 0.., whether it is kept), while the chain goes on: the
-    /// next window's PLE rows start there.
-    std::function<void(int j, int32_t token, bool kept)> on_draft;
-
     /// Every round's, catch-up's and chain step's graph, captured now, not at their first use
     /// (Verifier::capture_all).
-    bool capture_all(std::string& err);
-
-    double ms_draft = 0;
-    int64_t rounds = 0;
+    bool capture_all(std::string& err) override;
 
 private:
     /// load's readers, which leave the same dense buffer, expert blobs and draft vocabulary: the layer's file, or a

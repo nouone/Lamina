@@ -715,7 +715,8 @@ int selftest(const std::string& dir, uint32_t rb, bool full) {
     // window after the last issue has passed, starts again with the next issue (even one the row cache serves),
     // and never shows up as a row read or changes a row. Its reads are judged against the time that passed, by what
     // they are for - no 250 ms without one, the SSDs' sleep - and by the period, never faster: a loaded machine
-    // stretches a round past the period (GitHub's Windows runner: 7 in 300 ms), so a count in a fixed sleep fails there
+    // stretches a round past the period (GitHub's Windows runner: 7 in 300 ms), and a slow disk's single read takes
+    // most of it (GitHub's Windows runner: 189 ms), so a count in a fixed sleep fails there
     {
         ng::PleReader rd;
         std::string err;
@@ -725,15 +726,16 @@ int selftest(const std::string& dir, uint32_t rb, bool full) {
         std::vector<uint32_t> rows(16);
         for (auto& r : rows) r = rng() % N;
         const auto nap = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
-        // `ms` of the keep-alive watched: its reads, and the longest time without one (from the start, between them,
-        // to the end) as the SSD sees it, less the longest this thread was held up itself (the machine's stall, not
-        // the reader's); returns the count so far
+        // The keep-alive watched until a read comes in past `ms` (2 at least), for twice `ms` at most: its reads, and
+        // the longest time without one (from the start, between them, to the end) as the SSD sees it, less the
+        // slowest read (the drive's time on it) and the longest this thread was held up itself (the machine's stall,
+        // not the reader's); returns the count so far
         const auto watch = [&](const char* what, int ms) {
             const uint64_t k0 = rd.snapshot().keepalive_reads;
-            const double t0 = now_us();
+            const double t0 = now_us(), span = ms * 1e3;
             double t = t0, prev = t0, last = t0, gap = 0, stall = 0;
             uint64_t k = k0;
-            while ((t = now_us()) - t0 < ms * 1e3) {
+            while (!(k - k0 >= 2 && last - t0 >= span) && (t = now_us()) - t0 < 2 * span) {
                 stall = std::max(stall, t - prev);
                 prev = t;
                 const uint64_t kn = rd.snapshot().keepalive_reads;
@@ -746,12 +748,12 @@ int selftest(const std::string& dir, uint32_t rb, bool full) {
             }
             gap = std::max(gap, t - last);
             const uint64_t n = k - k0;
-            // (a read counts once it completes, one at a time: a slow disk shows as the slowest read)
-            CHECK(n >= 2 && gap < 250e3 + stall,
+            // (a read counts once it completes, and the next goes out after it: a gap holds one read's time)
+            const double slowest = rd.snapshot().keepalive_us_max;
+            CHECK(n >= 2 && gap - slowest < 250e3 + stall,
                   "%s: %llu keep-alive reads in %.0f ms, %.0f ms without one (%.0f ms "
                   "this thread was held up; the slowest keep-alive read %.0f ms)",
-                  what, (unsigned long long) n, (t - t0) / 1e3, gap / 1e3, stall / 1e3,
-                  rd.snapshot().keepalive_us_max / 1e3);
+                  what, (unsigned long long) n, (t - t0) / 1e3, gap / 1e3, stall / 1e3, slowest / 1e3);
             CHECK(n <= (t - t0) / (period_ms * 1e3) + 3,
                   "%s: %llu keep-alive reads in %.0f ms, past its %.0f ms period", what, (unsigned long long) n,
                   (t - t0) / 1e3, period_ms);

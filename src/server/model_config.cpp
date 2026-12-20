@@ -676,7 +676,7 @@ void ModelReport::where() {
 
 void ModelReport::flash() {
     // Qwen3.8-Flash-Next and Qwen4-35B-A3B: their experts pinned in RAM; Flash-Next's draft layer, the other's MTP
-    // block
+    // block or a DFlash2 drafter
     const platform::RamFit ram = platform::ram_fit(m.expert_bytes);
     say("  RAM: its experts take " + gib((double) m.expert_bytes) + ", pinned");
     if (ram.too_much()) stops.push_back(ram.say("the model's experts", "a smaller quant of the model takes less"));
@@ -687,7 +687,9 @@ void ModelReport::flash() {
     const std::vector<std::string> pa = engine_args(probe);
     const std::string layer = drafter_arg(pa);   // (--drafter, or an earlier name of it)
     if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
-    else if (!layer.empty()) say("  draft layer: " + layer);
+    else if (!layer.empty())
+        say((drafter_kind(layer) == DrafterKind::DFlash2 ? "  drafts: the DFlash2 drafter " : "  draft layer: ") +
+            layer);
     else if (m.mtp_layers > 0)
         say(EngineArgs(pa).has("--no-mtp") ? "  drafts: none (--no-mtp)" : "  drafts: the file's MTP block");
 }
@@ -884,7 +886,7 @@ void ModelReport::ink_whole() {
 
 void ModelReport::layered() {
     // Hy4-flash, Qwen3.6, Qwen3.8-27B: the layers over the GPUs, the experts they cannot hold in RAM
-    const bool hy4 = family == ModelFamily::HyV4Flash;
+    const bool hy4 = family == ModelFamily::HyV4Flash || family == ModelFamily::NemoChonk;
     double vram = 0;
     for (const int i : on)
         if (const GpuInfo* g = gpu_by_index(gpus, i)) vram += (double) g->memory_mib * kMiB;

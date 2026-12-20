@@ -10,6 +10,7 @@
 #include "lamina/platform/whole_file.hpp"
 #include "log.hpp"
 #include "mcp.hpp"
+#include "model_router.hpp"
 #include "net.hpp"
 #include "params.hpp"
 #include "prometheus.hpp"
@@ -180,12 +181,21 @@ namespace {}   // namespace
 
 // ============================================================================================ the server
 // the routes, by method (below)
-void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
-void do_post(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
-void do_delete(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
-void do_options(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
+void do_get(Service* svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
+void do_post(Service* svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
+void do_delete(Service* svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
+void do_options(Service* svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
 
-HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib::Server>()) {
+HttpServer::HttpServer(Service& svc) : svc_(&svc), site_(svc.opt), http_(std::make_unique<httplib::Server>()) {
+    wire();
+}
+
+HttpServer::HttpServer(ModelRouter& router, ServiceOptions site)
+    : router_(&router), site_(std::move(site)), http_(std::make_unique<httplib::Server>()) {
+    wire();
+}
+
+void HttpServer::wire() {
     auto& h = *http_;
     h.set_payload_max_length(body_limit());
     h.set_read_timeout(kIoTimeoutS, 0);
@@ -203,7 +213,7 @@ HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib
     });
     h.set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
         // with an API key a POST's body is read only once its key is right (here, before the body: up to 256 MiB of it)
-        if (req.method == "POST" && truthy(svc_.opt.api_key) && !key_matches(given_key(req), svc_.opt.api_key)) {
+        if (req.method == "POST" && truthy(site_.api_key) && !key_matches(given_key(req), site_.api_key)) {
             Exchange x(svc_, *this, req, res);
             x.authorized();                          // the 401, as a handler gives it
             res.set_header("Connection", "close");   // the unread body is not drained
@@ -212,9 +222,9 @@ HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib
         // without an API key every request first passes the Host check (DNS rebinding); with a key a rebinding page
         // cannot authenticate, so tunnels and proxies that pass their own name keep working
         const std::string host = req.get_header_value("Host");
-        const bool any = std::find(svc_.opt.allowed_hosts.begin(), svc_.opt.allowed_hosts.end(), "*") !=
-                         svc_.opt.allowed_hosts.end();
-        if (truthy(svc_.opt.api_key) || host_allowed(host, svc_.opt.host_names, any))
+        const bool any = std::find(site_.allowed_hosts.begin(), site_.allowed_hosts.end(), "*") !=
+                         site_.allowed_hosts.end();
+        if (truthy(site_.api_key) || host_allowed(host, site_.host_names, any))
             return httplib::Server::HandlerResponse::Unhandled;
         log_line(
             "refused a request for Host " + py_repr_value(json(host)) + " from " + req.remote_addr +
@@ -255,8 +265,22 @@ HttpServer::HttpServer(Service& svc) : svc_(svc), http_(std::make_unique<httplib
         res.status = 500;
         res.set_content(py_dumps(error_json(what, "server_error"), false), "application/json");
     });
-    auto route = [this](void (*fn)(Service&, HttpServer&, const httplib::Request&, httplib::Response&)) {
-        return [this, fn](const httplib::Request& req, httplib::Response& res) { fn(svc_, *this, req, res); };
+    auto route = [this](void (*fn)(Service*, HttpServer&, const httplib::Request&, httplib::Response&)) {
+        return [this, fn](const httplib::Request& req, httplib::Response& res) {
+            if (router_ == nullptr) {
+                fn(svc_, *this, req, res);
+                return;
+            }
+            // a routed server: a GET or DELETE of the loaded model alone (kept alive for the answer); a POST
+            // resolves its own model in do_post and is given none here
+            if (fn == &do_post) {
+                fn(nullptr, *this, req, res);
+                return;
+            }
+            const int cur = router_->current();
+            const std::shared_ptr<Service> loaded = cur >= 0 ? router_->service(cur) : nullptr;
+            fn(loaded.get(), *this, req, res);
+        };
     };
     h.Get(".*", route(&do_get));
     h.Post(".*", route(&do_post));
@@ -294,7 +318,7 @@ namespace {
 json config_view(Service& svc);   // (with POST /config's, below)
 
 void get_props(Exchange& x) {
-    Service& svc = x.svc;
+    Service& svc = *x.svc;
     const std::string model = x.param("model").value_or(svc.model);
     const auto names = svc.model_names();
     if (std::find(names.begin(), names.end(), model) == names.end()) {
@@ -382,7 +406,7 @@ void get_props(Exchange& x) {
 }
 
 void get_models(Exchange& x) {
-    Service& svc = x.svc;
+    Service& svc = *x.svc;
     bool loaded = svc.loaded();
     json model = {{"id", svc.model},
                   {"object", "model"},
@@ -430,8 +454,77 @@ void get_models(Exchange& x) {
     x.reply(200, {{"object", "list"}, {"data", data}});
 }
 
+/// a routed server's /v1/models: one row per configured model, the loaded one (if any) as it is on a one-model
+/// server, the others listed with their state (unloaded, loading, failed), as llama-server's router lists them
+void get_models_routed(Exchange& x) {
+    ModelRouter& r = *x.server.router();
+    json data = json::array();
+    const int cur = r.current();
+    const int coming = r.loading();   // the model a swap is building now
+    for (int i = 0; i < (int) r.names().size(); ++i) {
+        const std::string id = r.id(i);
+        json m = {{"id", id}, {"object", "model"}, {"owned_by", "lamina"}};
+        const std::shared_ptr<Service> svc = r.service(i);
+        const std::string err = r.error(i);
+        const ModelSpec cfgm = r.spec(i);   // the profile's own facts: the model list shows them before it loads
+        if (!cfgm.name.empty()) m["name"] = cfgm.name;   // its "model_name": the label the picker shows
+        if (cfgm.context > 0) m["context_length"] = cfgm.context;
+        if (cfgm.gpus > 0) m["gpus"] = cfgm.gpus;
+        if (!cfgm.file.empty()) m["file"] = cfgm.file;   // its model file's base name: the quant the picker shows
+        if (cfgm.vision) m["vision"] = {{"image", true}};   // its profile has an image encoder (video: the loaded row's)
+        if (i == cur && svc != nullptr) {   // the loaded model: the row a one-model server gives
+            m["status"] = {{"value", "loaded"}};
+            m["meta"] = {{"n_ctx", svc->reported_ctx()}};
+            m["architecture"] = {{"input_modalities",
+                                   svc->vision == nullptr ? json::array({"text"})
+                                   : svc->vision->video_refusal().empty() ? json::array({"text", "image", "video"})
+                                                                          : json::array({"text", "image"})},
+                                  {"output_modalities", json::array({"text"})}};
+            if (svc->vision != nullptr && (!svc->vision->media_path().empty() || !svc->vision->local_files()))
+                m["meta"]["media_path"] = svc->vision->local_files() ? svc->vision->media_path() : "";
+            const std::vector<std::string> aliases = svc->aliases_now();
+            if (!aliases.empty()) m["aliases"] = aliases;
+        } else {
+            m["status"] = {{"value", i == coming ? "loading" : !err.empty() ? "failed" : "unloaded"}};
+            if (!err.empty() && i != coming) m["status"]["message"] = err;
+        }
+        data.push_back(m);
+    }
+    x.reply(200, {{"object", "list"}, {"data", data}});
+}
+
+/// a routed server's /health: the loaded model's facts, or the server's with nothing loaded
+void health_routed(Exchange& x) {
+    ServiceOptions o = x.server.site();
+    const std::shared_ptr<Service> svc = x.server.router()->service(x.server.router()->current());
+    if (svc == nullptr) {
+        x.reply(200, {{"status", "ok"},
+                      {"model", nullptr},
+                      {"images", false},
+                      {"videos", false},
+                      {"api_key", truthy(o.api_key)},
+                      {"image_generation", false},
+                      {"loaded", false},
+                      {"routed", true},
+                      {"models", x.server.router()->names()},
+                      {"service", "lamina"}});
+        return;
+    }
+    x.reply(200, {{"status", "ok"},
+                  {"max_context", svc->reported_ctx()},
+                  {"model", svc->model},
+                  {"images", svc->vision != nullptr},
+                  {"videos", svc->vision != nullptr && svc->vision->video_refusal().empty()},
+                  {"api_key", truthy(o.api_key)},
+                  {"image_generation", svc->images != nullptr},
+                  {"loaded", svc->loaded()},
+                  {"routed", true},
+                  {"models", x.server.router()->names()},
+                  {"service", "lamina"}});
+}
+
 void get_slots(Exchange& x) {
-    Service& svc = x.svc;
+    Service& svc = *x.svc;
     const bool loaded = svc.engine->alive();
     bool busy;
     int64_t in_use;
@@ -460,7 +553,7 @@ void get_slots(Exchange& x) {
 }
 
 void get_status(Exchange& x) {
-    Service& svc = x.svc;
+    Service& svc = *x.svc;
     if (!x.authorized()) return;   // #212: it shows the end of the last answer
     json s = svc.live_view().to_json();
     if (truthy(jget(s, "busy")) && jget(s, "started").is_number()) {
@@ -482,7 +575,7 @@ json media_json(const std::string& id, uintmax_t bytes) {
 
 /// GET /v1/media/<id>: whether this server still has an upload (a client checks before it names one again)
 void get_media(Exchange& x, const std::string& id) {
-    const auto bytes = x.svc.vision != nullptr ? x.svc.vision->media_bytes(id) : std::nullopt;
+    const auto bytes = x.svc->vision != nullptr ? x.svc->vision->media_bytes(id) : std::nullopt;
     if (!bytes) {
         x.reply(404, error_json("no upload " + id +
                                     " on this server (it was restarted, or later uploads took its "
@@ -742,8 +835,27 @@ void cache_delete(Exchange& x, Service& svc) {
 
 }   // namespace
 
-void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
-    Exchange x(svc, server, req, res);
+void do_get(Service* sp, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
+    if (server.router() != nullptr) {   // a routed server: the model list is the router's, whatever is loaded
+        Exchange x(sp, server, req, res);
+        if (x.path == "/v1/models" || x.path == "/models") {
+            if (x.authorized()) get_models_routed(x);
+            return;
+        }
+        if (x.path == "/health" || x.path == "/api/health") return health_routed(x);
+        if (sp == nullptr) {
+            if (!x.authorized()) return;
+            x.reply(503, error_json("no model is loaded; send a request naming one", "server_error", "no_model"));
+            return;
+        }
+    } else if (sp == nullptr) {
+        Exchange x(nullptr, server, req, res);
+        if (!x.authorized()) return;
+        x.reply(503, error_json("no model is loaded", "server_error", "no_model"));
+        return;
+    }
+    Service& svc = *sp;
+    Exchange x(&svc, server, req, res);
     const std::string& path = x.path;
     if (const auto font = after_prefix(path, "/fonts/")) {   // the web app's font (Outfit, OFL); else the system's
         const std::string name(*font);
@@ -876,18 +988,23 @@ void do_get(Service& svc, HttpServer& server, const httplib::Request& req, httpl
     }
 }
 
-void do_options(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
+void do_options(Service* sp, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
     // a CORS preflight: no credentials come with it, so no API key; the headers only for cors_origins
-    Exchange x(svc, server, req, res);
+    Exchange x(sp, server, req, res);
     res.status = 204;
     x.cors();
 }
 
 // ============================================================================================ DELETE
 
-void do_delete(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
-    Exchange x(svc, server, req, res);
+void do_delete(Service* sp, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
+    Exchange x(sp, server, req, res);
     if (!x.authorized()) return;
+    if (sp == nullptr) {
+        x.reply(503, error_json("no model is loaded; send a request naming one", "server_error", "no_model"));
+        return;
+    }
+    Service& svc = *sp;
     if (x.path == kPromptTitlePath) {   // DELETE ?hash=...: the conversation's cache goes from RAM and disk, and
                                         // its whole record with it (the title entry included)
         if (!x.own_page("conversations can be deleted from the cache")) return;
@@ -951,7 +1068,7 @@ std::string image_turn(Service& svc, images::ImageGen& gen, const images::Job& j
 }
 
 void post_images(Exchange& x, const json& req) {
-    Service& svc = x.svc;
+    Service& svc = *x.svc;
     if (svc.images == nullptr) {
         x.reply(
             404,
@@ -1007,7 +1124,7 @@ void post_settings(Exchange& x) {
     }
     json shared;
     try {
-        shared = x.svc.set_shared(req["defaults"]);
+        shared = x.svc->set_shared(req["defaults"]);
     } catch (const std::invalid_argument& e) {
         x.reply(400, error_json(e.what(), "invalid_request_error"));
         return;
@@ -1067,7 +1184,7 @@ void post_config(Exchange& x) {
     // "save": true also writes the session's values into the config file (Save configuration): the keys whose value is
     // not the one the file gives; every other key of the file stays as it is
     if (!x.own_page("the run config can be changed")) return;
-    Service& svc = x.svc;
+    Service& svc = *x.svc;
     const std::string name = u8_str(u8_path(svc.opt.config_path).filename());
     json view;
     std::vector<std::string> changed, at_start, skipped;
@@ -1208,14 +1325,14 @@ namespace {
 /// POST /v1/media: a picture's or video's bytes (the body as it is), kept so that requests name them by the answer's
 /// "url" (lamina-media:<id>) in place of sending them again every turn
 void post_media(Exchange& x, const std::string& bytes) {
-    if (x.svc.vision == nullptr) {
+    if (x.svc->vision == nullptr) {
         x.reply(400, error_json("this server reads no pictures or videos (it was started without the vision encoder), "
                                 "so it keeps no uploads",
                                 "invalid_request_error"));
         return;
     }
     try {
-        x.reply(200, media_json(x.svc.vision->put_media(bytes), bytes.size()));
+        x.reply(200, media_json(x.svc->vision->put_media(bytes), bytes.size()));
     } catch (const std::invalid_argument& e) {
         x.reply(400, error_json(e.what(), "invalid_request_error"));
     } catch (const std::exception& e) {
@@ -1242,7 +1359,7 @@ void post_media_check(Exchange& x, const std::string& body) {
     copy_video_range(req, item);
     try {
         x.no_local_images(json::array({{{"role", "user"}, {"content", json::array({item})}}}));
-        const std::shared_ptr<VideoJob> job = x.svc.plan_video_part(item, false);
+        const std::shared_ptr<VideoJob> job = x.svc->plan_video_part(item, false);
         json out = {{"object", "media"}, {"url", req["url"]}};
         if (job->file != nullptr && job->file->bytes > 0) out["bytes"] = job->file->bytes;
         x.reply(200, out);
@@ -1258,14 +1375,176 @@ void post_media_check(Exchange& x, const std::string& body) {
 
 }   // namespace
 
-void do_post(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
-    auto xp = std::make_shared<Exchange>(svc, server, req, res);
+namespace {
+
+/// what a router answers a request naming no model it serves: the name asked and the ones it has, as one message
+std::string unknown_model_text(const ModelRouter& r, const std::string& asked) {
+    std::string names;
+    for (const std::string& n : r.names()) names += (names.empty() ? "" : ", ") + n;
+    return (asked.empty() ? std::string("no model was named") : "unknown model \"" + asked + "\"") +
+           ". This server serves: " + names + ".";
+}
+
+/// a routed server's answer to a request naming no model it serves: a completion-shaped reply saying so, not an
+/// error - nothing was leased and the loaded model was not touched (the router's own message, as agreed)
+void unknown_model_reply(Exchange& x, const std::string& path, const std::string& asked, const std::string& text) {
+    const std::string id = random_hex(24);
+    if (path == "/v1/messages") {
+        x.reply(200, {{"id", "msg_" + id},
+                      {"type", "message"},
+                      {"role", "assistant"},
+                      {"model", asked},
+                      {"content", json::array({{"type", "text"}, {"text", text}})},
+                      {"stop_reason", "end_turn"},
+                      {"stop_sequence", nullptr},
+                      {"usage", {{"input_tokens", 0}, {"output_tokens", 0}}}});
+        return;
+    }
+    if (path == "/v1/responses") {
+        x.reply(200, {{"id", "resp_" + id},
+                      {"object", "response"},
+                      {"status", "completed"},
+                      {"model", asked},
+                      {"output", json::array({{"id", "msg_" + id},
+                                              {"type", "message"},
+                                              {"role", "assistant"},
+                                              {"status", "completed"},
+                                              {"content", json::array({{"type", "output_text"},
+                                                                        {"text", text},
+                                                                        {"annotations", json::array()}})}})},
+                      {"usage", {{"input_tokens", 0}, {"output_tokens", 0}, {"total_tokens", 0}}}});
+        return;
+    }
+    x.reply(200, {{"id", "chatcmpl-" + id},
+                  {"object", "chat.completion"},
+                  {"created", (int64_t) now_s()},
+                  {"model", asked},
+                  {"choices", json::array({{"index", 0},
+                                           {"message", {{"role", "assistant"}, {"content", text}}},
+                                           {"finish_reason", "stop"}})},
+                  {"usage", {{"prompt_tokens", 0}, {"completion_tokens", 0}, {"total_tokens", 0}}}});
+}
+
+/// a routed server's answer to a request whose turn was refused: the queue full or the wait's deadline (a 429, as the
+/// one-model server's queue is), the model that did not load (a 503 saying why), or the server stopping
+void join_refused_reply(Exchange& x, const JoinResult& jr, const std::string& model) {
+    if (jr.outcome == JoinOutcome::kQueueFull || jr.outcome == JoinOutcome::kTimeout) {
+        const std::string why = jr.error.empty()
+                                    ? "the server is busy: request model \"" + model + "\" again later"
+                                    : jr.error;
+        x.reply(429, error_json(why, "rate_limit_error",
+                                jr.outcome == JoinOutcome::kQueueFull ? "queue_full" : "queue_wait_timeout"),
+                json::object(), 1);
+        return;
+    }
+    const std::string why = jr.error.empty() ? "model \"" + model + "\" did not load" : jr.error;
+    log_line("503: model \"" + model + "\" did not load: " + why);
+    x.reply(503, error_json(why, "server_error", "model_load_failed"));
+}
+
+}   // namespace
+
+void do_post(Service* sp, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
+    auto xp = std::make_shared<Exchange>(sp, server, req, res);
     Exchange& x = *xp;
     if (!x.authorized()) return;
     std::string path = x.path;   // issue #55: Claude Code posts /v1/messages?beta=true
     if (kV1V1.count(path)) path = kV1V1.at(path);
     x.path = path;
     if (starts_with(path, "/v1/") && x.foreign_page(path != "/v1/media")) return;
+    // a routed server: nothing is bound yet. Every path below that needs a model resolves it here, once
+    if (sp == nullptr && server.router() != nullptr) {
+        ModelRouter& router = *server.router();
+        const auto bind_loaded = [&] {
+            const int cur = router.current();
+            const std::shared_ptr<Service> loaded = cur >= 0 ? router.service(cur) : nullptr;
+            if (loaded == nullptr) return false;
+            // the loaded model alone: the shared_ptr keeps its Service alive past a concurrent swap's unload
+            x.bind_model(loaded, nullptr);
+            return true;
+        };
+        // these name no model: they use the loaded one (POST /v1/media, /settings, /config ...)
+        const bool model_less = path == "/v1/media" || path == "/v1/media/check" || path == "/settings" ||
+                                path == "/config" || path == "/api/cache-exclusions" || path == "/lora-adapters" ||
+                                path == kPromptTitlePath || path == kConversationNamePath || path == kCacheDeletePath;
+        if (path == "/api/switch-model") {   // the dashboard's model picker: load this model now (the router's swap)
+            if (!x.control_body() || !x.own_page("the model can be switched")) return;
+            json body;
+            std::string err;
+            if (!py_loads(req.body.empty() ? "{}" : req.body, body, &err)) {
+                x.reply(400, error_json(err, "invalid_request_error"));
+                return;
+            }
+            const std::string asked = jstr(body, "model");
+            const int idx = router.resolve(asked);
+            if (idx < 0) {
+                x.reply(400, error_json(unknown_model_text(router, asked), "invalid_request_error",
+                                        "model_not_found"));
+                return;
+            }
+            JoinResult jr = router.join(idx, nullptr);
+            if (jr.outcome != JoinOutcome::kGranted) {
+                join_refused_reply(x, jr, router.id(idx));
+                return;
+            }
+            jr.lease.release();   // loaded, nothing running: the next request naming it is granted at once
+            x.reply(200, {{"status", "loaded"}, {"model", router.id(idx)}});
+            return;
+        }
+        if (path == "/load" || path == "/unload" || path == "/v1/load" || path == "/v1/unload") {
+            // a routed server loads a model when a request names it: no explicit load or unload endpoint
+            x.reply(400, error_json("this server loads models on demand: name one in a request (there is no load or "
+                                    "unload endpoint)",
+                                    "invalid_request_error", "routed_model"));
+            return;
+        }
+        if (model_less) {
+            if (!bind_loaded()) {
+                x.reply(503, error_json("no model is loaded; send a request naming one", "server_error", "no_model"));
+                return;
+            }
+        } else {
+            json body;
+            std::string err;
+            if (!py_loads(req.body.empty() ? "{}" : req.body, body, &err)) {
+                x.reply(400, error_json(err, "invalid_request_error"));
+                return;
+            }
+            if (!body.is_object()) {
+                x.reply(400, error_json("send a JSON object", "invalid_request_error"));
+                return;
+            }
+            const std::string asked = jstr(body, "model");
+            const int idx = router.resolve(asked);
+            if (idx < 0) {   // a router message, not a completion: nothing is leased, the loaded model stays
+                const std::string text = unknown_model_text(router, asked);
+                if (path == "/v1/chat/completions" || path == "/v1/messages" || path == "/v1/responses")
+                    unknown_model_reply(x, path, asked, text);
+                else
+                    x.reply(400, error_json(text, "invalid_request_error", "model_not_found"));
+                return;
+            }
+            JoinResult jr = router.join(idx, nullptr);
+            if (jr.outcome != JoinOutcome::kGranted) {
+                join_refused_reply(x, jr, router.id(idx));
+                return;
+            }
+            const std::shared_ptr<Service> bound = router.service(idx);
+            if (bound == nullptr) {   // the lease goes back with x
+                x.reply(503, error_json("the model has no service", "server_error", "no_model"));
+                return;
+            }
+            if (jr.waited_s >= 1.0)   // (a swap waited on: said, so a slow answer is not taken for a slow model)
+                log_line("model \"" + router.id(idx) + "\" ready after " +
+                         std::to_string((int) (jr.waited_s + 0.5)) + " s of queueing (a swap underway)");
+            x.bind_model(bound, std::make_shared<ModelLease>(std::move(jr.lease)));
+        }
+    }
+    if (x.svc == nullptr) {   // no model, no router: nothing can be served
+        x.reply(503, error_json("no model is loaded", "server_error", "no_model"));
+        return;
+    }
+    Service& svc = *x.svc;
     if (path == "/v1/media") {
         post_media(x, req.body);
         x.finish();

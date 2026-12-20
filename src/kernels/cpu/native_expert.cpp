@@ -1,6 +1,5 @@
-// src/kernels/cpu/native_expert.cpp - native (GGUF-form) experts on the CPU through ggml-cpu.
-// See the header.  Nothing here is Lamina arithmetic: the activation quantizers and the row dot products are
-// ggml-cpu's, so an IQ expert computes what llama.cpp's CPU backend computes for it.
+// src/kernels/cpu/native_expert.cpp - native (GGUF-form) experts on the CPU: ggml-cpu's dots, or from a layer's
+// thresholds its own kernels (the header).
 #include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/cpu/expert.hpp"
@@ -82,7 +81,8 @@ const CpuKernels& cpu_kernels() {
         k.q8k = avx2 && unset("LAMINA_NO_Q8K_AVX2");
         const char* mt_min = std::getenv("LAMINA_IQ_MT_MIN");
         if (mt_min != nullptr) k.mt_min = std::atoi(mt_min);
-        k.iq3s_one = mt_min == nullptr && !unset("LAMINA_IQ3S_MT1") && k.iq256 && !k.avx512 &&
+        const char* iq3s_one = std::getenv("LAMINA_IQ3S_MT1");
+        k.iq3s_one = mt_min == nullptr && iq3s_one != nullptr && std::atoi(iq3s_one) != 0 && k.iq256 && !k.avx512 &&
                      iq256_gather_setting() != 0 && cpu_gather_fast();
         return k;
     }();

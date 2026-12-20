@@ -82,32 +82,6 @@ const char* dense_kind_of(uint32_t type) {
 }
 using Clock = std::chrono::steady_clock;
 
-/// One Q2_0 expert's GGUF blocks -> its blob (cpu/expert.hpp; tools/mtp_rt.py's blob_of).  `gu`: 2*FF rows of H/64
-/// blocks, the gate's rows then the up's; `dn`: H rows of FF/64 blocks; a block is its fp16 scale and 16 bytes of
-/// codes.  The blob interleaves the gate/up rows (2r = gate r, 2r + 1 = up r) and keeps every row's codes in one plane,
-/// its scales in another: [gate/up codes | down codes | gate/up scales | down scales].
-void q2_blob(const uint8_t* gu, const uint8_t* dn, uint8_t* blob) {
-    namespace X = lamina::kernels::cpu;
-    uint8_t* codes = blob + X::O_GU_CODES;
-    uint8_t* scales = blob + X::O_GU_SCALES;
-    for (int r = 0; r < 2 * X::FF; ++r) {
-        const uint8_t* row = gu + (size_t) ((r & 1) ? X::FF + r / 2 : r / 2) * X::SC_GU * X::BB;
-        for (int b = 0; b < X::SC_GU; ++b, codes += X::BB - 2, scales += 2) {
-            std::memcpy(codes, row + b * X::BB + 2, X::BB - 2);
-            std::memcpy(scales, row + b * X::BB, 2);
-        }
-    }
-    codes = blob + X::O_D_CODES;
-    scales = blob + X::O_D_SCALES;
-    for (int r = 0; r < X::H; ++r) {
-        const uint8_t* row = dn + (size_t) r * X::SC_D * X::BB;
-        for (int b = 0; b < X::SC_D; ++b, codes += X::BB - 2, scales += 2) {
-            std::memcpy(codes, row + b * X::BB + 2, X::BB - 2);
-            std::memcpy(scales, row + b * X::BB, 2);
-        }
-    }
-}
-
 /// Whether `path` is a model's GGUF (a qwen4exp file: its MTP block is the draft layer, load_nextn), not the draft
 /// layer's own file
 bool model_gguf(const std::string& path) {
@@ -328,8 +302,9 @@ bool MtpDrafter::make_buffers(int64_t window, std::string& err) {
     attn_scratch_floats_ =
         (int64_t) lamina::kernels::qsa_decode_attn_scratch_floats(cap_, lamina::kernels::qsa_shapes(*g_));
     const uint64_t T = (uint64_t) max_t_, R2 = (uint64_t) step_rows(), NH = (uint64_t) g_->n_head;
-    if (!io_.tok.alloc(T * 4 + 64) || !io_.step.alloc(R2 * 4 * 4 + 64) || !io_.pos.alloc(R2 * NH * 4 + 64) ||
-        !io_.row.alloc(64) || !io_.out.alloc(T * 4 + 64) || !io_.prob.alloc(T * 4 + 64)) {
+    if (!io_.tok.alloc(T * 4 + 64) || !io_.step.alloc(R2 * lamina::kernels::kStepCount * 4 + 64) ||
+        !io_.pos.alloc(R2 * NH * 4 + 64) || !io_.row.alloc(64) || !io_.out.alloc(T * 4 + 64) ||
+        !io_.prob.alloc(T * 4 + 64)) {
         err = "mtp: mapped staging failed";
         return false;
     }
@@ -363,7 +338,7 @@ void MtpDrafter::carve(Bump& b) {
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t R2 = (uint64_t) step_rows(), R1 = kRestRows;
     tok_ = b.take<int32_t>(T);
-    step_ = b.take<int32_t>(R2 * 4);
+    step_ = b.take<int32_t>(R2 * lamina::kernels::kStepCount);
     pos_ = b.take<int32_t>(R2 * NH);
     row_ = b.take<int32_t>(4);
     ident_ = b.take<int32_t>(R1 * (uint64_t) cap_);
@@ -387,7 +362,7 @@ void MtpDrafter::carve(Bump& b) {
     kcur_ = b.take<float>(T * NKV * HD);
     vcur_ = b.take<float>(T * NKV * HD);
     attn32_ = b.take<float>(R1 * NH * HD);
-    attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
+    attn_scratch_ = b.take<float>(R1 * (uint64_t) attn_scratch_floats_);   // a query's each (qsa_decode_attn_batch)
     logits_ = b.take<float>(R1 * (uint64_t) g.n_expert);
     w_ = b.take<float>(R1 * K);
     ids_ = b.take<int32_t>(R1 * K);
@@ -490,7 +465,7 @@ bool MtpDrafter::load_file(const std::string& path, const ModelGeometry& g, uint
                 uint8_t* at = q2 ? src.data() : blob;
                 if (!file.read(g_at + e * gu_e, at, gu_e, why) || !file.read(d_at + e * dn_e, at + gu_e, dn_e, why))
                     return false;
-                if (q2) q2_blob(at, at + gu_e, blob);
+                if (q2) lamina::kernels::q2_blob(at, at + gu_e, blob);
                 return true;
             },
             err);
@@ -956,7 +931,7 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
     using namespace lamina::kernels;
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
-    const int32_t* step = step_ + row0 * 4;
+    const int32_t* step = step_ + row0 * kStepCount;
     const int32_t* pos = pos_ + row0 * NH;
     // ---- the two input branches
     if (!embed_rows(*embed_, tok_, T, emb_, cs, err)) return false;
@@ -996,7 +971,7 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     const int64_t N = g.n_embd, HC = g.hc, K = ss.k, NH = g.n_head, HD = g.head_dim;
     const QsaShapes s = lamina::kernels::qsa_shapes(g);
     const GrShapes gs{g.n_embd, g.hc};
-    const int32_t* step = step_ + step_row * 4;
+    const int32_t* step = step_ + step_row * kStepCount;
     const int32_t* pos = pos_ + step_row * NH;
     // ---- dense attention over every cell
     native_mmvq(GgmlType::Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
@@ -1113,11 +1088,11 @@ bool MtpDrafter::capture_round(int T, std::string& err) {
     const int64_t N = g_->n_embd, NH = g_->n_head;
     const auto record = [&] {
         const MappedCopy in[7] = {{tok_, io_.tok.d, T},
-                                  {step_, io_.step.d, (int64_t) 2 * T * 4},
+                                  {step_, io_.step.d, (int64_t) 2 * T * kStepCount},
                                   {pos_, io_.pos.d, 2 * T * NH},
                                   {row_, io_.row.d, 2},
                                   {Rin_, window_R_, T * HCN},
-                                  {step_ + ra * 4, io_.step.d + ra * 4, 4},
+                                  {step_ + ra * kStepCount, io_.step.d + ra * kStepCount, kStepCount},
                                   {pos_ + ra * NH, io_.pos.d + ra * NH, NH}};
         copy_from_mapped_multi(in, 7, cs_);
         if (!record_front(T, 0, cs_, err)) return false;
@@ -1156,7 +1131,7 @@ bool MtpDrafter::capture_step(int j, std::string& err) {
     const int64_t HCN = g_->hc * g_->n_embd;
     const int row = chain_row(j);
     const auto record = [&] {
-        const MappedCopy in[2] = {{step_ + row * 4, io_.step.d + row * 4, 4},
+        const MappedCopy in[2] = {{step_ + row * kStepCount, io_.step.d + row * kStepCount, kStepCount},
                                   {pos_ + row * g_->n_head, io_.pos.d + row * g_->n_head, g_->n_head}};
         copy_from_mapped_multi(in, 2, cs_);
         if (!record_front(1, row, cs_, err) || !record_rest(row, cs_, err)) return false;
@@ -1185,7 +1160,7 @@ MtpPromptKv MtpDrafter::prompt_kv() {
 
 int64_t MtpDrafter::first_cell() const { return (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0; }
 
-void MtpDrafter::set_prompt(int64_t reused, int64_t n) {
+void MtpDrafter::set_prompt(const int64_t*, int64_t reused, int64_t n) {
     prompt_len_ = n;
     const int64_t first = first_cell();
     if (first <= reused) return;
@@ -1291,8 +1266,8 @@ int MtpDrafter::draft(const Round& r, int32_t* drafts, float* probs, std::string
     int n = 1, nk = kept ? 1 : 0;
     // the chain goes on past a kept draft; draft j's K/V goes to cell p + a + j, so near the context's end it stops
     // at the last cell
-    const int chain = (int) std::min<int64_t>(r.max_drafts > 0 ? std::min(r.max_drafts, max_t_ - 1) : max_t_ - 1,
-                                              st_.max_cells - (p + a));
+    const int limit = r.lookup ? 1 : r.max_drafts > 0 ? std::min(r.max_drafts, max_t_ - 1) : max_t_ - 1;
+    const int chain = (int) std::min<int64_t>(limit, st_.max_cells - (p + a));
     for (int j = 1; j < chain && kept; ++j) {
         if (!capture_step(j, err)) return -1;
         stage_cell(chain_row(j), p + a + j);

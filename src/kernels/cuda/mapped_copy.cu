@@ -19,9 +19,10 @@ void check_launch(const char* what) {
 
 }   // namespace
 
-__global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
-                                        const float* __restrict__ w, int n, int k, float* x_out, int32_t* ids_out,
-                                        float* w_out, uint32_t* seq) {
+constexpr int kPublishThreads = 1024;
+__global__ void __launch_bounds__(kPublishThreads)
+doorbell_publish_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids, const float* __restrict__ w,
+                        int n, int k, float* x_out, int32_t* ids_out, float* w_out, uint32_t* seq) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) x_out[i] = x[i];
     if ((int) threadIdx.x < k) {
         ids_out[threadIdx.x] = ids[threadIdx.x];
@@ -37,11 +38,11 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
 
 void doorbell_publish(const float* x, const int32_t* ids, const float* weights, int64_t n, int64_t k, float* x_out,
                       int32_t* ids_out, float* weights_out, uint32_t* d_seq, void* stream) {
-    if (k > 1024) {
-        refuse("doorbell_publish: k too large");
+    if (k > kPublishThreads) {
+        refuse("doorbell_publish: k %lld past the kernel's %d threads", (long long) k, kPublishThreads);
     }
-    doorbell_publish_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, weights, (int) n, (int) k, x_out, ids_out,
-                                                                   weights_out, d_seq);
+    doorbell_publish_kernel<<<1, kPublishThreads, 0, (cudaStream_t) stream>>>(x, ids, weights, (int) n, (int) k, x_out,
+                                                                              ids_out, weights_out, d_seq);
     check_launch("doorbell_publish");
 }
 

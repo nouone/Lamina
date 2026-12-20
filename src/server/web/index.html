@@ -22,6 +22,13 @@
   <div class="st-header">
   <span class="st-header__brand">Lamina</span>
   <nav class="st-tabs" role="tablist" aria-label="Views">
+    <div class="model-wrap" id="model-wrap" hidden>
+      <button type="button" class="model-pick" id="model-btn" aria-haspopup="dialog" aria-expanded="false">
+        <svg class="st-icon st-icon--sm" aria-hidden="true"><use href="web/sprite.svg#i-layers"/></svg>
+        <span id="model-btn-name">Model</span>
+      </button>
+      <div class="model-menu" id="model-menu" role="dialog" aria-label="Models" hidden></div>
+    </div>
     <button class="st-tab" role="tab" id="tab-btn-chat" aria-controls="view-chat" aria-selected="true" data-tab="chat">
       <svg class="st-icon st-icon--sm"><use href="web/sprite.svg#i-chat"/></svg>Chat</button>
     <button class="st-tab" role="tab" id="tab-btn-images" aria-controls="view-images" aria-selected="false" data-tab="images" hidden>

@@ -77,6 +77,7 @@ bool native_mmvq_il_jobs(int ggml_type, const MmvqJob* jobs, int n_jobs, int n_i
 // nb = n_in / 32 blocks; int32 bm[nb][8][CP] (block-major), int32
 // pm[8][nb][CP] (position-major), float d[nb][CP] (each block's scale as the dots read it, __low2float of ds).
 constexpr int native_q8_1_il_cp(int ncols) { return ncols <= 2 ? 2 : ncols <= 4 ? 4 : 8; }
+static_assert(native_q8_1_il_cp(kMmvqMaxCols) >= kMmvqMaxCols, "the interleaved copy holds a window's columns");
 /// The copy's alignment: its readers load 8 and 16 bytes at a time
 inline constexpr std::size_t kQ81IlAlign = 16;
 std::size_t native_q8_1_il_bytes(int n_in, int ncols);
@@ -110,12 +111,13 @@ Q81Out native_q8_1_out(void* x_q8_1, void* x_il, int n_in, int ncols);
 // tensor-core kernels where their table takes the format, rows and columns (native_mma.hpp: native_mmvq's output to
 // float rounding); else, bitwise native_mmvq's output, kernels in which a warp takes 1, 2 or 4 rows, reading 2+ columns
 // from the interleaved copy, where they are the faster on the RTX 3090 (a table by format, columns and rows: IQ4_XS,
-// Q4_K, Q5_K, Q6_K and Q8_0 matrices of 2+ columns and 2048+ rows, IQ3_S ones), and native_mmvq otherwise.
+// Q4_K, Q5_K, Q6_K and Q8_0 matrices of 2+ columns and 2048+ rows, Q8_0's of 2 columns from 4096, IQ3_S ones; an
+// RTX 50 its own rows a warp for IQ4_XS's 8192-12287), and native_mmvq otherwise.
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream, bool tensor_cores = true);
 // Whether native_mmvq_il without the tensor cores runs a kernel of its own for that format, row count and column
 // count (else it is native_mmvq, and the interleaved copy is not read).
-bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols) noexcept;
+bool native_mmvq_il_takes(int ggml_type, int n_out, int ncols);
 // Tests and benchmarks: every native_mmvq_il call takes `rows` a warp (0: the tables), and with `one` 1 column too;
 // rows other than 0 keep the tensor-core kernels out.
 void native_mmvq_il_tune(int rows, bool one);

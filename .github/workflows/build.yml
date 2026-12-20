@@ -54,6 +54,10 @@ jobs:
       - name: OpenSSL's headers
         if: matrix.os == 'linux'
         run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends libssl-dev
+      # on PATH before ccache-action, which then skips its own install (it unpacks with an unzip Git Bash lacks)
+      - name: ccache
+        if: matrix.os == 'win'
+        run: python .github/ci.py ccache --dest "${{ runner.temp }}/ccache"
       - uses: hendrikmuhs/ccache-action@v1.2.25   # the v1.2 tag still runs on Node.js 20
         with:
           key: ${{ matrix.os }}-${{ matrix.cpu }}

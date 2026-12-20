@@ -139,6 +139,10 @@ public:
         host_rows_ = on;
     }
     const float* final_R_host() const { return io_.rows.h; }
+    /// The DFlash2 drafter's rows (core/dflash.hpp), after init and before capture_all: every window writes its row t's
+    /// attention input at trunk layer layers[k] (the layer's input after the hyper-connections' mix) to
+    /// out + (t * layers.size() + k) * n_embd
+    void set_taps(const std::vector<int64_t>& layers, float* out);
     /// The head's logits of the last window's first `T` tokens, T * n_vocab floats, copied to host memory `out` (the
     /// head's logits before any sampling or penalty; a split head's need `set_logits_wanted`).
     bool copy_logits(int T, float* out, std::string& err) const;
@@ -370,6 +374,9 @@ private:
     float* head_full_ = nullptr;         // T whole logits rows (a split head, when wanted)
     uint32_t hand_n_ = 0, done_n_ = 0;   // the split head's counts so far
     bool host_rows_ = false;
+    std::vector<int> tap_of_;   // set_taps: a layer's index among the drafter's taps, -1 where none
+    int n_taps_ = 0;
+    float* taps_ = nullptr;
     int32_t ahead_tok_[lamina::kernels::kVerifyMaxT] = {};   // the tokens ple_ahead read for
     Stream copy_;                                            // the copy engine's stream (DMA of missed experts)
     struct FlagSet {
@@ -470,8 +477,9 @@ private:
     DeviceBuffer xk_dev_;         // --expert-math exact: the window's Q8_K rows for the hits (their own allocation)
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_logits_ = nullptr;
-    uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
-    int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
+    uint8_t* arg_scratch_ = nullptr;      ///< argmax_rows' partials and counters
+    uint8_t* sample_scratch_ = nullptr;   ///< sample_tokens' split lists (null: a vocabulary it does not split)
+    int32_t* one_ = nullptr;              ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;   // T * NG_HIST * NG_HC_DIM
     // the PLE block's projections (keys T * NG_HC_DIM, values T * n_embd) and the rest of the block's rows

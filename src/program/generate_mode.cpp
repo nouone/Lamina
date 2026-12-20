@@ -39,6 +39,8 @@ int GenerateMode::prompt() {
     double prefill_batched_ms = 0;
     if (rv.prefill_chunk > 0 && n_prompt > 1) {
         const int64_t n_batched = n_prompt - 1;
+        // the DFlash2 drafter's rows before the buffers are sized: a split's later stages hold those of their layers
+        if (!rv.dflash.empty()) prefill.taps = &dflash.prompt_taps();
         if (!pp.setup(o, rv, eng.prompt_inputs(), err) || !pp.take_for(n_batched, n_batched, err)) {
             std::fprintf(stderr, "lamina: %s\n", err.c_str());
             return 1;
@@ -85,6 +87,10 @@ int GenerateMode::prompt() {
             a = b;
         }
         prefill.should_stop = nullptr;
+        if (!rv.dflash.empty() && !dflash.inject_prompt(n_batched, err)) {
+            std::fprintf(stderr, "lamina: %s\n", err.c_str());
+            return 1;
+        }
         // refill the lent slots from the arena and give them back to the decode tiers
         const size_t n_lent[3] = {pbuf.loan.lent.size(), pbuf.loan2.lent.size(), pbuf.loan3.lent.size()};
         const Clock::time_point tr = Clock::now();
@@ -181,8 +187,8 @@ int GenerateMode::decode() {
     }
     mem_mark("the head and the prompt path");
     lamina::core::Verifier ver;
-    const bool use_mtp = !rv.mtp.empty();
-    if (!eng.make_verifier(ver, use_mtp)) {
+    lamina::core::Drafter* const drafter = eng.drafter();
+    if (!eng.make_verifier(ver)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
     }
@@ -196,13 +202,13 @@ int GenerateMode::decode() {
         run_smp.seed = o.seed;
         const lamina::kernels::SamplerParams sp = lamina::program::sampler_params(run_smp);
         ver.set_sampling(sp);
-        mtp.set_sampling(sp);
+        if (drafter != nullptr) drafter->set_sampling(sp);
     }
     mem_mark("the verifier and the drafter's binding");
     ver.set_host_rows(!o.window_hashes.empty());
     eng.hook_verifier(ver);
     // every window's graph and the draft layer's, captured before the decode's clock runs
-    if (!ver.capture_all(err) || (use_mtp && !mtp.capture_all(err))) {
+    if (!ver.capture_all(err) || (drafter != nullptr && !drafter->capture_all(err))) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
     }
@@ -244,7 +250,7 @@ int GenerateMode::decode() {
     lamina::spec::SuffixDrafter lookup(o.spec_lookup, 32, o.spec_lookup > 0 ? (size_t) (n_prompt + max_new) + 16 : 16);
     if (o.spec_lookup > 0)
         for (int64_t t : o.tokens) lookup.append((int32_t) t);
-    DecodeRound dr(ver, mtp, drive, lookup, rounds, o, rv.eos_ids, rv.max_context, rv.adapt_every, use_mtp);
+    DecodeRound dr(ver, drafter, drive, lookup, rounds, o, rv.eos_ids, rv.max_context, rv.adapt_every);
     int64_t lookup_rounds = 0, lookup_drafts = 0, lookup_ok = 0;
     const double pool_ms0 = drive.cpu_ms;
     const int64_t misses0 = drive.d.multi_misses, entries0 = drive.d.multi_entries;
@@ -406,9 +412,10 @@ int GenerateMode::decode() {
                     "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
                     drive.d.pcie_num, lamina::core::kPcieShareOne);
     (void) pool_ms0;
-    if (use_mtp && rounds > 0)
-        serve_print("%-24s %.3f ms/round drafting (%lld rounds), %.0f MiB of VRAM\n", "mtp",
-                    mtp.ms_draft / (double) mtp.rounds, (long long) mtp.rounds, (double) mtp.vram_bytes() / kMiB);
+    if (drafter != nullptr && drafter->rounds > 0)
+        serve_print("%-24s %.3f ms/round drafting (%lld rounds), %.0f MiB of VRAM\n",
+                    rv.dflash.empty() ? "mtp" : "dflash", drafter->ms_draft / (double) drafter->rounds,
+                    (long long) drafter->rounds, (double) drafter->vram_bytes() / kMiB);
     drive.d.host_res = host_res.data();   // the verifier's snapshot goes with it
     return 0;
 }

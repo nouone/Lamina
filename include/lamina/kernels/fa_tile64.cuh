@@ -26,6 +26,7 @@ __device__ __forceinline__ int p_at(int r, int j) { return r * kBc + ((j ^ ((r >
 
 /// K and V in two stages each (S halves a cell), the probabilities, the m-tiles' two warps' maxima and sums
 template <int S> struct __align__(16) Smem {
+    static_assert(S % 64 == 0, "fa64: a cell's 16-byte chunks swizzle in eights (kv_at)");
     __half k[2][kBc * S];
     __half v[2][kBc * S];
     __half p[kRows * kBc];
@@ -35,6 +36,7 @@ template <int S> struct __align__(16) Smem {
 /// cells [0, n) of a head's K or V (D halves a cell, one after the other) into a tile through cp.async, zeros past
 /// them (which the mask keeps out)
 template <int D, int S> __device__ __forceinline__ void load_tile(__half* dst, const __half* src, int n) {
+    static_assert(S % 64 == 0 && D % 8 == 0 && D <= S, "fa64::load_tile: a cell's 16-byte chunks within its stride");
     for (int i = (int) threadIdx.x; i < kBc * (D / 8); i += (int) blockDim.x) {
         const int c = i / (D / 8), j = i % (D / 8);
         __half* d = dst + kv_at<S>(c, j);

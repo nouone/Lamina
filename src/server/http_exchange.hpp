@@ -18,6 +18,7 @@
 
 namespace lamina {
 class HttpServer;
+class ModelLease;
 }
 
 namespace lamina::http {
@@ -100,11 +101,13 @@ struct Watch;
 /// one request: its answer, its monitor record, its client watch, what it holds (given back by finish())
 class Exchange {
 public:
-    Exchange(Service& svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
+    Exchange(Service* svc, HttpServer& server, const httplib::Request& req, httplib::Response& res);
     /// every way out, an exception past do_post's handlers too: what the request held is given back
     ~Exchange();
 
-    Service& svc;
+    /// the model this request is served by: on a routed server, the one its turn was granted (null before that, and
+    /// for a request that never reached a model: its model was unknown, or it is a server-level answer)
+    Service* svc;
     HttpServer& server;
     const httplib::Request& req;
     httplib::Response& res;
@@ -114,10 +117,21 @@ public:
     std::shared_ptr<json> record;     // #332: this request's monitor record, when the monitor is on
     std::shared_ptr<Cancel> cancel;   // (before watch: its thread reads it until watch is gone)
     std::shared_ptr<Watch> watch;     // #430 #431: cancels the request when its client hangs up
+    /// a routed server's hold on the model this request was granted (model_router.hpp): released at finish(),
+    /// null on the one-model server and for a request that never reached a model
+    std::shared_ptr<ModelLease> lease;
+    /// the model's Service, kept alive with the lease: the router drops its own copy when it ends the model
+    std::shared_ptr<Service> model;
     bool reserved = false, streaming = false, finished = false;
 
     std::string header(const char* name) const { return req.get_header_value(name); }
     std::optional<std::string> param(const char* name) const;
+    /// a routed server: the model the request's turn was granted, and the router's hold on it until finish()
+    void bind_model(Service& model, std::shared_ptr<ModelLease> held);
+    void bind_model(std::shared_ptr<Service> model, std::shared_ptr<ModelLease> held);
+    /// the server-level options a model-less answer reads (an API key, CORS, the Host check): the bound model's,
+    /// else the server's own
+    const ServiceOptions& opts() const;
     /// fields of the request's monitor record
     void note(const json& values);
     /// #321: the CORS headers, for an API path and an origin the config lists in cors_origins

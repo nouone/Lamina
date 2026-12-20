@@ -17,7 +17,8 @@ bool built();
 bool supported(int ggml_type);
 /// `supported`, and on every visible GPU llama.cpp's MMQ has a tile for this type and a weight matrix of `w_rows` rows
 /// that fits the card's shared memory - the test its tile choice makes, which aborts the process ("J_best=0") when
-/// nothing fits.  false (said once per type) keeps that product off MMQ (the Qwen3.6 path asks it).
+/// nothing fits.  false (said once per type) keeps that product off MMQ (the Qwen3.6 path asks it); false too where the
+/// process sees more GPUs than llama.cpp's per-device tables hold (16), whose MMQ refuses a GPU past them.
 bool fits(int ggml_type, int64_t w_rows);
 /// The activation image a weight format's products read (quantize()'s layout of scales and sums): formats of one
 /// layout share an image of the same rows - but native_fp4's, whose image on such a card is FP4's own.  -1 for a

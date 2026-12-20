@@ -86,7 +86,7 @@ __global__ void k_bf16_to_f16(uint16_t* w, int64_t n) {
     if (i >= n) return;
     const unsigned bits = (unsigned) w[i] << 16;
     const __half h = __float2half(__uint_as_float(bits));
-    w[i] = *reinterpret_cast<const uint16_t*>(&h);
+    w[i] = __half_as_ushort(h);
 }
 
 /// the sum of a block's partial sums: `v` this thread's, `part` a double a warp in shared memory

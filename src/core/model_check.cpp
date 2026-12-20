@@ -347,8 +347,10 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g_out, int64_
     if (moe && !lamina::kernels::native_router_topk_supported(g.n_expert, g.n_expert_used))
         return "qwen35moe.expert_count = " + std::to_string(g.n_expert) +
                " at expert_used_count = " + std::to_string(g.n_expert_used) + ", the router kernels are compiled for " +
-               std::to_string(lamina::kernels::kRouteExperts) + " at " + std::to_string(lamina::kernels::kRoutePicks) +
-               " and " + std::to_string(lamina::kernels::kRouteA3BExperts) + " at " +
+               std::to_string(lamina::kernels::kRouteExperts) + " and " +
+               std::to_string(lamina::kernels::kRoutePrunedExperts) + " at " +
+               std::to_string(lamina::kernels::kRoutePicks) + " and " +
+               std::to_string(lamina::kernels::kRouteA3BExperts) + " at " +
                std::to_string(lamina::kernels::kRouteA3BPicks);
     // each tensor's type as load() reads it (q36_load.cpp): f32 (upload_f32), mat (the native MMVQ), the experts
     FirstProblem fp(m);
@@ -698,6 +700,7 @@ std::string model_file_problem(const std::string& path, const FileCheckOptions& 
             case ModelFamily::Qwen35: return qwen35_file_problem(GgufModel(shards));
             case ModelFamily::HyV4Flash: return hy4_file_problem(GgufModel(shards), o);
             case ModelFamily::Inkling2: return inkling2_file_problem(GgufModel(shards), o);
+            case ModelFamily::NemoChonk: return {};
             default: return flash_file_problem(shards, o);
         }
     } catch (const std::exception& e) {

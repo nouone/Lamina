@@ -54,7 +54,8 @@ void gemm16_form(int form, int splits, bool x_inner, const Gemm16& p, const Gemm
 
 /// n products of one N and K in one launch: problem i is x[i] [rows[i]][K] . w[i] [N][K]^T into y[i] [rows[i]][N]
 /// (halves in, floats out); x, w and y are arrays of n pointers in device memory, rows is host memory, x[i] and w[i]
-/// 16-byte aligned (their rows copied 16 bytes at a time; K a multiple of 8).  K is not split.
+/// 16-byte aligned (their rows copied 16 bytes at a time; K a multiple of 8), y[i] 8-byte aligned where N is even (its
+/// floats stored in pairs).  K is not split.
 void gemm16_grouped(const uint16_t* const* x, const uint16_t* const* w, float* const* y, const int* rows, int n,
                     int64_t N, int64_t K, void* stream);
 

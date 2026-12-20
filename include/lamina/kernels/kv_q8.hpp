@@ -2,7 +2,7 @@
 //
 // The FP16 KV pools cost 2 x 12,288 bytes per token over Flash-Next's 12 QSA layers, 6 GiB at 262K. This stores K
 // and V as int8 codes with one FP16 scale per 64 values (per cell, per KV head):
-//     scale = fp16(max|x| / 127),  code = clamp(rint(x / scale), -127, 127),  x' = fp16(code * scale)
+//     scale = fp16(max|x| / 127),  code = clamp(rint(x / scale), -127, 127),  x' = code * scale
 // Per layer and token: 2 KV heads x 256 values x (K, V) = 1,024 values -> 1,024 B of codes + 32 B of scales,
 // instead of 2,048 B in FP16. Over Flash-Next's 12 QSA layers: 12,672 B/token instead of 24,576 (3.1 GiB at 262K).
 //

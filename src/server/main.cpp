@@ -20,6 +20,7 @@
 #include "log.hpp"
 #include "mcp.hpp"
 #include "model_config.hpp"
+#include "model_router.hpp"
 #include "net.hpp"
 #include "params.hpp"
 #include "process.hpp"
@@ -1344,6 +1345,8 @@ int serve(Service& svc, const json& cfg, const ServerOptions& so, const CommandL
     return drained ? 0 : kExitNotDrained;
 }
 
+int serve_routed(json& file_cfg, const ServerOptions& so, const CommandLine& cl);
+
 int run(int argc, char** argv) {
     no_throttle_self();   // #691: a minimized console window must not slow the engine down
     if (const std::optional<int> early = answer_early(argc, argv)) return *early;
@@ -1372,6 +1375,18 @@ int run(int argc, char** argv) {
     install_stop_handlers();
     if (attached) return bench_attached(cl, bench_opts);
     json file_cfg = read_file_config(cl);
+    // a master config (its "models" list): several models, one loaded at a time, chosen by each request's "model" (a
+    // run with a model of its own - -m, a profile without "models" - stays the one-model server below)
+    if (file_cfg.contains("models") && !cl.check && !cl.bench) {
+        if (jget(file_cfg, "args").is_array() || !jstr(file_cfg, "model").empty() ||
+            cl.settings.contains("model") || !cl.engine.empty())
+            usage_error("a config with \"models\" serves the models it lists: no -m, engine options or \"args\" of its own "
+                        "(each profile has its own)");
+        json master = file_cfg;
+        merge_settings(master, cl.settings);
+        const ServerOptions so = server_options(master, cl);
+        return serve_routed(master, so, cl);
+    }
     // the settings: the preset's (with -m, or a config's "model" when it has no "args"), the file's over them, the
     // command line's over both
     json given = file_cfg;
@@ -1548,6 +1563,186 @@ int run(int argc, char** argv) {
         hub->start();
     }
     return serve(svc, cfg, so, cl, st, hub, bench_cfg, bench_opts);
+}
+
+/// one configured model, built: its tokenizer and chat template, its engine and image encoder, its Service. The
+/// startup path above, called once per model by the router (serve_routed). Throws: a ConfigError or the engine's own
+/// failure, said by the caller. `preset_base`: the Settings view's preset (the one model's own on the routed path)
+std::shared_ptr<ModelHandle> build_model(const json& entry_cfg, const json& file_cfg, const ServerOptions& so,
+                                         const CommandLine& cl, bool mock, bool bench, json& preset_base) {
+    json cfg = entry_cfg;
+    // the model's file: its tokenizer and chat template (and, for the engine, its weights)
+    const std::string gguf = mock ? config_path(cfg, jstr(cfg, "tokenizer")) : model_file(cfg);
+    if (gguf.empty()) throw ConfigError("the config's args name no model file (--native <gguf>)");
+    std::shared_ptr<Tokenizer> tok(Tokenizer::from_gguf(gguf).release());
+    if (!mock) {   // Flash-Next's draft layer and Inkling 2's drafter, found beside the model
+        if (const std::string w = resolve_draft_layer(cfg, tok->architecture); !w.empty()) say(w);
+        if (const std::string w = resolve_drafter(cfg, tok->architecture); !w.empty()) say(w);
+    }
+    std::vector<GpuInfo> gpus = nvidia_gpus();
+    std::string lend_no;
+    {
+        const json& v = jget(cfg, "vision");
+        std::string arch = tok->architecture;
+        if (!mock && v.is_object() && truthy(jget(v, "lend"))) arch = read_model(gguf, true).arch;
+        settle_vision_gpu(cfg, gpus, arch, lend_no, false);
+    }
+    Started st = start_engine(cfg, file_cfg, so, *tok, gpus, lend_no, mock, bench);
+    if (const std::string file = jstr(cfg, "chat_template_file"); !file.empty()) {   // in place of the GGUF's
+        const std::filesystem::path path = u8_path(config_path(cfg, file));
+        std::string text;
+        if (!lamina::platform::read_whole_file(path, text))
+            throw ConfigError("\"chat_template_file\": cannot read " + u8_str(path));
+        tok->set_chat_template(text);
+        log_line("chat template: " + u8_str(path));
+    }
+    auto tpl = std::make_shared<ChatTemplate>(tok->chat_template, tok->form);
+    const bool fit = jget(cfg, "fit_max_tokens") != false;
+    auto svc = std::make_shared<Service>(st.engine, *tok, tpl,
+                                         default_model_name(cfg, family_key(tok->architecture, tok->embedding_length)),
+                                         st.vision, st.sampling_defaults, fit);
+    configure_service(*svc, cfg, so, *tok, mock, st);
+    settings_view(*svc, cfg, preset_base, cl);
+    auto h = std::make_shared<ModelHandle>();
+    h->svc = svc;
+    h->keep = tok;   // the Service borrows *tok: the tokenizer outlives it
+    svc->keep = tok;   // and outlives a request's reference to the Service, once the router drops this handle
+    const std::shared_ptr<Engine> engine = st.engine;
+    h->unload = [engine] { engine->close(); };
+    return h;
+}
+
+/// a routed server: several models, one loaded at a time (model_router.hpp). No model is built at the start: the
+/// first request naming one builds it, and a request naming another swaps the loaded one out. The HTTP side's
+/// server-level options (its API key, CORS, the Host check) come from the master config, which names no model itself.
+/// `file_cfg`: the master config, whose "models" list the router reads. Exit code as serve()'s
+int serve_routed(json& file_cfg, const ServerOptions& so, const CommandLine& cl) {
+    std::vector<ModelEntry> entries;
+    try {
+        entries = read_models(file_cfg);
+    } catch (const ConfigError& e) {
+        log_err(std::string("config ") + e.what());
+        return 1;
+    }
+    std::vector<ModelSpec> specs;
+    for (const ModelEntry& e : entries) specs.push_back(e.spec);
+    // the profiles are built on demand: each its own config, its folder's relative paths (config_base), its view
+    std::vector<json> profiles;
+    for (const ModelEntry& e : entries) profiles.push_back(e.cfg);
+    // every profile's engine options, read now (the engine's own parser, nothing loaded): a stray word in a profile's
+    // args is said here, in a second, not after the GPU has been filled at the first request naming that model
+    {
+        bool bad = false;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            json merged = file_cfg;
+            merged.erase("models");
+            merge_settings(merged, profiles[i]);
+            if (jstr(merged, "engine") == "mock") continue;   // no engine to ask
+            std::vector<std::string> line = engine_args(merged);
+            // argv[0] is the program's name (the parser reads from 1), and the engine always runs --serve (engine.cpp
+            // start() builds the same line): the check reads what the start will
+            line.insert(line.begin(), {"lamina-engine", "--serve"});
+            std::vector<char*> argv;
+            for (std::string& w : line) argv.push_back(w.data());
+            argv.push_back(nullptr);
+            if (lamina::program::check_args((int) line.size(), argv.data()) == 0) continue;
+            log_err("model \"" + entries[i].spec.id + "\" (" +
+                    (entries[i].path.empty() ? std::string("its profile") : entries[i].path) +
+                    "): the engine refuses this profile's args (its line is above). Fix the profile, then start again");
+            bad = true;
+        }
+        if (bad) return 2;
+    }
+    // one model at a time: the swap ends the loaded one and then starts the next (the engines share one serve_io)
+    std::shared_ptr<McpHub> hub;
+    try {
+        hub = hub_from_config(file_cfg, config_path(file_cfg, jstr(file_cfg, "mcp_config")));
+    } catch (const std::invalid_argument& e) {
+        log_err(e.what());
+        return 1;
+    }
+    // one monitor at a time: each model gets its own when it loads, and its Service closes it when the model is
+    // swapped out (Service::~Service closes its telemetry) - so the Monitor follows the loaded model
+    const auto lat = std::make_shared<prometheus::Latencies>();
+    ModelRouter router(specs, ModelRouter::Hooks{[&](int i) -> std::shared_ptr<ModelHandle> {
+        json cfg = profiles[(size_t) i];
+        // the server-level keys a profile does not set come from the master config; the profile's own win
+        json merged = file_cfg;
+        merged.erase("models");
+        merge_settings(merged, cfg);
+        json preset_base = json::object();
+        const bool mock = jstr(merged, "engine") == "mock";
+        std::shared_ptr<ModelHandle> h = build_model(merged, cfg, so, cl, mock, cl.bench, preset_base);
+        Service& s = *h->svc;
+        s.telemetry = std::make_shared<Telemetry>(
+            [&s] {
+                return json{{"tok_s", s.tok_s()},
+                            {"tok_s_mean", s.tok_s_mean()},
+                            {"prefill_tok_s_mean", s.prefill_tok_s_mean()}};
+            },
+            s.opt.gpu_index, s.opt.gpu_indices);
+        if (hub != nullptr) s.mcp = hub;
+        s.observe_latencies = [lat](std::optional<double> ttft, int64_t n, double decode_s, double total_s) {
+            lat->observe(ttft, n, decode_s, total_s);
+        };
+        return h;
+    }}, so.max_queue.is_null() ? std::nullopt : std::optional<int64_t>(so.max_queue.get<int64_t>()),
+                        so.queue_timeout.is_null() ? std::nullopt : std::optional<double>(so.queue_timeout.get<double>()));
+    // the first model in the list starts loaded: a request naming it runs at once, the others swap it in on demand
+    // (the router says itself whether the load worked, on the console)
+    if (!specs.empty()) {
+        JoinResult first = router.join(0);
+        if (first.outcome == JoinOutcome::kGranted)
+            first.lease.release();   // loaded, nothing running: its next request is granted at once
+        else
+            log_line("the server starts without a loaded model: the first request naming one loads it");
+    }
+    if (hub != nullptr) {
+        log_line("starting " + std::to_string(hub->servers.size()) + " MCP server" +
+                 (hub->servers.size() != 1 ? "s" : "") + " for the web app's chat: " + server_names(*hub));
+        hub->start();
+    }
+    // the server-level options a model-less answer reads (an API key, CORS, the Host check): the master config's, and
+    // the readiness probe's own
+    ServiceOptions site;
+    site.api_key = so.api_key;
+    site.cors_origins = origins_of(jget(file_cfg, "cors_origins"), "cors_origins", true);
+    site.trusted_origins = origins_of(jget(file_cfg, "trusted_origins"), "trusted_origins", false);
+    const char* env_hosts = std::getenv("LAMINA_ALLOWED_HOSTS");
+    site.allowed_hosts = allowed_hosts_of(jget(file_cfg, "allowed_hosts"), env_hosts != nullptr ? env_hosts : "");
+    site.host_names = host_names_for(so.host, site.allowed_hosts, site.trusted_origins);
+    HttpServer http(router, site);
+    http.latencies = lat;
+    auto stop_all = [&] {
+        http.stop();
+        if (hub != nullptr) hub->close();
+    };
+    const std::string& host = so.host;
+    try {
+        http.bind(host, so.port);
+    } catch (const std::exception& e) {
+        say_usage_error(e.what());
+        stop_all();
+        return 2;
+    }
+    http.start();
+    const int bound = http.port();
+    const std::string here = host == "0.0.0.0" || host.empty() || host == "::" ? "127.0.0.1" : host;
+    say("ready: http://" + here + ":" + std::to_string(bound) +
+        "/v1  (routed: " + std::to_string(specs.size()) + " model" + (specs.size() == 1 ? "" : "s") +
+        ", one loaded at a time; a request's \"model\" picks it" + (truthy(site.api_key) ? ", API key required" : "") +
+        ")");
+    say("       models: " + join(router.names(), ", ") +
+        (router.current() >= 0 ? "  (loaded: " + router.id(router.current()) + ")" : "  (none loaded yet)"));
+    if (!cl.bench)
+        say("       open http://" + here + ":" + std::to_string(bound) +
+            "/ in a browser to chat; close this window to stop the server");
+    while (g_stops.load() == 0) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    say("\n[lamina] Stopping server...");
+    stop_all();
+    g_finished = true;
+    log_line("[lamina] Stopped");
+    return 0;
 }
 
 }   // namespace

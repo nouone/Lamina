@@ -108,8 +108,8 @@ inline int64_t qsa_max_selection_width(const QsaShapes& s) { return s.idx_top_k 
 /// exactly why they live in one buffer with one writer: `qsa_step_fill` computes all four from `pos`, so a caller
 /// cannot update one and forget another.
 ///
-/// It is written by a plain H2D copy of four int32 from pinned memory, which IS capturable and re-reads its
-/// source at replay - so the same buffer works in a captured graph and in a direct launch.
+/// It is written by the caller's copy: in the graphs copy_from_mapped_multi, a kernel that re-reads mapped memory at
+/// replay - so the same buffer works in a captured graph and in a direct launch; on the prompt path one copy a chunk.
 enum QsaStep : int {
     kStepPos = 0,     ///< the new cell's sequence position
     kStepNKv = 1,     ///< pos + 1: how many cells are in the cache
@@ -127,13 +127,13 @@ void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s);
 /// pointer a DEVICE pointer.
 ///
 ///   tail      (idx_block - 1, idx_dim) f32  the RAW tail: cells of the block being filled, slot = pos % idx_block
-///   dead      (idx_dim,) f32                the spare slot's key, = rms_norm(raw key of cell 0), CONSTANT
-///   pooled    (max_cells/idx_block + 1, idx_dim) f32  block b at row b, the spare slot at row n_bid
+///   dead      (idx_dim,) f32                the open block's key, = rms_norm(raw key of cell 0), CONSTANT
+///   pooled    (max_cells/idx_block + 1, idx_dim) f32  block b at row b once it completes
 ///
-/// The spare slot MOVES: it is at row `n_bid`, and `n_bid` grows by one on every block completion.  It is also
-/// constant in value, because it is derived from cell 0's raw key and the rotation at position 0 is the identity -
-/// which is what makes a tail of three keys sufficient.  A design that pooled only from the tail could not produce
-/// this key at all after the first block.
+/// Every query scores the open block (n_bid) with `dead`, whatever its cells: the reference's spare slot, which moves
+/// to row n_bid on every block completion and holds cell 0's key.  That key is constant, because it is derived from
+/// cell 0's raw key and the rotation at position 0 is the identity - which is what makes a tail of three keys
+/// sufficient.  A design that pooled only from the tail could not produce this key at all after the first block.
 struct QsaIndexerBuffers {
     float* tail = nullptr;
     float* dead = nullptr;

@@ -16,6 +16,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/kernels/per_device.cuh"
 #include "q8_1_il.cuh"
 #include "vecdotq.cuh"
 
@@ -23,12 +24,11 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include <mutex>
 #include <type_traits>
-#include <unordered_map>
 
 namespace lamina::kernels {
 namespace {
+static_assert(kMmvqMaxCols <= 8, "a window's columns within mma's N");
 
 __device__ __forceinline__ void mma16(int (&c)[4], int a0, int a1, int b0) {
     asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
@@ -437,38 +437,32 @@ template <class F, int TM, int ST> constexpr int smem_of() {
 // The current card's SMs and the CTAs an SM holds of F's 1-tile, 2-stage kernel and its held one (per device: a split
 // runs these on two)
 struct Fit {
-    int sms = 0, own = 0, held = 0;
+    int own = 0, held = 0;   // the CTAs the card runs at once of the 1-tile, 2-stage kernel and of the held one
+    bool operator==(const Fit& o) const { return own == o.own && held == o.held; }
 };
 template <class F> Fit fit_of() {
-    static std::mutex mu;
-    static std::unordered_map<int, Fit> of;
-    int dev = 0;
-    cudaGetDevice(&dev);
-    const std::lock_guard<std::mutex> lock(mu);
-    const auto [it, fresh] = of.try_emplace(dev);
-    if (fresh) {
-        Fit& f = it->second;
+    static PerDevice<Fit> of_device;
+    return of_device.get("native_mma", [](int) {
         constexpr int smem = smem_of<F, 1, 2>();
-        if (cudaDeviceGetAttribute(&f.sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&f.own, native_mma_kernel<F, 1, 2>, F::UPT * 32, smem) !=
+        int own = 0, held = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&own, native_mma_kernel<F, 1, 2>, F::UPT * 32, smem) !=
                 cudaSuccess ||
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&f.held, native_mma_held_kernel<F>, F::UPT * 32, smem) !=
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&held, native_mma_held_kernel<F>, F::UPT * 32, smem) !=
                 cudaSuccess) {
             (void) cudaGetLastError();
-            f = Fit{};
+            return Fit{};   // (not kept: asked again the next time)
         }
-    }
-    return it->second;
+        const int sms = device_sms("native_mma");
+        return Fit{own * sms, held * sms};
+    });
 }
-// Whether `ctas` CTAs of F's 1-tile, 2-stage kernel run in fewer waves held, where its own last wave would leave SMs
-// idle: there (a 5,120-row product's 320 CTAs on a card of 70 SMs at 4 an SM) the held one is ~15% sooner, elsewhere
-// the compiler's own allocation
+// Whether `ctas` CTAs of F's 1-tile, 2-stage kernel run held in at most two thirds of its own waves: there the held one
+// is sooner (320 CTAs on a card of 70 SMs at 4 an SM, 2 waves to 1, ~15%; Q5_K's 768-800 on 82 SMs, 3 to 2, 4-14%),
+// where it saves one of 4-6 from 3% sooner to 8% later, so the compiler's own allocation
 template <class F> bool held_pays(int ctas) {
     const Fit f = fit_of<F>();
-    if (f.sms <= 0 || f.own <= 0 || f.held <= f.own) return false;
-    const int own = f.own * f.sms, held = f.held * f.sms;
-    const int waves = (ctas + own - 1) / own;
-    return ctas - (waves - 1) * own < f.sms && (ctas + held - 1) / held < waves;
+    if (f.own <= 0 || f.held <= f.own) return false;
+    return 3 * ((ctas + f.held - 1) / f.held) <= 2 * ((ctas + f.own - 1) / f.own);
 }
 
 template <class F, int TM, int ST>
@@ -505,7 +499,14 @@ constexpr Rule kRules[] = {
 };
 // clang-format on
 
-template <class F>
+// Whether a rule of `type` takes tm tiles a CTA and (at one tile) st stages: the kernels compiled for the type
+constexpr bool has_rule(int type, int tm, int st) {
+    for (const Rule& e : kRules)
+        if (e.type == type && e.tm == tm && (tm == 2 || e.st == st)) return true;
+    return false;
+}
+
+template <class F, int TYPE>
 bool run(const Rule& r, const void* w, const Acts& a, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     if (n_in % (F::SB * F::VALUES) != 0) return false;
     // stages from 16-byte boundaries: Q6_K's rows of 4-byte multiples (their blocks' parity in rd<AL>), the others'
@@ -513,9 +514,13 @@ bool run(const Rule& r, const void* w, const Acts& a, float* y, int n_in, int n_
     const size_t row_bytes = (size_t) n_in / F::VALUES * F::BLOCK;
     const unsigned al = std::is_same_v<F, Q6K> ? 4u : 16u;
     if ((uintptr_t) w % al != 0 || row_bytes % al != 0) return false;
-    if (r.tm == 2) launch<F, 2, 2>(w, a, y, n_in, n_out, ncols, s);
-    else if (r.st == 3) launch<F, 1, 3>(w, a, y, n_in, n_out, ncols, s);
-    else launch<F, 1, 2>(w, a, y, n_in, n_out, ncols, s);
+    if (r.tm == 2) {
+        if constexpr (has_rule(TYPE, 2, 2)) launch<F, 2, 2>(w, a, y, n_in, n_out, ncols, s);
+    } else if (r.st == 3) {
+        if constexpr (has_rule(TYPE, 1, 3)) launch<F, 1, 3>(w, a, y, n_in, n_out, ncols, s);
+    } else if constexpr (has_rule(TYPE, 1, 2)) {
+        launch<F, 1, 2>(w, a, y, n_in, n_out, ncols, s);
+    }
     return true;
 }
 
@@ -530,7 +535,8 @@ void check_launch(const char* fn) {
 bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, int n_in, int n_out, int ncols,
                 void* stream) {
     if (stream == nullptr) refuse("native_mma: an explicit non-null CUDA stream");
-    if (ncols < 2 || ncols > kMmvqMaxCols || weights == nullptr || y == nullptr || !span_ok({x_il, 0, kQ81IlAlign}))
+    if (ncols < 2 || ncols > kMmvqMaxCols || n_in <= 0 || weights == nullptr || y == nullptr ||
+        !span_ok({x_il, 0, kQ81IlAlign}))
         return false;
     const Rule* r = nullptr;
     for (const Rule& e : kRules)
@@ -544,10 +550,10 @@ bool native_mma(int ggml_type, const void* weights, const void* x_il, float* y, 
     const auto s = static_cast<cudaStream_t>(stream);
     bool launched = false;
     switch (ggml_type) {
-        case GgmlType::Q6_K: launched = run<Q6K>(*r, weights, a, y, n_in, n_out, ncols, s); break;
-        case GgmlType::Q5_K: launched = run<QK<true>>(*r, weights, a, y, n_in, n_out, ncols, s); break;
-        case GgmlType::Q4_K: launched = run<QK<false>>(*r, weights, a, y, n_in, n_out, ncols, s); break;
-        case GgmlType::IQ4_XS: launched = run<IQ4XS>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q6_K: launched = run<Q6K, kQ6K>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q5_K: launched = run<QK<true>, kQ5K>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::Q4_K: launched = run<QK<false>, kQ4K>(*r, weights, a, y, n_in, n_out, ncols, s); break;
+        case GgmlType::IQ4_XS: launched = run<IQ4XS, kIQ4XS>(*r, weights, a, y, n_in, n_out, ncols, s); break;
         default: break;
     }
     if (launched) check_launch("native_mma");

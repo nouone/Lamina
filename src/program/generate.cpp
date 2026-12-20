@@ -126,7 +126,7 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
     struct MissingValue {
         const char* what;
     };
-    bool have_tokens = false;
+    bool have_tokens = false, spec_given = false;
     // the places of the last --gpu, --main-gpu and --second-gpu: a later one takes the earlier one's place
     int last_gpu = 0, last_main = 0, last_tiers = 0;
     // the switches, each also as --no-<name>; a negative one (--no-warmup) as --<name> too (--warmup): the later wins
@@ -350,8 +350,10 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
                                              // slots
                 const std::string v = next("--prefill");
                 o.prefill_chunk = v == "auto" ? 16384 : std::atoll(v.c_str());
-            } else if (a == "--spec") o.spec = std::atoi(next("--spec"));
-            else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
+            } else if (a == "--spec") {
+                o.spec = std::atoi(next("--spec"));
+                spec_given = true;
+            } else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
             else if (a == "--temperature") o.temperature = std::atof(next("--temperature"));
             else if (a == "--top-p") o.top_p = std::atof(next("--top-p"));
             else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
@@ -431,6 +433,8 @@ int parse_options(int argc, char** argv, Options& o, bool& help, bool usage_on_e
         return 2;
     }
     if (!apply_cards(o, last_main > last_gpu, last_tiers > last_gpu)) return 2;
+    if (!spec_given && !o.mtp.empty() && lamina::drafter_kind(o.mtp) == lamina::DrafterKind::DFlash2)
+        o.spec = lamina::program::kDFlashSpec;
     if (o.max_context == 0) {   // (auto reads as 0)
         o.max_context = o.serve ? kTrainedContext : 4096;
         o.max_context_fit = o.serve;

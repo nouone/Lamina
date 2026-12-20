@@ -19,7 +19,7 @@ Support for other quants may be added upon request.
 
 ## Requirements
 
-- **An NVIDIA GPU**, RTX 30, 40 or 50 series, or the workstation cards of those generations, with a driver for CUDA 13. Qwen3.8-Flash-Next should run on one GPU that nothing else uses (no display, no other program: its host loop spin-waits on it); Qwen3.6 and Qwen3.8-27B run on one that drives the display too. Up to three more GPUs become further expert tiers or a layer split's cards, these may drive the display.
+- **An NVIDIA GPU**, RTX 30, 40 or 50 series, or the workstation cards of those generations, with a driver for CUDA 13.
 - **RAM** for the experts:
 
   | Model file | RAM taken |
@@ -52,6 +52,10 @@ Load with `--drafter <file>` or the configuration line:
 `"--drafter", "<folder>/Lamina-Qwen3.8-Flash-Next-MTP.gguf"`
 
 For Flash-Next, `--drafter` does not accept other MTP formats.
+
+Qwen4-35B-A3B drafts with its file's MTP block. RadixArk's DFlash2 drafter, `dflash-Qwen4-35B-A3B-Q8_0.gguf` in
+[unsloth's repository](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), can take its place (`--drafter <file>`): up
+to 7 drafts a block, windows of 6 tokens by default.
 
 ### Video pi extension
 

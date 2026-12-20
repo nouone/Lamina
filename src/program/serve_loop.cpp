@@ -47,7 +47,7 @@ void hand_on_cuda_fault() {
 }   // namespace
 
 ServeLoop::Request::Request(ServeLoop& s)
-    : dr(s.ver, s.mtp, s.drive, *s.lookup, s.rounds, s.o, s.rv.eos_ids, s.rv.max_context, s.rv.adapt_every, s.use_mtp),
+    : dr(s.ver, s.drafter, s.drive, *s.lookup, s.rounds, s.o, s.rv.eos_ids, s.rv.max_context, s.rv.adapt_every),
       dprob((size_t) s.W, 0.0f) {}
 
 int ServeLoop::run() {
@@ -73,6 +73,8 @@ int ServeLoop::start() {
         return 2;
     }
     use_mtp = !rv.mtp.empty();
+    use_dflash = !rv.dflash.empty();
+    drafter = eng.drafter();
     if (!use_mtp && !o.dump_draft_data.empty()) {
         std::fprintf(stderr, "lamina serve: --dump-draft-data needs the draft layer (--drafter FILE)\n");
         return 2;
@@ -130,13 +132,20 @@ int ServeLoop::start() {
             return 1;
         rv.max_context = kvg.context();
     }
-    if (!eng.make_verifier(ver, use_mtp)) {
+    // Windows' VRAM budget (platform/vram_budget.hpp): the slots the K/V may take give VRAM back while it is short
+    if (const lamina::core::OnDevice on(rv.main_gpu); kvg.on && vram.open(rv.main_gpu))
+        std::fprintf(stderr,
+                     "lamina serve: Windows' VRAM budget for GPU %d watched: the expert cache gives VRAM back while "
+                     "other programs need it\n",
+                     rv.main_gpu);
+    if (!eng.make_verifier(ver)) {
         std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
         return 1;
     }
     mem_mark("the verifier and the drafter's binding");
     eng.hook_verifier(ver);
     prefill.draft = use_mtp ? &mtp : nullptr;
+    prefill.taps = use_dflash ? &dflash.prompt_taps() : nullptr;
     if (!o.expert_profile_save.empty()) {
         if (drive.d.usage.empty())
             std::fprintf(stderr, "lamina serve: --expert-profile-save needs the adaptive tiers (--adapt-every and "
@@ -223,7 +232,7 @@ int ServeLoop::start() {
         // every verify window's graph and the draft layer's, captured now rather than by the first request that
         // needs each: the VRAM line below counts their instantiates and the kernels they load
         const Clock::time_point c0 = Clock::now();
-        if (!ver.capture_all(err) || (use_mtp && !mtp.capture_all(err))) {
+        if (!ver.capture_all(err) || (drafter != nullptr && !drafter->capture_all(err))) {
             std::fprintf(stderr, "lamina serve: %s\n", err.c_str());
             return 1;
         }
@@ -400,6 +409,58 @@ bool ServeLoop::enc_unlend(std::string& why) {
     const bool ok = enc_loan.give_back(*srcp, g.n_expert, why);
     enc_loan = SlotLoan{};
     return ok;
+}
+
+bool ServeLoop::vram_check(std::string& e, bool settle, bool may_take) {
+    lamina::platform::VramReading r;
+    if (settle) {
+        const lamina::core::OnDevice on(rv.main_gpu);
+        if (!vram.read_settled(r)) return true;
+    } else if (!vram.read(r)) {
+        return true;
+    }
+    const double now_s = std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+    const lamina::platform::VramStep s = vram_policy.step(r, kvg.lent_bytes(), now_s);
+    const double budget_mib = (double) r.budget / kMiB, use_mib = (double) r.usage / kMiB;
+    tr("VRAM budget, use (MiB)", (long long) budget_mib, (long long) use_mib);
+    if (s.give > 0) {
+        uint64_t freed = 0;
+        int64_t slots = 0, moved = 0;
+        if (!kvg.give_vram(s.give, freed, slots, moved)) {
+            e = "giving VRAM back to other programs failed";
+            return false;
+        }
+        if (freed > 0) {
+            vram_floor_said = false;
+            std::fprintf(stderr,
+                         "lamina serve: other programs need GPU %d's VRAM (Windows' budget for the engine %.0f MiB, "
+                         "its use %.0f): the expert cache gave %.0f MiB back, %lld slots (%lld hotter experts moved "
+                         "to colder ones' slots)\n",
+                         rv.main_gpu, budget_mib, use_mib, (double) freed / kMiB, (long long) slots, (long long) moved);
+        } else if (!vram_floor_said) {
+            vram_floor_said = true;
+            std::fprintf(stderr,
+                         "lamina serve: other programs need GPU %d's VRAM (Windows' budget for the engine %.0f MiB, "
+                         "its use %.0f) and the expert cache is at its floor: Windows moves the rest to system RAM, "
+                         "which slows generation\n",
+                         rv.main_gpu, budget_mib, use_mib);
+        }
+    } else if (s.take > 0 && may_take) {
+        uint64_t got = 0;
+        int64_t slots = 0;
+        if (!kvg.take_vram(s.take, got, slots)) {
+            e = "taking VRAM back from other programs failed";
+            return false;
+        }
+        if (got > 0) {
+            vram_floor_said = false;
+            std::fprintf(stderr,
+                         "lamina serve: GPU %d's VRAM has room again (Windows' budget for the engine %.0f MiB, its use "
+                         "%.0f): the expert cache took %.0f MiB back, %lld slots refilled with the hottest experts\n",
+                         rv.main_gpu, budget_mib, use_mib, (double) got / kMiB, (long long) slots);
+        }
+    }
+    return true;
 }
 
 bool ServeLoop::loan_line(const std::string& line) {
@@ -590,7 +651,12 @@ int ServeLoop::request(const std::string& line) {
         mrope_identity = !geni;
     }
     prefill.embd_rows = geni ? row_ptr.data() : nullptr;
-    // the elastic K/V: room for this prompt (KvGrow::fit)
+    // Windows' VRAM budget (settled: the card idle since the last request), then the elastic K/V: room for this
+    // prompt (KvGrow::fit)
+    if (!vram_check(err, true)) {
+        serve_print("ERR %s\n", err.c_str());
+        return 1;
+    }
     if (const char* no = kvg.fit(rq.n, pcache->live_cells())) {
         serve_print("ERR %s\n", no);
         return 1;
@@ -602,8 +668,8 @@ int ServeLoop::request(const std::string& line) {
         return 0;
     }
     ver.set_sampling(req_sp);
-    mtp.set_sampling(req_sp);            // a sampled request's drafts are kept by their chance to pass
-    rq.hist_n = req_sp.penalty_last_n;   // (kPenaltyWindow at most)
+    if (drafter != nullptr) drafter->set_sampling(req_sp);   // a sampled request's drafts: by their chance to pass
+    rq.hist_n = req_sp.penalty_last_n;                       // (kPenaltyWindow at most)
     ver.set_history(hist_rows.d, d_hist, rq.hist_n);
     req_tiers = tier_counters();
     rq.r0 = Clock::now();
@@ -642,7 +708,7 @@ int ServeLoop::request(const std::string& line) {
                 ddump.put_meta((int32_t) (p0 + t), (int32_t) rq.ids[(size_t) (p0 + t)], -1, nullptr, 0);
         };
     }
-    if (use_mtp) mtp.set_prompt(rq.reuse, rq.n);
+    if (drafter != nullptr) drafter->set_prompt(rq.ids.data(), rq.reuse, rq.n);
     // ---- the rest of the prompt, [reuse, n - 1): its batched part, the checkpoints on the way
     // (prompt_plan.hpp)
     rq.plan = plan_prompt(
@@ -728,6 +794,12 @@ int ServeLoop::prompt_part(Request& rq) {
         pp_total = rq.n - 1 - rq.reuse;
         pp_t0 = rq.r0;
         for (int64_t a0 = rq.reuse; a0 < rq.batched_end;) {
+            // Windows' VRAM budget between runs, gives alone while the slots are lent (those given up are below the
+            // loan; a prompt in stages, whose stages borrow the tiers' slots, is checked at its start alone)
+            if (a0 > rq.reuse && !split_on && !vram_check(err, false, false)) {
+                report(err);
+                return 1;
+            }
             int64_t b0 = rq.track ? std::min(rq.batched_end, a0 + step) : rq.batched_end;
             // the run fills the checkpoint at its end as it goes (Prefill::set_checkpoint), and the `wanted`
             // ones inside it (Prefill::set_marks; a split prompt's stages theirs), each into a pinned buffer of
@@ -819,6 +891,11 @@ int ServeLoop::prompt_part(Request& rq) {
         add_prompt_usage(drive.d.usage, prefill.routed(), g.n_expert);
         add_prompt_usage(prompt_heat, prefill.routed(), g.n_expert);   // (empty: no learned profile)
         tr("prompt done (slots refilled)");
+        // the DFlash2 drafter's context: the part's positions its first block reaches (a stopped part's are left)
+        if (use_dflash && !prefill.stopped() && !dflash.inject_prompt(rq.batched_end, err)) {
+            report(err);
+            return 1;
+        }
         if (o.prefill_profile) {
             std::fprintf(stderr,
                          "lamina serve: a batched part of %lld tokens at %lld, %.1f ms; its PLE rows "
@@ -888,7 +965,8 @@ int ServeLoop::feed_prompt(Request& rq) {
             }
             if (!ver.commit(T, err, false)) return false;   // beside the draft
             for (int i = 0; i < T; ++i) dr.outv[(size_t) i] = (int32_t) rq.ids[(size_t) (j + i + 1)];
-            if ((use_mtp && !mtp.catch_up(dr.outv.data(), j, T, err)) || !ver.wait_commit(err)) return false;
+            if ((drafter != nullptr && !drafter->catch_up(dr.outv.data(), j, T, err)) || !ver.wait_commit(err))
+                return false;
             if (rq.track) pcache->set(j, rq.ids.data() + j, T);
             j += T;
         }
@@ -971,6 +1049,7 @@ int ServeLoop::decode(Request& rq) {
     ver.set_logits_wanted(!rq.score.empty() || ddump.on());   // score=: a split head's first row whole
     std::vector<float> dd_logits(ddump.on() ? (size_t) W * (size_t) n_vocab : 0);
     dr.before_run = [&](int T, std::string& e) {
+        if (!vram_check(e)) return false;   // Windows' VRAM budget
         // the elastic K/V: the window's cells and the drafter's beyond them
         if (kvg.on && dr.p + T + 64 > kvg.cells && !kvg.ensure(dr.p + T + 64)) {
             e = "the K/V cannot grow: no VRAM is left";

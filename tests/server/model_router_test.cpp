@@ -1,0 +1,161 @@
+// tests/server/model_router_test.cpp - the one-loaded-model router (src/server/model_router.hpp): a request for
+// another model swaps when the loaded model's requests end; a batch is granted at once; a failed load answers its
+// waiters and the next request retries; the queue's limits; a waiting request never unloads anything (CPU only,
+// no engine: the load hook is a lambda).
+#include "check.hpp"
+#include "model_router.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace lamina;
+
+namespace {
+
+std::vector<ModelSpec> two() {
+    return {{"alpha", {"a2"}}, {"beta", {}}};
+}
+
+/// the load hook: records what it built and ended, in order; may fail one model
+struct Loader {
+    std::vector<std::string> log;
+    int fail_for = -1;
+    int calls = 0;
+    std::shared_ptr<ModelHandle> operator()(int i) {
+        ++calls;
+        log.push_back("load " + std::to_string(i));
+        if (i == fail_for) throw std::runtime_error("weights missing");
+        auto h = std::make_shared<ModelHandle>();
+        h->unload = [this, i] { log.push_back("unload " + std::to_string(i)); };
+        return h;
+    }
+};
+
+}   // namespace
+
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+
+    {   // one configured model: the only one a request can mean, its alias too; nothing is loaded until joined
+        Loader l;
+        ModelRouter r({{"only", {"alias"}}}, {[&l](int i) { return l(i); }});
+        CHECK(r.resolve("only") == 0);
+        CHECK(r.resolve("alias") == 0);
+        CHECK(r.resolve("") == 0);   // a request that names none goes to the only one configured
+        CHECK(r.resolve("nope") == -1);
+        auto j = r.join(r.resolve(""));
+        CHECK(j.outcome == JoinOutcome::kGranted && j.lease.valid());
+        CHECK(j.lease.index() == 0);
+        CHECK(r.current() == 0);
+        CHECK(l.calls == 1);
+        j.lease.release();
+    }
+
+    {   // two configured: nothing is loaded until asked; a request for another model swaps after the holder ends
+        Loader l;
+        ModelRouter r(two(), {[&l](int i) { return l(i); }});
+        CHECK(r.current() == -1);
+        CHECK(r.resolve("") == -1);   // several configured and none named: the caller's answer
+        CHECK(r.resolve("a2") == 0);
+        auto j0 = r.join(0);
+        CHECK(j0.outcome == JoinOutcome::kGranted);
+        CHECK(j0.lease.index() == 0);
+        CHECK(r.current() == 0);
+        {
+            std::atomic<bool> done{false};
+            JoinResult j1;
+            std::thread t([&] {
+                j1 = r.join(1);
+                done = true;
+            });
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            CHECK(!done.load());             // not swapped while model 0's request runs
+            CHECK(r.current() == 0);
+            CHECK(r.waiting() == 1);
+            j0.lease.release();
+            t.join();
+            CHECK(done.load());
+            CHECK(j1.outcome == JoinOutcome::kGranted);
+            CHECK(j1.lease.index() == 1);
+            CHECK(r.current() == 1);
+            CHECK(r.swaps() == 2);
+            CHECK(l.calls == 2);
+            // the swap ends the old model before it starts the new one
+            bool unload_first = false;
+            for (size_t i = 0; i + 1 < l.log.size(); ++i)
+                if (l.log[i] == "unload 0" && l.log[i + 1] == "load 1") unload_first = true;
+            CHECK(unload_first);
+            // a lease released twice costs nothing; a join for the loaded model is granted at once
+            j1.lease.release();
+            j1.lease.release();
+            auto j1b = r.join(1);
+            CHECK(j1b.outcome == JoinOutcome::kGranted);
+            CHECK(j1b.waited_s == 0);
+            j1b.lease.release();
+        }
+    }
+
+    {   // a failed load answers its waiter with the reason and leaves nothing loaded; the next request retries
+        Loader l;
+        l.fail_for = 1;
+        ModelRouter r(two(), {[&l](int i) { return l(i); }});
+        auto j0 = r.join(0);
+        CHECK(j0.outcome == JoinOutcome::kGranted);
+        j0.lease.release();
+        auto j1 = r.join(1);
+        CHECK(j1.outcome == JoinOutcome::kLoadFailed);
+        CHECK(j1.error.find("weights missing") != std::string::npos);
+        CHECK(r.error(1).find("weights missing") != std::string::npos);
+        CHECK(r.current() == -1);   // model 0 was ended to make room, and 1 did not start
+        l.fail_for = -1;
+        auto j1b = r.join(1);
+        CHECK(j1b.outcome == JoinOutcome::kGranted);
+        CHECK(r.error(1).empty());
+        CHECK(r.current() == 1);
+        j1b.lease.release();
+    }
+
+    {   // queue_timeout: a waiter whose swap cannot start gives up; the loaded model is untouched
+        Loader l;
+        ModelRouter r(two(), {[&l](int i) { return l(i); }}, std::nullopt, 0.3);
+        auto j0 = r.join(0);
+        CHECK(j0.outcome == JoinOutcome::kGranted);
+        const double t0 = mono();
+        auto j1 = r.join(1);   // model 0 is held: the swap cannot start, the wait gives up
+        const double waited = mono() - t0;
+        CHECK(j1.outcome == JoinOutcome::kTimeout);
+        CHECK(waited >= 0.25 && waited < 2.0);
+        CHECK(r.refused_timeout() == 1);
+        CHECK(r.current() == 0);   // nothing was unloaded for a request that gave up
+        CHECK(l.log.size() == 1);
+        j0.lease.release();
+    }
+
+    {   // max_queue: a waiter over the limit is refused at once
+        Loader l;
+        ModelRouter r(two(), {[&l](int i) { return l(i); }}, 1);
+        auto j0 = r.join(0);
+        CHECK(j0.outcome == JoinOutcome::kGranted);
+        JoinResult a, b;
+        std::thread t1([&] { a = r.join(1); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        CHECK(r.waiting() == 1);
+        b = r.join(1);   // one waiter already: max_queue 1 refuses this one
+        CHECK(b.outcome == JoinOutcome::kQueueFull);
+        CHECK(r.refused_full() == 1);
+        j0.lease.release();
+        t1.join();
+        CHECK(a.outcome == JoinOutcome::kGranted);
+        a.lease.release();
+    }
+
+    if (fails) return 1;
+    std::printf("model_router_test: ok\n");
+    return 0;
+}

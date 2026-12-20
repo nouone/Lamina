@@ -9,7 +9,7 @@ namespace lamina::kernels {
 // y = W x for `ncols` (2-8) columns of n_in quantized by native_quantize_q8_1_il (x_il, its interleaved copy), where a
 // table measured on the RTX 3090 puts that format, row count and column count on the tensor cores (each format from a
 // column count by its rows); false (nothing launched): the dp4a kernels take it (native_mmvq_il), and so they do for
-// null weights or y or an x_il not kQ81IlAlign-aligned. A column's values do not depend on ncols; they are
+// null weights or y, n_in <= 0 or an x_il not kQ81IlAlign-aligned. A column's values do not depend on ncols; they are
 // native_mmvq's to float rounding (the integer sums exact, the scales applied per q8_1 block in another order).
 // Weights: GGUF blocks, Q6_K's rows at 4-byte and the others' at 16-byte multiples (else false); y: column j at
 // y + j * n_out.  Both entry points refuse a null stream (std::invalid_argument) and throw a failed launch's error

@@ -11,6 +11,7 @@
 #include "lamina/core/adaptive_tier.hpp"
 #include "lamina/core/control_vector.hpp"
 #include "lamina/core/cuda_owners.hpp"
+#include "lamina/core/dflash.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/expert_source.hpp"
 #include "lamina/core/geometry.hpp"
@@ -149,6 +150,11 @@ public:
     lamina::core::ExpertSource* srcp = nullptr;
     uint64_t ple_ram = 0;   // --ple-io ram: the PLE table's bytes in RAM beside the arena
     lamina::core::MtpDrafter mtp;
+    lamina::core::DFlashDrafter dflash;
+    /// The drafter loaded: the MTP draft layer, a DFlash2 block drafter, or none (null)
+    lamina::core::Drafter* drafter() {
+        return !rv.mtp.empty() ? (lamina::core::Drafter*) &mtp : !rv.dflash.empty() ? &dflash : nullptr;
+    }
     std::optional<lamina::kernels::cpu::CorePlacement> placement;
     std::optional<lamina::kernels::cpu::ExpertPool> pool;
     std::optional<lamina::kernels::cpu::HostPin> host_pin;   // the core the workers leave it
@@ -209,7 +215,8 @@ public:
     uint64_t worst_loan(bool off, int64_t chunk);
     std::vector<uint8_t> arena_on_gpu();
     PromptPath::Inputs prompt_inputs();
-    bool make_verifier(lamina::core::Verifier& ver, bool use_mtp);
+    /// The verifier, and the drafter's binding to it
+    bool make_verifier(lamina::core::Verifier& ver);
     void hook_verifier(lamina::core::Verifier& ver);
     /// --pcie-frac in the drive's unit (core::kPcieShareOne a layer's misses)
     int pcie_share() const;

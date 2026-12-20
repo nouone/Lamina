@@ -127,10 +127,11 @@ const std::vector<OptionHelp>& engine_options() {
          "a compatible external drafter. Lamina also discovers supported MTP, DSpark and DFly2 files beside the "
          "model; models with a built-in MTP block use it by default. Earlier names: --mtp, --dspark, --dfly"},
         {"--spec", "T", C | S,
-         "Flash-Next: verify windows of up to T tokens, the last one and T-1 drafts (2-8, default 4): every further "
-         "token routes its own experts"},
+         "Flash-Next: verify windows of up to T tokens, the last one and T-1 drafts (2-8, default 4; 6 with a DFlash2 "
+         "drafter): every further token routes its own experts"},
         {"--spec-min-p", "P", S,
-         "stop drafting when the drafts' joint probability falls below P (default 0.5; engines with built-in MTP: 0)"},
+         "stop drafting when the drafts' joint probability falls below P, on Flash-Next's path a draft's own (default "
+         "0.5; engines with built-in MTP: 0)"},
         {"--spec-lookup", "N", S,
          "where the text's last N tokens or more occurred before, up to 7 of the tokens that followed there are the "
          "window's drafts (prompt lookup; default 16; 0: off)"},

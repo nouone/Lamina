@@ -8,7 +8,7 @@
 # into a folder of their own as a release lays them out.
 # CMake 3.22 (Ubuntu 22.04's) or newer, with 3.24's policies where CMake has them
 cmake_minimum_required(VERSION 3.22...3.24)
-project(lamina VERSION 0.5 LANGUAGES CXX)
+project(lamina VERSION 0.5.1 LANGUAGES CXX)
 # on the files that print it alone: a new version recompiles these, not every one (the CUDA kernels, ggml)
 set_property(SOURCE src/program/main.cpp src/program/serve_loop.cpp src/server/main.cpp src/server/bench.cpp
              src/server/model_config.cpp src/server/params.cpp
@@ -239,11 +239,14 @@ if(LAMINA_ENABLE_CUDA)
                                  src/platform/notice.cpp src/platform/spawn.cpp src/platform/nvml.cpp
                                  src/core/disk_tier.cpp src/core/cuda_fault.cpp src/core/gguf_loader.cpp
                                  src/core/graph_dump.cpp src/core/graph_capture.cpp src/core/device_memory.cpp
-                                 src/core/vmm.cpp src/core/weight_arena.cpp)
+                                 src/core/vmm.cpp src/core/weight_arena.cpp src/platform/vram_budget.cpp)
   target_include_directories(lamina_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # CUDA::cudart_static is PUBLIC because host translation units call the runtime: the .cu sources get cudart through
   # the CUDA language rules, a .cpp does not.
   target_link_libraries(lamina_core PUBLIC CUDA::cudart_static)
+  if(WIN32)
+    target_link_libraries(lamina_core PRIVATE dxgi)   # the VRAM budget's report (platform/vram_budget.hpp)
+  endif()
 
   # ---- lamina_kernels ----
   # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
@@ -279,6 +282,7 @@ if(LAMINA_ENABLE_CUDA)
                           src/kernels/cuda/qsa_select.cu
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/draft_proxy.cu
+                          src/kernels/cuda/dflash.cu
                           src/kernels/cuda/iq_kernels.cu
                           src/kernels/cuda/nvfp4_gemm.cu
                           src/kernels/cuda/gemm.cu
@@ -311,7 +315,7 @@ if(LAMINA_ENABLE_CUDA)
                profile_file "Embedding the expert profiles")
   add_subdirectory(lib/conversation-cache)
   add_library(lamina_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
+    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash.cpp
     src/core/prompt_cache.cpp src/core/conversation_spill.cpp src/core/conversation_disk_policy.cpp
     src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
     src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp src/core/boot_cache.cpp
@@ -386,6 +390,10 @@ if(LAMINA_ENABLE_CUDA)
   # rejected, capacity evicts LRU (CPU only)
   add_executable(conversation_persistence_test tests/core/conversation_persistence_test.cpp)
   target_link_libraries(conversation_persistence_test PRIVATE lamina_engine)
+  # the persistent snapshot tier as integrated into SequenceCache: park eviction writes snapshots, a later
+  # prompt restores one, restart recovery, foreign fingerprints rejected (CPU only, fake engine)
+  add_executable(sequence_cache_spill_test tests/core/sequence_cache_spill_test.cpp)
+  target_link_libraries(sequence_cache_spill_test PRIVATE lamina_engine)
   # the prompt cache's pinned buffers for a run's checkpoints inside it, where the chains hold them all (a CUDA device)
   add_executable(prompt_cache_pinned_test tests/core/prompt_cache_pinned_test.cpp)
   target_link_libraries(prompt_cache_pinned_test PRIVATE lamina_engine)
@@ -482,6 +490,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME prompt_cache_spread_test COMMAND prompt_cache_spread_test)
     add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
     add_test(NAME conversation_persistence_test COMMAND conversation_persistence_test)
+    add_test(NAME sequence_cache_spill_test COMMAND sequence_cache_spill_test)
     add_test(NAME prompt_cache_pinned_test COMMAND prompt_cache_pinned_test)
     set_tests_properties(prompt_cache_pinned_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME prompt_cache_poison_test COMMAND prompt_cache_poison_test)
@@ -570,6 +579,18 @@ if(LAMINA_ENABLE_CUDA)
   # INSIDE the test.  A test that passes by finding nothing to compare is the failure mode this project keeps
   # re-learning.
   lamina_kernel_test(kv_q8_parity tests/kernels/kv_q8_parity.cpp)
+  # q8_0_code, the q8_0 K/V cells' quantizer, bitwise against ggml-cuda's from a file of either mode: the test's own
+  # without --use_fast_math (the qwen35 path's), q8_0_code_fm.cu with it (Hy4-flash's, Inkling 2's and ggml-cuda's)
+  lamina_kernel_test(q8_0_code_test tests/kernels/q8_0_code_test.cu)
+  target_sources(q8_0_code_test PRIVATE tests/kernels/q8_0_code_fm.cu)
+  set_source_files_properties(tests/kernels/q8_0_code_fm.cu PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+  set_tests_properties(q8_0_code_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # The draft layer's Q2_0 experts (moe_grouped_s2) against FP64 from ggml's reading of the GGUF blocks, stage by stage;
+  # a token alone bitwise its window's rows.  Again through SwiGLU's and the quantizer's two launches.
+  lamina_kernel_test(s2_expert_parity tests/kernels/s2_expert_parity.cpp LIBS ggml-base)
+  add_test(NAME s2_expert_parity_two_launches COMMAND s2_expert_parity)
+  set_tests_properties(s2_expert_parity s2_expert_parity_two_launches PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  set_tests_properties(s2_expert_parity_two_launches PROPERTIES ENVIRONMENT "LAMINA_S2_SWIGLU_Q8=0")
 
   # The control vector's kernel: against FP64, and bitwise against the writes and the norm it stands in for (synthetic)
   lamina_kernel_test(cvec_parity tests/kernels/cvec_parity.cpp LIBS lamina_prefill ARGS --selftest)
@@ -582,6 +603,9 @@ if(LAMINA_ENABLE_CUDA)
   # copy_from_mapped at every count, a tail of one to three floats too, both ways (the split head's logits)
   lamina_kernel_test(mapped_copy_test tests/kernels/mapped_copy_test.cu)
   set_tests_properties(mapped_copy_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # the DFlash2 drafter's kernels against host arithmetic of llama.cpp's graph and walk
+  lamina_kernel_test(dflash_test tests/kernels/dflash_test.cu)
+  set_tests_properties(dflash_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # the kernels' errors thrown to their callers (a refused argument, a launch's check), the device working after them
   lamina_kernel_test(kernel_errors_test tests/kernels/kernel_errors_test.cu LIBS lamina_prefill)
   set_tests_properties(kernel_errors_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
@@ -610,7 +634,8 @@ if(LAMINA_ENABLE_CUDA)
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)
-  # The MMVQ of 2..8 tokens from interleaved activations against native_mmvq: bitwise (synthetic matrices).
+  # The MMVQ of 2..8 tokens from interleaved activations against native_mmvq: bitwise (synthetic matrices); the tensor
+  # cores' products (native_mma, native_mma_q8_0's jobs) within their tolerance.
   lamina_kernel_test(mmvq_il_parity tests/kernels/mmvq_il_parity.cu)
   # The qwen35 path's LoRA kernels against FP64, a row alone bitwise its window's (synthetic sites).
   lamina_kernel_test(lora_parity tests/kernels/lora_parity.cu)
@@ -654,11 +679,21 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(platform_workers_test PRIVATE Threads::Threads)
   add_test(NAME platform_workers_test COMMAND platform_workers_test)
 
+  # What the engine gives back for Windows' VRAM budget and takes back once it recovers (CPU only).
+  add_executable(vram_budget_test tests/platform/vram_budget_test.cpp)
+  target_include_directories(vram_budget_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  add_test(NAME vram_budget_test COMMAND vram_budget_test)
+
   # The n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
   add_executable(ple_reader_test tests/ngram/ple_reader_test.cpp)
   target_include_directories(ple_reader_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
   target_link_libraries(ple_reader_test PRIVATE lamina_kernels CUDA::cudart_static)
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
+  # The n-gram hash's rules, each against its rival reading (CPU only)
+  add_executable(ngram_rows_test tests/ngram/ngram_rows_test.cpp)
+  target_include_directories(ngram_rows_test PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(ngram_rows_test PRIVATE lamina_kernels CUDA::cudart_static)
+  add_test(NAME ngram_rows_test COMMAND ngram_rows_test)
 endif()
 
 # Speculation components that need no GPU.
@@ -1058,6 +1093,10 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(expert_grouped_parity PRIVATE third_party/ggml third_party/ggml-tq src/kernels/cuda)
   target_link_libraries(expert_grouped_parity PRIVATE lamina_kernels lamina_kernels_cpu CUDA::cudart_static)
   add_test(NAME expert_grouped_parity COMMAND expert_grouped_parity)
+  add_executable(nemo_prompt_parity tests/kernels/nemo_prompt_parity.cpp)
+  target_include_directories(nemo_prompt_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} src/nemochonk)
+  target_link_libraries(nemo_prompt_parity PRIVATE lamina_nemochonk lamina_kernels lamina_kernels_cpu CUDA::cudart_static)
+  add_test(NAME nemo_prompt_parity COMMAND nemo_prompt_parity)
   # NVFP4 matrices against halves on the FP16 tensor cores (a prompt chunk's experts), against the host's sums.
   add_executable(nvfp4_gemm_parity tests/kernels/nvfp4_gemm_parity.cu)
   target_link_libraries(nvfp4_gemm_parity PRIVATE lamina_kernels CUDA::cudart_static)
@@ -1104,6 +1143,20 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(lamina-hy4 PRIVATE lamina_hy4 CUDA::cudart_static)
   target_link_libraries(lamina_program PUBLIC lamina_hy4)
   target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_HY4=1)
+
+  # Mistral 5 / NemoChonk Nano (GGUF architecture nemochonk): 3-tier MoE (GPU0 + peer GPU1 + CPU AVX2) + MTP.
+  add_library(lamina_nemochonk STATIC src/nemochonk/nemo_kernels.cu src/nemochonk/nemo_attn.cu
+              src/nemochonk/nemo_load.cpp src/nemochonk/nemo_engine.cpp src/nemochonk/nemo_serve.cpp)
+  target_include_directories(lamina_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(lamina_nemochonk PRIVATE lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io
+                        lamina_engine CUDA::cudart_static)
+  option(LAMINA_NEMO_FAST_MATH "Enable NemoChonk CUDA fast math" ON)
+  if(LAMINA_NEMO_FAST_MATH)
+    target_compile_options(lamina_nemochonk PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+  endif()
+  target_link_libraries(lamina_program PUBLIC lamina_nemochonk)
+  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_NEMOCHONK=1)
 
   # Inkling 2 (GGUF architectures inkling2 and inkling2_loop): its own engine path, a library `lamina-engine` switches
   # to for such a model, and lamina-inkling2 wraps on its own.  Fast math as ggml-cuda (llama.cpp, the reference).
@@ -1235,7 +1288,7 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_library(lamina_server_core STATIC src/server/api.cpp src/server/bench.cpp src/server/config.cpp
                 src/server/engine.cpp src/server/engine_batch.cpp src/server/family.cpp src/server/http_anthropic.cpp src/server/http_client.cpp src/server/http_exchange.cpp
                 src/server/http_openai.cpp src/server/http_responses.cpp src/server/http_server.cpp
-                src/server/images.cpp src/server/keepawake.cpp src/server/mcp.cpp src/server/media_cache.cpp src/server/model_config.cpp
+                src/server/images.cpp src/server/keepawake.cpp src/server/mcp.cpp src/server/media_cache.cpp src/server/model_config.cpp src/server/model_router.cpp
                 src/server/net.cpp src/server/params.cpp src/server/process.cpp src/server/prometheus.cpp src/server/remote_model.cpp
                 src/server/responses.cpp src/server/runconfig.cpp src/server/service.cpp src/server/service_run.cpp
                 src/server/conversation_titles.cpp
@@ -1261,6 +1314,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(model_config_test tests/server/model_config_test.cpp)
     target_link_libraries(model_config_test PRIVATE lamina_server_core)
     add_test(NAME model_config_test COMMAND model_config_test)
+    # the one-loaded-model router's turn rule (CPU only, no engine: the load hook is a lambda)
+    add_executable(model_router_test tests/server/model_router_test.cpp)
+    target_link_libraries(model_router_test PRIVATE lamina_server_core)
+    add_test(NAME model_router_test COMMAND model_router_test)
     # the config's effort_position reaching the engine, on a synthetic vocabulary (CPU only)
     add_executable(effort_end_config_test tests/server/effort_end_config_test.cpp)
     target_link_libraries(effort_end_config_test PRIVATE lamina_server_core)
@@ -1378,7 +1435,7 @@ if(LAMINA_BUILD_TESTS)
              ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test http_fresh_test
              engine_peer_test prometheus_test effort_end_config_test
              cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test effort_end_marks_test
-             rope_scaling_test launch_spans_test)
+             rope_scaling_test launch_spans_test ngram_rows_test vram_budget_test)
     if(TEST ${_t})
       set_tests_properties(${_t} PROPERTIES LABELS cpu)
     endif()
