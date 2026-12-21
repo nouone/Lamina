@@ -186,7 +186,7 @@ main { flex: 1; min-height: 0; display: flex; }
 #state-live { grid-column: 1 / -1; border-top: 1px solid var(--st-line); padding: 5px 16px 0; }   /* inset both ends from the divider */
 
 .model-summary__head { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; }
-#monitor-model { margin: 0; font-size: clamp(1.05rem, 2vw, 1.5rem); line-height: 1.18; color: #7146b2; overflow-wrap: anywhere; }
+#monitor-model { margin: 0; font-size: clamp(1rem, 1.7vw, 1.3rem); font-weight: var(--st-fw-medium, 500); line-height: 1.18; color: #7146b2; overflow-wrap: anywhere; }
 [data-theme="dark"] #monitor-model { color: var(--st-cache-gpu); }
 /* nothing loaded: the heading is the bare word "Model", in the muted ink (the violet belongs to a real model) */
 #monitor-model.is-generic { color: var(--st-ink-soft); }
@@ -500,7 +500,7 @@ main { flex: 1; min-height: 0; display: flex; }
 /* nav: the tabs sit in the header on their own; only the current one is filled */
 .st-header .st-tabs { background: transparent; border: 0; padding: 0; }
 /* the model's context size and KV type, readable */
-#monitor-model-info { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 4px; font-size: var(--st-fs-base, 15px); }
+#monitor-model-info { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 4px; font-size: var(--st-fs-md); }
 #monitor-model-info b { color: var(--st-ink); font-weight: var(--st-fw-medium, 500); }
 /* header sparklines: each figure's per-request value over the kept requests */
 .req-spark { display: block; width: 100%; height: 22px; margin-top: 6px; overflow: visible; fill: none;
