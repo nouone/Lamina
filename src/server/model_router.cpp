@@ -48,7 +48,10 @@ std::string file_base(const std::string& file) {
         bool digits = true;
         for (size_t i = 0; i < 5; ++i) {
             const char a = n[n.size() - tail + i], b = n[n.size() - tail + 9 + i];
-            if (a < '0' || a > '9' || b < '0' || b > '9') { digits = false; break; }
+            if (a < '0' || a > '9' || b < '0' || b > '9') {
+                digits = false;
+                break;
+            }
         }
         if (digits) n.resize(n.size() - tail - 1);
     }
@@ -75,8 +78,7 @@ std::vector<ModelEntry> read_models(const json& file_cfg) {
             const json& c = jget(e, "config");
             if (c.is_string() && !strip(c.get<std::string>()).empty())
                 me.path = config_path(file_cfg, std::string(strip(c.get<std::string>())));
-            else if (c.is_object())
-                me.cfg = c;   // the profile written in place
+            else if (c.is_object()) me.cfg = c;   // the profile written in place
             if (jget(e, "name").is_string()) asked = std::string(strip(e["name"].get<std::string>()));
             add_aliases(jget(e, "aliases"), entry_aliases);
         } else {
@@ -94,8 +96,9 @@ std::vector<ModelEntry> read_models(const json& file_cfg) {
             }
         }
         if (me.cfg.contains("models"))
-            throw ConfigError(where + " (" + me.path +
-                              ") has a \"models\" list of its own: one server serves one list, the one this config names");
+            throw ConfigError(
+                where + " (" + me.path +
+                ") has a \"models\" list of its own: one server serves one list, the one this config names");
         me.spec.id = asked.empty() ? profile_name(me.cfg, me.path) : asked;
         if (me.spec.id.empty()) throw ConfigError(where + " has no name: add \"name\"");
         // the profile's own "model_name": the label the model list shows (and a name a request may ask for);
@@ -134,19 +137,16 @@ std::vector<ModelEntry> read_models(const json& file_cfg) {
     for (size_t i = 0; i < out.size(); ++i) {
         for (const std::string& n : out[i].spec.names) {
             if (const auto it = owner.find(n); it != owner.end() && it->second != i)
-                throw ConfigError("the name \"" + n + "\" names both \"" + out[it->second].spec.id +
-                                  "\" and \"" + out[i].spec.id + "\": a request naming it could mean either");
+                throw ConfigError("the name \"" + n + "\" names both \"" + out[it->second].spec.id + "\" and \"" +
+                                  out[i].spec.id + "\": a request naming it could mean either");
             owner[n] = i;
         }
     }
     return out;
 }
 
-
 // ---------------------------------------------------------------------------------------------- ModelLease
-std::shared_ptr<Service> ModelLease::service() const {
-    return router_ != nullptr ? router_->service(index_) : nullptr;
-}
+std::shared_ptr<Service> ModelLease::service() const { return router_ != nullptr ? router_->service(index_) : nullptr; }
 
 void ModelLease::release() {
     if (router_ == nullptr) return;
@@ -307,9 +307,8 @@ JoinResult ModelRouter::join(int index, Cancel* cancel) {
     if (max_queue_ && (int64_t) queue_.size() >= *max_queue_) {
         ++refused_full_;
         out.outcome = JoinOutcome::kQueueFull;
-        out.error = "the queue is full (" + std::to_string(queue_.size()) +
-                    " waiting, max_queue " + std::to_string(*max_queue_) +
-                    "): request model \"" + specs_[(size_t) index].id + "\" again later";
+        out.error = "the queue is full (" + std::to_string(queue_.size()) + " waiting, max_queue " +
+                    std::to_string(*max_queue_) + "): request model \"" + specs_[(size_t) index].id + "\" again later";
         out.waited_s = mono() - t0;
         return out;
     }
@@ -326,7 +325,8 @@ JoinResult ModelRouter::join(int index, Cancel* cancel) {
                 ++refused_timeout_;
                 out.outcome = JoinOutcome::kTimeout;
                 out.error = "no turn for model \"" + specs_[(size_t) index].id + "\" within " +
-                            py_repr(*queue_timeout_s_) + " s: the loaded model is still busy (raise "
+                            py_repr(*queue_timeout_s_) +
+                            " s: the loaded model is still busy (raise "
                             "\"queue_timeout_s\", or request it later)";
                 out.waited_s = mono() - t0;
                 cv_.notify_all();
@@ -450,7 +450,8 @@ void ModelRouter::run() {
                 try {
                     log_line("unloading model \"" + name + "\" ...");
                     old->unload();
-                    log_line("model \"" + name + "\" unloaded in " + std::to_string((int) std::lround(mono() - t0)) + " s");
+                    log_line("model \"" + name + "\" unloaded in " + std::to_string((int) std::lround(mono() - t0)) +
+                             " s");
                 } catch (const std::exception& e) {
                     error = std::string("the loaded model did not stop: ") + e.what();
                     std::lock_guard<std::mutex> blk(mu_);

@@ -151,8 +151,8 @@ int main() {
         accept(parser->finish(reason));
         return g;
     };
-    const std::vector<std::string> bash = {"[TOOL_CALLS]", "Ba", "sh", "[ARGS]", R"({"command":)",
-                                           R"("grep -n \"base\\s\\*=\" file"})"};
+    const std::vector<std::string> bash = {
+        "[TOOL_CALLS]", "Ba", "sh", "[ARGS]", R"({"command":)", R"("grep -n \"base\\s\\*=\" file"})"};
     const Got command = native_parse(bash, shell, "stop");
     CHECK(command.content.empty() && command.reasoning.empty() && command.calls.size() == 1);
     const std::string grep = R"(grep -n "base\s\*=" file)";   // (MSVC warns of a raw string inside a macro: C4129)

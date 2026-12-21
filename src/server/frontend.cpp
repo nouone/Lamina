@@ -1244,8 +1244,7 @@ public:
             state_ = ParseState::kContent;
             return {};
         }
-        if (state_ == ParseState::kReasoning)
-            return {{EventKind::kReasoning, std::string(token), nullptr}};
+        if (state_ == ParseState::kReasoning) return {{EventKind::kReasoning, std::string(token), nullptr}};
         if (token == nemochonk::kCalls && !schemas_.empty()) {
             auto previous = close_call();
             state_ = ParseState::kCall;
@@ -1281,8 +1280,10 @@ private:
             call->arguments = std::move(args);
             events.push_back({EventKind::kToolCall, "", std::move(call)});
         } else if (recover_) {
-            events.push_back({EventKind::kContent, std::string(nemochonk::kCalls) + name_ +
-                                                       (in_args_ ? std::string(nemochonk::kArgs) + args_ : ""), nullptr});
+            events.push_back(
+                {EventKind::kContent,
+                 std::string(nemochonk::kCalls) + name_ + (in_args_ ? std::string(nemochonk::kArgs) + args_ : ""),
+                 nullptr});
         } else {
             throw ToolCallError(known ? "NemoChonk returned invalid tool arguments (expected a JSON object)"
                                       : "NemoChonk requested an undeclared tool");

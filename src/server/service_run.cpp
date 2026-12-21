@@ -681,8 +681,8 @@ private:
 
 Service::Generation::Generation(Service& svc, const Prepared& p, const json& tools_, json sampling_, Cancel& cancel_,
                                 std::optional<std::string> force_, const Sink& sink_)
-    : s(svc), ids(p.ids), conversation(p.conversation), thinking(p.thinking), max_new(p.max_new), sampling(std::move(sampling_)), cancel(cancel_),
-      force(std::move(force_)), sink(sink_),
+    : s(svc), ids(p.ids), conversation(p.conversation), thinking(p.thinking), max_new(p.max_new),
+      sampling(std::move(sampling_)), cancel(cancel_), force(std::move(force_)), sink(sink_),
       parser(make_output_parser(svc.tok.form, p.thinking, tools_, true, svc.opt.tool_call_recovery)),
       detok(svc.tok, last_tokens_text(svc.tok, p.ids), p.thinking, true), tr(trace), waiting(mono_s()),
       par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur), rt(par ? own_rate : svc.rate),

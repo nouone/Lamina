@@ -70,8 +70,7 @@ __global__ void __launch_bounds__(128) mmvq_kernel(const uint8_t* __restrict__ w
 }
 
 // Multi-column Q8_1 accessor directly over contiguous [ncols, n_in/32] block_q8_1 rows.
-template <int NC>
-struct PlainQ81Cols {
+template <int NC> struct PlainQ81Cols {
     const block_q8_1* x;
     int stride;
     __device__ __forceinline__ void u(int b, int p, int (&out)[NC]) const {
@@ -227,8 +226,8 @@ __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restri
 // so a column's value matches the single-column kernel's.
 template <int NC>
 __global__ void __launch_bounds__(128) mmvq_mxfp4_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
-                                                              const block_q8_1* __restrict__ x, float* __restrict__ y,
-                                                              int n_in, int n_out) {
+                                                               const block_q8_1* __restrict__ x, float* __restrict__ y,
+                                                               int n_in, int n_out) {
     const int row = blockIdx.x * 4 + threadIdx.y;
     if (row >= n_out) return;
     const int lane = threadIdx.x;
@@ -270,8 +269,7 @@ __global__ void nemo_pack_kernel(const float* x, int* packed, int nb) {
     const int col = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int b = blockIdx.x;
     const int base = blockIdx.y * 8 * nb;
-    const auto code = q8_1_warp_block(x[(base + col * nb + b) * 32 + lane],
-                                     [&] { return tmp + col; }, lane, lane == 0);
+    const auto code = q8_1_warp_block(x[(base + col * nb + b) * 32 + lane], [&] { return tmp + col; }, lane, lane == 0);
     __syncwarp();
     int* dst = packed + base * 9;
     if (lane < 8) dst[(lane * nb + b) * 8 + col] = get_int_b4(tmp[col].qs, lane);
@@ -279,8 +277,8 @@ __global__ void nemo_pack_kernel(const float* x, int* packed, int nb) {
 }
 
 template <class Cols>
-__global__ void __launch_bounds__(128) nemo_dense_kernel(const uint8_t* w, size_t stride, const int* packed,
-                                                         float* y, int nb, int outputs) {
+__global__ void __launch_bounds__(128) nemo_dense_kernel(const uint8_t* w, size_t stride, const int* packed, float* y,
+                                                         int nb, int outputs) {
     const int row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= outputs) return;
     const int lane = threadIdx.x & 31;
@@ -298,8 +296,7 @@ __global__ void __launch_bounds__(128) nemo_dense_kernel(const uint8_t* w, size_
 // A prompt batch contains groups of NC slots with the same expert. Read
 // arbitrary token rows for up, contiguous hidden rows for down. Keep the
 // prefill activation in its original compilation unit (fast-math tanhf).
-template <int NC>
-struct IndexedQ81Cols {
+template <int NC> struct IndexedQ81Cols {
     const block_q8_1* rows[NC];
     __device__ __forceinline__ void u(int b, int p, int (&out)[NC]) const {
 #pragma unroll
@@ -312,8 +309,7 @@ struct IndexedQ81Cols {
 };
 
 template <int NC, bool Up>
-__global__ void __launch_bounds__(128) nemo_prompt_kernel(NemoExpertBatch batch,
-                                                          const block_q8_1* x, float* y) {
+__global__ void __launch_bounds__(128) nemo_prompt_kernel(NemoExpertBatch batch, const block_q8_1* x, float* y) {
     constexpr int K = Up ? 768 : 4096, N = Up ? 4096 : 768;
     const int slot = blockIdx.y * NC;
     const int row = blockIdx.x * 4 + threadIdx.x / 32;
@@ -321,8 +317,7 @@ __global__ void __launch_bounds__(128) nemo_prompt_kernel(NemoExpertBatch batch,
     const auto* w = Up ? batch.up[slot] : batch.dn[slot];
     IndexedQ81Cols<NC> xc;
 #pragma unroll
-    for (int i = 0; i < NC; ++i)
-        xc.rows[i] = x + (Up ? batch.tok[slot + i] : slot + i) * (K / 32);
+    for (int i = 0; i < NC; ++i) xc.rows[i] = x + (Up ? batch.tok[slot + i] : slot + i) * (K / 32);
     float acc[NC];
     multi_dot<IQ3XXSCols, NC>(w + row * (K / 256) * sizeof(block_iq3_xxs), xc, K / 256, lane, acc);
 #pragma unroll
@@ -370,8 +365,7 @@ __global__ void __launch_bounds__(128) nemo_tiles_kernel(NemoPromptBatch batch, 
 // Each signed grid byte has magnitude <= 62 and activations are in
 // [-127,127], so the pairwise maddubs sums never saturate.
 template <int K, int N>
-__global__ void __launch_bounds__(128) nemo_cold_kernel(const NemoColdTile* tiles,
-                                                        const block_q8_K* x, float* output) {
+__global__ void __launch_bounds__(128) nemo_cold_kernel(const NemoColdTile* tiles, const block_q8_K* x, float* output) {
     const auto tile = tiles[blockIdx.y];
     const int lane = threadIdx.x & 7;
     const int row = blockIdx.x * 16 + threadIdx.x / 8;
@@ -1893,9 +1887,9 @@ __device__ __forceinline__ float nemo_clamped_relu2_val(float v) {
 }
 
 template <int TU>
-__global__ void __launch_bounds__(512)
-nemo_grouped_up_q8_kernel(NemoExpertBatch batch, size_t up_row, int n_lat, int n_ff,
-                          const block_q8_1* __restrict__ xq, block_q8_1* __restrict__ hq) {
+__global__ void __launch_bounds__(512) nemo_grouped_up_q8_kernel(NemoExpertBatch batch, size_t up_row, int n_lat,
+                                                                 int n_ff, const block_q8_1* __restrict__ xq,
+                                                                 block_q8_1* __restrict__ hq) {
     using F = Fmt<TU>;
     const int c = blockIdx.x;
     const int s = blockIdx.y;
@@ -1928,9 +1922,9 @@ nemo_grouped_up_q8_kernel(NemoExpertBatch batch, size_t up_row, int n_lat, int n
 }
 
 template <int TD>
-__global__ void __launch_bounds__(256)
-nemo_grouped_down_kernel(NemoExpertBatch batch, size_t down_row, int n_lat, int n_ff,
-                         const block_q8_1* __restrict__ hq, float* __restrict__ out) {
+__global__ void __launch_bounds__(256) nemo_grouped_down_kernel(NemoExpertBatch batch, size_t down_row, int n_lat,
+                                                                int n_ff, const block_q8_1* __restrict__ hq,
+                                                                float* __restrict__ out) {
     using F = Fmt<TD>;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -1963,15 +1957,18 @@ __global__ void nemo_clamped_relu2_q8_1_kernel(const float* __restrict__ x, bloc
     q8_1_warp_block(v, [&] { return &y[ib]; }, (int) iqs, iqs == 0);
 }
 
+// clang-format off: it does not settle on a layout for this list
 #define LAMINA_NEMO_FMTS(X)                                                                                            \
     X(GgmlType::IQ3_XXS) X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ2_XXS) X(GgmlType::IQ2_XS)                \
     X(GgmlType::IQ1_S) X(GgmlType::IQ1_M) X(GgmlType::IQ4_NL) X(GgmlType::IQ4_XS) X(GgmlType::Q2_0)                    \
     X(GgmlType::Q3_K) X(GgmlType::Q4_K) X(GgmlType::Q5_K) X(GgmlType::Q6_K) X(GgmlType::Q5_0)                          \
     X(GgmlType::Q5_1) X(GgmlType::Q8_0) X(GgmlType::MXFP4) X(GgmlType::NVFP4)
+// clang-format on
 
 bool nemo_type_ok(int t) noexcept {
     switch (t) {
-#define LAMINA_NEMO_OK(T) case T: return true;
+#define LAMINA_NEMO_OK(T)                                                                                              \
+    case T: return true;
         LAMINA_NEMO_FMTS(LAMINA_NEMO_OK)
 #undef LAMINA_NEMO_OK
         default: return false;
@@ -1992,8 +1989,9 @@ template <int Type> __global__ void nemo_mma_weights(const uint8_t* orig, int* d
     using F = std::conditional_t<Type == GgmlType::IQ2_S, IQ2SCols,
                                  std::conditional_t<Type == GgmlType::IQ3_S, IQ3SCols, IQ3XXSCols>>;
     F a;
-    constexpr int sz = Type == GgmlType::IQ2_S ? sizeof(block_iq2_s)
-                       : Type == GgmlType::IQ3_S ? sizeof(block_iq3_s) : sizeof(block_iq3_xxs);
+    constexpr int sz = Type == GgmlType::IQ2_S   ? sizeof(block_iq2_s)
+                       : Type == GgmlType::IQ3_S ? sizeof(block_iq3_s)
+                                                 : sizeof(block_iq3_xxs);
     a.load(orig + r * (nb / 8) * sz, k / 8, (k % 8) * 2);
     if constexpr (Type == GgmlType::IQ3_S) {
         // Convert the split positive and masked terms to signed bytes.
@@ -2064,7 +2062,8 @@ __global__ void __launch_bounds__(512) nemo_mma_kernel(const int* __restrict__ w
                     int scale = d[i / 2 * 8], ls = scale >> 16;
                     float ds = __half2float(__ushort_as_half(scale & 0xffff)) * e[j * 8 + i % 2];
                     int val;
-                    if constexpr (Type == GgmlType::IQ2_S) val = (o[i] * (ls & 15) + z[i] * (ls >> 4) + (o[i] + z[i]) / 2) / 4;
+                    if constexpr (Type == GgmlType::IQ2_S)
+                        val = (o[i] * (ls & 15) + z[i] * (ls >> 4) + (o[i] + z[i]) / 2) / 4;
                     else if constexpr (Type == GgmlType::IQ3_S) val = ls * o[i];
                     else val = (ls * o[i] + o[i] / 2) / 2;
                     sum[p][j][i] += ds * val;
@@ -2100,15 +2099,14 @@ __global__ void __launch_bounds__(512) nemo_mma_kernel(const int* __restrict__ w
     tmp[0][token * 16 + output] = result;
     __syncthreads();
     if (tid < 128)
-        reinterpret_cast<float4*>(y + (c + tid / 4) * stride + r)[tid % 4] =
-            reinterpret_cast<float4*>(tmp[0])[tid];
+        reinterpret_cast<float4*>(y + (c + tid / 4) * stride + r)[tid % 4] = reinterpret_cast<float4*>(tmp[0])[tid];
 }
 }   // namespace
 
 void nemo_mma_prompt(int type, const void* weights, const float* x, float* y, int width, int outputs, int rows,
                      void* wbuf, size_t wbytes, void* xbuf, size_t xbytes, void* stream) {
-    if ((type != GgmlType::IQ2_S && type != GgmlType::IQ3_XXS && type != GgmlType::IQ3_S) || width <= 0 || width % 256 || outputs <= 0 ||
-        outputs % 16 || rows <= 0 || rows % 32)
+    if ((type != GgmlType::IQ2_S && type != GgmlType::IQ3_XXS && type != GgmlType::IQ3_S) || width <= 0 ||
+        width % 256 || outputs <= 0 || outputs % 16 || rows <= 0 || rows % 32)
         refuse("nemo_mma_prompt: unsupported type or dimensions");
     const int nb = width / 32;
     const size_t row_bytes = size_t(nb) * 36;
@@ -2127,8 +2125,7 @@ void nemo_mma_prompt(int type, const void* weights, const float* x, float* y, in
             const dim3 grid(rows / 32 * 16, (m + 255) / 256);
             if (nb % 32 == 0)
                 nemo_mma_kernel<Type, true><<<grid, 512, 0, st>>>(ws, xs, y + offset, nb, m, rows, outputs);
-            else
-                nemo_mma_kernel<Type, false><<<grid, 512, 0, st>>>(ws, xs, y + offset, nb, m, rows, outputs);
+            else nemo_mma_kernel<Type, false><<<grid, 512, 0, st>>>(ws, xs, y + offset, nb, m, rows, outputs);
         }
     };
     if (type == GgmlType::IQ2_S) run.template operator()<GgmlType::IQ2_S>();
@@ -2166,13 +2163,13 @@ struct Iq3sTile32 {
 static_assert(sizeof(Iq3sTile32) == 32 * sizeof(block_iq3_s));
 
 struct Q80Tile32 {
-    uint32_t qs[8][32];      // 1024 B (8 u32 = 32 int8 per row)
-    uint16_t d[32];          //   64 B
+    uint32_t qs[8][32];   // 1024 B (8 u32 = 32 int8 per row)
+    uint16_t d[32];       //   64 B
 };
 static_assert(sizeof(Q80Tile32) == 32 * sizeof(block_q8_0));
 
-__global__ void repack_iq3_xxs_soa_kernel(const uint8_t* __restrict__ src, Iq3Tile32* __restrict__ dst,
-                                          int nsb, int n_out_orig) {
+__global__ void repack_iq3_xxs_soa_kernel(const uint8_t* __restrict__ src, Iq3Tile32* __restrict__ dst, int nsb,
+                                          int n_out_orig) {
     const int kbx = blockIdx.x;
     const int tm = blockIdx.y;
     const int sub = threadIdx.x >> 5;
@@ -2180,8 +2177,10 @@ __global__ void repack_iq3_xxs_soa_kernel(const uint8_t* __restrict__ src, Iq3Ti
     const int row = tm * 32 + lane;
     Iq3Tile32* out = dst + size_t(tm) * nsb + kbx;
     if (row < n_out_orig) {
-        const block_iq3_xxs* bq = reinterpret_cast<const block_iq3_xxs*>(src + size_t(row) * nsb * sizeof(block_iq3_xxs)) + kbx;
-        out->qs[sub][lane] = make_uint2(uint32_t(get_int_b2(bq->qs, 2 * sub)), uint32_t(get_int_b2(bq->qs, 2 * sub + 1)));
+        const block_iq3_xxs* bq =
+            reinterpret_cast<const block_iq3_xxs*>(src + size_t(row) * nsb * sizeof(block_iq3_xxs)) + kbx;
+        out->qs[sub][lane] =
+            make_uint2(uint32_t(get_int_b2(bq->qs, 2 * sub)), uint32_t(get_int_b2(bq->qs, 2 * sub + 1)));
         out->aux[sub][lane] = uint32_t(get_int_b2(bq->qs, QK_K / 16 + sub));
         if (sub == 0) out->d[lane] = *reinterpret_cast<const uint16_t*>(&bq->d);
     } else {
@@ -2191,8 +2190,8 @@ __global__ void repack_iq3_xxs_soa_kernel(const uint8_t* __restrict__ src, Iq3Ti
     }
 }
 
-__global__ void repack_iq2_s_soa_kernel(const uint8_t* __restrict__ src, Iq2sTile32* __restrict__ dst,
-                                        int nsb, int n_out_orig) {
+__global__ void repack_iq2_s_soa_kernel(const uint8_t* __restrict__ src, Iq2sTile32* __restrict__ dst, int nsb,
+                                        int n_out_orig) {
     const int kbx = blockIdx.x;
     const int tm = blockIdx.y;
     const int sub = threadIdx.x >> 5;
@@ -2200,7 +2199,8 @@ __global__ void repack_iq2_s_soa_kernel(const uint8_t* __restrict__ src, Iq2sTil
     const int row = tm * 32 + lane;
     Iq2sTile32* out = dst + size_t(tm) * nsb + kbx;
     if (row < n_out_orig) {
-        const block_iq2_s* bq = reinterpret_cast<const block_iq2_s*>(src + size_t(row) * nsb * sizeof(block_iq2_s)) + kbx;
+        const block_iq2_s* bq =
+            reinterpret_cast<const block_iq2_s*>(src + size_t(row) * nsb * sizeof(block_iq2_s)) + kbx;
         out->qs[sub][lane] = uint32_t(get_int_b2(bq->qs, sub));
         out->signs[sub][lane] = uint32_t(get_int_b2(bq->qs, QK_K / 32 + sub));
         out->qh[sub][lane] = bq->qh[sub];
@@ -2215,8 +2215,8 @@ __global__ void repack_iq2_s_soa_kernel(const uint8_t* __restrict__ src, Iq2sTil
     }
 }
 
-__global__ void repack_iq3_s_soa_kernel(const uint8_t* __restrict__ src, Iq3sTile32* __restrict__ dst,
-                                        int nsb, int n_out_orig) {
+__global__ void repack_iq3_s_soa_kernel(const uint8_t* __restrict__ src, Iq3sTile32* __restrict__ dst, int nsb,
+                                        int n_out_orig) {
     const int kbx = blockIdx.x;
     const int tm = blockIdx.y;
     const int sub = threadIdx.x >> 5;
@@ -2224,8 +2224,10 @@ __global__ void repack_iq3_s_soa_kernel(const uint8_t* __restrict__ src, Iq3sTil
     const int row = tm * 32 + lane;
     Iq3sTile32* out = dst + size_t(tm) * nsb + kbx;
     if (row < n_out_orig) {
-        const block_iq3_s* bq = reinterpret_cast<const block_iq3_s*>(src + size_t(row) * nsb * sizeof(block_iq3_s)) + kbx;
-        out->qs[sub][lane] = make_uint2(uint32_t(get_int_b2(bq->qs, 2 * sub)), uint32_t(get_int_b2(bq->qs, 2 * sub + 1)));
+        const block_iq3_s* bq =
+            reinterpret_cast<const block_iq3_s*>(src + size_t(row) * nsb * sizeof(block_iq3_s)) + kbx;
+        out->qs[sub][lane] =
+            make_uint2(uint32_t(get_int_b2(bq->qs, 2 * sub)), uint32_t(get_int_b2(bq->qs, 2 * sub + 1)));
         out->signs[sub][lane] = uint32_t(get_int_b2(bq->signs, sub));
         out->qh[sub][lane] = bq->qh[sub];
         if (sub < 4) out->scales[sub][lane] = bq->scales[sub];
@@ -2239,12 +2241,12 @@ __global__ void repack_iq3_s_soa_kernel(const uint8_t* __restrict__ src, Iq3sTil
     }
 }
 
-__global__ void repack_q8_0_soa_kernel(const uint8_t* __restrict__ src, Q80Tile32* __restrict__ dst,
-                                       int nb, int n_out_orig) {
+__global__ void repack_q8_0_soa_kernel(const uint8_t* __restrict__ src, Q80Tile32* __restrict__ dst, int nb,
+                                       int n_out_orig) {
     const int kb = blockIdx.x;
     const int tm = blockIdx.y;
-    const int w = threadIdx.x >> 5;     // 0..7
-    const int lane = threadIdx.x & 31;  // 0..31 row within tile
+    const int w = threadIdx.x >> 5;      // 0..7
+    const int lane = threadIdx.x & 31;   // 0..31 row within tile
     const int row = tm * 32 + lane;
     Q80Tile32* out = dst + size_t(tm) * nb + kb;
     if (row < n_out_orig) {
@@ -2262,7 +2264,8 @@ template <int NSB>
 __global__ void repack_iq3_experts_inplace_kernel(uint8_t* __restrict__ base, size_t mat_off, size_t blob_bytes) {
     extern __shared__ uint16_t s_raw[];
     constexpr int strip_u16 = 32 * NSB * (sizeof(block_iq3_xxs) / 2);
-    uint8_t* strip = base + size_t(blockIdx.y) * blob_bytes + mat_off + size_t(blockIdx.x) * 32 * NSB * sizeof(block_iq3_xxs);
+    uint8_t* strip =
+        base + size_t(blockIdx.y) * blob_bytes + mat_off + size_t(blockIdx.x) * 32 * NSB * sizeof(block_iq3_xxs);
     const uint16_t* src16 = reinterpret_cast<const uint16_t*>(strip);
     for (int i = threadIdx.x; i < strip_u16; i += 256) s_raw[i] = src16[i];
     __syncthreads();
@@ -2273,10 +2276,11 @@ __global__ void repack_iq3_experts_inplace_kernel(uint8_t* __restrict__ base, si
     Iq3Tile32* out_tiles = reinterpret_cast<Iq3Tile32*>(strip);
 #pragma unroll
     for (int kbx = 0; kbx < NSB; ++kbx) {
-        const block_iq3_xxs* bq = reinterpret_cast<const block_iq3_xxs*>(
-            s_bytes + (size_t(lane) * NSB + kbx) * sizeof(block_iq3_xxs));
+        const block_iq3_xxs* bq =
+            reinterpret_cast<const block_iq3_xxs*>(s_bytes + (size_t(lane) * NSB + kbx) * sizeof(block_iq3_xxs));
         Iq3Tile32* out = out_tiles + kbx;
-        out->qs[sub][lane] = make_uint2(uint32_t(get_int_b2(bq->qs, 2 * sub)), uint32_t(get_int_b2(bq->qs, 2 * sub + 1)));
+        out->qs[sub][lane] =
+            make_uint2(uint32_t(get_int_b2(bq->qs, 2 * sub)), uint32_t(get_int_b2(bq->qs, 2 * sub + 1)));
         out->aux[sub][lane] = uint32_t(get_int_b2(bq->qs, QK_K / 16 + sub));
         if (sub == 0) out->d[lane] = *reinterpret_cast<const uint16_t*>(&bq->d);
     }
@@ -2301,9 +2305,8 @@ __global__ void nemo_tc_pack_act_kernel(const float* __restrict__ x, uint32_t* _
 
 template <int TYPE>
 __global__ void __launch_bounds__(256)
-nemo_tc_dense_128x64_kernel(const uint8_t* __restrict__ W, size_t w_row_bytes,
-                            const uint32_t* __restrict__ Xq, const float* __restrict__ Xd,
-                            float* __restrict__ Y, int nb, int M, int N) {
+nemo_tc_dense_128x64_kernel(const uint8_t* __restrict__ W, size_t w_row_bytes, const uint32_t* __restrict__ Xq,
+                            const float* __restrict__ Xd, float* __restrict__ Y, int nb, int M, int N) {
     const int bm = blockIdx.x * 128;
     const int bn = blockIdx.y * 64;
     const int tid = threadIdx.x;
@@ -2496,8 +2499,8 @@ nemo_tc_dense_128x64_kernel(const uint8_t* __restrict__ W, size_t w_row_bytes,
                     acc[mi][ni][3] = fmaf(fmaf(float(o[3]), ad1[mi], float(z[3]) * ad1_hi[mi]), bd1, acc[mi][ni][3]);
                 } else {
                     int d[4];
-                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
-                             int(b0), int(b1));
+                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]), int(b0),
+                             int(b1));
                     acc[mi][ni][0] = fmaf(float(d[0]), ad0[mi] * bd0, acc[mi][ni][0]);
                     acc[mi][ni][1] = fmaf(float(d[1]), ad0[mi] * bd1, acc[mi][ni][1]);
                     acc[mi][ni][2] = fmaf(float(d[2]), ad1[mi] * bd0, acc[mi][ni][2]);
@@ -2526,9 +2529,8 @@ nemo_tc_dense_128x64_kernel(const uint8_t* __restrict__ W, size_t w_row_bytes,
 
 template <int TYPE>
 __global__ void __launch_bounds__(256)
-nemo_tc_dense_128x64_soa_kernel(const void* __restrict__ W_void, int n_blk,
-                                const uint32_t* __restrict__ Xq, const float* __restrict__ Xd,
-                                float* __restrict__ Y, int M, int N) {
+nemo_tc_dense_128x64_soa_kernel(const void* __restrict__ W_void, int n_blk, const uint32_t* __restrict__ Xq,
+                                const float* __restrict__ Xd, float* __restrict__ Y, int M, int N) {
     constexpr bool IsIq2s = (TYPE == GgmlType::IQ2_S);
     constexpr bool IsIq3s = (TYPE == GgmlType::IQ3_S);
     constexpr bool IsQ80 = (TYPE == GgmlType::Q8_0);
@@ -2730,8 +2732,8 @@ nemo_tc_dense_128x64_soa_kernel(const void* __restrict__ W_void, int n_blk,
                     acc[mi][ni][3] = fmaf(fmaf(float(o[3]), ad1[mi], float(z[3]) * ad1_hi[mi]), bd1, acc[mi][ni][3]);
                 } else {
                     int d[4];
-                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
-                             int(b0), int(b1));
+                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]), int(b0),
+                             int(b1));
                     acc[mi][ni][0] = fmaf(float(d[0]), ad0[mi] * bd0, acc[mi][ni][0]);
                     acc[mi][ni][1] = fmaf(float(d[1]), ad0[mi] * bd1, acc[mi][ni][1]);
                     acc[mi][ni][2] = fmaf(float(d[2]), ad1[mi] * bd0, acc[mi][ni][2]);
@@ -2758,8 +2760,8 @@ nemo_tc_dense_128x64_soa_kernel(const void* __restrict__ W_void, int n_blk,
     }
 }
 
-__global__ void argmax_margin_kernel(const float* __restrict__ logits, int n_vocab,
-                                     int32_t* __restrict__ out_idx, float* __restrict__ out_margin) {
+__global__ void argmax_margin_kernel(const float* __restrict__ logits, int n_vocab, int32_t* __restrict__ out_idx,
+                                     float* __restrict__ out_margin) {
     float v1 = -INFINITY, v2 = -INFINITY;
     int i1 = 0;
     for (int i = threadIdx.x; i < n_vocab; i += 256) {
@@ -2822,8 +2824,7 @@ void nemo_argmax_margin(const float* logits, int n_vocab, int32_t* out_idx, floa
     check("nemo_argmax_margin");
 }
 
-void nemo_repack_iq_soa(int type, const void* src, void* dst, int n_in, int n_out_pad, void* stream,
-                        int n_out_orig) {
+void nemo_repack_iq_soa(int type, const void* src, void* dst, int n_in, int n_out_pad, void* stream, int n_out_orig) {
     if (n_out_orig < 0) n_out_orig = n_out_pad;
     if (n_in <= 0 || n_out_pad <= 0 || n_out_pad % 32 != 0 || n_out_orig <= 0 || n_out_orig > n_out_pad)
         refuse("nemo_repack_iq_soa: invalid dims (%d, %d, orig=%d)", n_in, n_out_pad, n_out_orig);
@@ -2831,8 +2832,8 @@ void nemo_repack_iq_soa(int type, const void* src, void* dst, int n_in, int n_ou
     if (type == GgmlType::Q8_0) {
         if (n_in % 32 != 0) refuse("nemo_repack_iq_soa: Q8_0 n_in %d %% 32 != 0", n_in);
         const int nb = n_in / 32;
-        repack_q8_0_soa_kernel<<<dim3(nb, n_out_pad / 32), 256, 0, st>>>(
-            static_cast<const uint8_t*>(src), static_cast<Q80Tile32*>(dst), nb, n_out_orig);
+        repack_q8_0_soa_kernel<<<dim3(nb, n_out_pad / 32), 256, 0, st>>>(static_cast<const uint8_t*>(src),
+                                                                         static_cast<Q80Tile32*>(dst), nb, n_out_orig);
         check("nemo_repack_iq_soa/q8_0");
         return;
     }
@@ -2840,14 +2841,14 @@ void nemo_repack_iq_soa(int type, const void* src, void* dst, int n_in, int n_ou
     const int nsb = n_in / 256;
     const dim3 grid(nsb, n_out_pad / 32);
     if (type == GgmlType::IQ3_XXS) {
-        repack_iq3_xxs_soa_kernel<<<grid, 256, 0, st>>>(static_cast<const uint8_t*>(src),
-                                                        static_cast<Iq3Tile32*>(dst), nsb, n_out_orig);
+        repack_iq3_xxs_soa_kernel<<<grid, 256, 0, st>>>(static_cast<const uint8_t*>(src), static_cast<Iq3Tile32*>(dst),
+                                                        nsb, n_out_orig);
     } else if (type == GgmlType::IQ2_S) {
-        repack_iq2_s_soa_kernel<<<grid, 256, 0, st>>>(static_cast<const uint8_t*>(src),
-                                                      static_cast<Iq2sTile32*>(dst), nsb, n_out_orig);
+        repack_iq2_s_soa_kernel<<<grid, 256, 0, st>>>(static_cast<const uint8_t*>(src), static_cast<Iq2sTile32*>(dst),
+                                                      nsb, n_out_orig);
     } else if (type == GgmlType::IQ3_S) {
-        repack_iq3_s_soa_kernel<<<grid, 256, 0, st>>>(static_cast<const uint8_t*>(src),
-                                                      static_cast<Iq3sTile32*>(dst), nsb, n_out_orig);
+        repack_iq3_s_soa_kernel<<<grid, 256, 0, st>>>(static_cast<const uint8_t*>(src), static_cast<Iq3sTile32*>(dst),
+                                                      nsb, n_out_orig);
     } else {
         refuse("nemo_repack_iq_soa: unsupported type %d", type);
     }
@@ -2858,16 +2859,15 @@ void nemo_repack_iq3_experts_inplace(uint8_t* base, int n_experts, size_t down_o
     if (n_experts <= 0) return;
     const auto st = static_cast<cudaStream_t>(stream);
     // UP: 4096 x 768 -> 128 tiles, nsb=3 -> 9408 B smem
-    repack_iq3_experts_inplace_kernel<3><<<dim3(4096 / 32, n_experts), 256, 32 * 3 * sizeof(block_iq3_xxs), st>>>(
-        base, 0, blob_bytes);
+    repack_iq3_experts_inplace_kernel<3>
+        <<<dim3(4096 / 32, n_experts), 256, 32 * 3 * sizeof(block_iq3_xxs), st>>>(base, 0, blob_bytes);
     check("nemo_repack_iq3_experts_inplace/up");
     // DOWN: 768 x 4096 -> 24 tiles, nsb=16 -> 50176 B dynamic smem
     constexpr size_t dn_smem = 32 * 16 * sizeof(block_iq3_xxs);
     const cudaError_t ae = cudaFuncSetAttribute(repack_iq3_experts_inplace_kernel<16>,
                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, int(dn_smem));
     if (ae != cudaSuccess) cuda_failed("nemo_repack_iq3_experts_inplace/attr: %s", cudaGetErrorString(ae));
-    repack_iq3_experts_inplace_kernel<16><<<dim3(768 / 32, n_experts), 256, dn_smem, st>>>(
-        base, down_off, blob_bytes);
+    repack_iq3_experts_inplace_kernel<16><<<dim3(768 / 32, n_experts), 256, dn_smem, st>>>(base, down_off, blob_bytes);
     check("nemo_repack_iq3_experts_inplace/down");
 }
 
@@ -2882,12 +2882,10 @@ void nemo_tc_pack_act(const float* x, void* packed, int width, int rows, bool re
     check("nemo_tc_pack_act");
 }
 
-void nemo_tc_dense(int type, const void* weights, const void* packed, float* y, int width, int outputs,
-                   int rows, void* stream, bool soa) {
-    if (width <= 0 || width % 32 != 0 || outputs <= 0 || rows <= 0)
-        refuse("nemo_tc_dense: invalid dimensions");
-    if (type != GgmlType::Q8_0 && width % 256 != 0)
-        refuse("nemo_tc_dense: IQ width must be multiple of 256");
+void nemo_tc_dense(int type, const void* weights, const void* packed, float* y, int width, int outputs, int rows,
+                   void* stream, bool soa) {
+    if (width <= 0 || width % 32 != 0 || outputs <= 0 || rows <= 0) refuse("nemo_tc_dense: invalid dimensions");
+    if (type != GgmlType::Q8_0 && width % 256 != 0) refuse("nemo_tc_dense: IQ width must be multiple of 256");
     const int nb = width / 32;
     const size_t stride = iq_row_bytes(type, width);
     const auto* qs = static_cast<const uint32_t*>(packed);
@@ -2897,23 +2895,37 @@ void nemo_tc_dense(int type, const void* weights, const void* packed, float* y, 
     const auto* w = static_cast<const uint8_t*>(weights);
     switch (type) {
         case GgmlType::IQ3_XXS:
-            if (soa) nemo_tc_dense_128x64_soa_kernel<GgmlType::IQ3_XXS><<<grid, 256, 0, st>>>(w, width / 256, qs, ds, y, outputs, rows);
-            else nemo_tc_dense_128x64_kernel<GgmlType::IQ3_XXS><<<grid, 256, 0, st>>>(w, stride, qs, ds, y, nb, outputs, rows);
+            if (soa)
+                nemo_tc_dense_128x64_soa_kernel<GgmlType::IQ3_XXS>
+                    <<<grid, 256, 0, st>>>(w, width / 256, qs, ds, y, outputs, rows);
+            else
+                nemo_tc_dense_128x64_kernel<GgmlType::IQ3_XXS>
+                    <<<grid, 256, 0, st>>>(w, stride, qs, ds, y, nb, outputs, rows);
             break;
         case GgmlType::IQ2_S:
-            if (soa) nemo_tc_dense_128x64_soa_kernel<GgmlType::IQ2_S><<<grid, 256, 0, st>>>(w, width / 256, qs, ds, y, outputs, rows);
-            else nemo_tc_dense_128x64_kernel<GgmlType::IQ2_S><<<grid, 256, 0, st>>>(w, stride, qs, ds, y, nb, outputs, rows);
+            if (soa)
+                nemo_tc_dense_128x64_soa_kernel<GgmlType::IQ2_S>
+                    <<<grid, 256, 0, st>>>(w, width / 256, qs, ds, y, outputs, rows);
+            else
+                nemo_tc_dense_128x64_kernel<GgmlType::IQ2_S>
+                    <<<grid, 256, 0, st>>>(w, stride, qs, ds, y, nb, outputs, rows);
             break;
         case GgmlType::IQ3_S:
-            if (soa) nemo_tc_dense_128x64_soa_kernel<GgmlType::IQ3_S><<<grid, 256, 0, st>>>(w, width / 256, qs, ds, y, outputs, rows);
-            else nemo_tc_dense_128x64_kernel<GgmlType::IQ3_S><<<grid, 256, 0, st>>>(w, stride, qs, ds, y, nb, outputs, rows);
+            if (soa)
+                nemo_tc_dense_128x64_soa_kernel<GgmlType::IQ3_S>
+                    <<<grid, 256, 0, st>>>(w, width / 256, qs, ds, y, outputs, rows);
+            else
+                nemo_tc_dense_128x64_kernel<GgmlType::IQ3_S>
+                    <<<grid, 256, 0, st>>>(w, stride, qs, ds, y, nb, outputs, rows);
             break;
         case GgmlType::Q8_0:
-            if (soa) nemo_tc_dense_128x64_soa_kernel<GgmlType::Q8_0><<<grid, 256, 0, st>>>(w, nb, qs, ds, y, outputs, rows);
-            else nemo_tc_dense_128x64_kernel<GgmlType::Q8_0><<<grid, 256, 0, st>>>(w, stride, qs, ds, y, nb, outputs, rows);
+            if (soa)
+                nemo_tc_dense_128x64_soa_kernel<GgmlType::Q8_0><<<grid, 256, 0, st>>>(w, nb, qs, ds, y, outputs, rows);
+            else
+                nemo_tc_dense_128x64_kernel<GgmlType::Q8_0>
+                    <<<grid, 256, 0, st>>>(w, stride, qs, ds, y, nb, outputs, rows);
             break;
-        default:
-            refuse("nemo_tc_dense: unsupported type %d", type);
+        default: refuse("nemo_tc_dense: unsupported type %d", type);
     }
     check("nemo_tc_dense");
 }
@@ -2982,8 +2994,8 @@ nemo_tc_moe_up_iq3_xxs_kernel(const NemoTcMoETile* __restrict__ tiles, const int
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
             const int row = warp * 16 + i;
-            const uint16_t* src = reinterpret_cast<const uint16_t*>(
-                tile.w + size_t(bm + row) * w_row_bytes + size_t(kbx) * sizeof(block_iq3_xxs));
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(tile.w + size_t(bm + row) * w_row_bytes +
+                                                                    size_t(kbx) * sizeof(block_iq3_xxs));
             smem.mma.sW[row][lane] = src[lane];
             if (lane < 17) smem.mma.sW[row][32 + lane] = src[32 + lane];
         }
@@ -3040,8 +3052,8 @@ nemo_tc_moe_up_iq3_xxs_kernel(const NemoTcMoETile* __restrict__ tiles, const int
 #pragma unroll
                     for (int mi = 0; mi < 2; ++mi) {
                         int d[4];
-                        iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
-                                 int(b0), int(b1));
+                        iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]), int(b0),
+                                 int(b1));
                         acc[mi][ni][0] = fmaf(float(d[0]), ad0[mi] * bd0, acc[mi][ni][0]);
                         acc[mi][ni][1] = fmaf(float(d[1]), ad0[mi] * bd1, acc[mi][ni][1]);
                         acc[mi][ni][2] = fmaf(float(d[2]), ad1[mi] * bd0, acc[mi][ni][2]);
@@ -3117,8 +3129,8 @@ nemo_tc_moe_up_iq3_xxs_kernel(const NemoTcMoETile* __restrict__ tiles, const int
 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi) {
                     int d[4];
-                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
-                             int(b0), int(b1));
+                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]), int(b0),
+                             int(b1));
                     acc[mi][ni][0] = fmaf(float(d[0]), ad0[mi] * bd0, acc[mi][ni][0]);
                     acc[mi][ni][1] = fmaf(float(d[1]), ad0[mi] * bd1, acc[mi][ni][1]);
                     acc[mi][ni][2] = fmaf(float(d[2]), ad1[mi] * bd0, acc[mi][ni][2]);
@@ -3172,10 +3184,11 @@ nemo_tc_moe_up_iq3_xxs_kernel(const NemoTcMoETile* __restrict__ tiles, const int
     }
 }
 
-__global__ void __launch_bounds__(256)
-nemo_tc_moe_down_iq3_xxs_kernel(const NemoTcMoETile* __restrict__ tiles, const int32_t* __restrict__ dst_ids,
-                                const uint32_t* __restrict__ Hq, const float* __restrict__ Hd, int total_rows,
-                                float* __restrict__ dst) {
+__global__ void __launch_bounds__(256) nemo_tc_moe_down_iq3_xxs_kernel(const NemoTcMoETile* __restrict__ tiles,
+                                                                       const int32_t* __restrict__ dst_ids,
+                                                                       const uint32_t* __restrict__ Hq,
+                                                                       const float* __restrict__ Hd, int total_rows,
+                                                                       float* __restrict__ dst) {
     constexpr int nsb = 4096 / 256;
     [[maybe_unused]] constexpr int nb = 4096 / 32;   // (one GPU generation's loop)
     constexpr size_t w_row_bytes = nsb * sizeof(block_iq3_xxs);
@@ -3214,8 +3227,8 @@ nemo_tc_moe_down_iq3_xxs_kernel(const NemoTcMoETile* __restrict__ tiles, const i
 #pragma unroll
         for (int i = 0; i < 16; ++i) {
             const int row = warp * 16 + i;
-            const uint16_t* src = reinterpret_cast<const uint16_t*>(
-                tile.w + size_t(bm + row) * w_row_bytes + size_t(kbx) * sizeof(block_iq3_xxs));
+            const uint16_t* src = reinterpret_cast<const uint16_t*>(tile.w + size_t(bm + row) * w_row_bytes +
+                                                                    size_t(kbx) * sizeof(block_iq3_xxs));
             sW[row][lane] = src[lane];
             if (lane < 17) sW[row][32 + lane] = src[32 + lane];
         }
@@ -3272,8 +3285,8 @@ nemo_tc_moe_down_iq3_xxs_kernel(const NemoTcMoETile* __restrict__ tiles, const i
 #pragma unroll
                     for (int mi = 0; mi < 2; ++mi) {
                         int d[4];
-                        iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
-                                 int(b0), int(b1));
+                        iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]), int(b0),
+                                 int(b1));
                         acc[mi][ni][0] = fmaf(float(d[0]), ad0[mi] * bd0, acc[mi][ni][0]);
                         acc[mi][ni][1] = fmaf(float(d[1]), ad0[mi] * bd1, acc[mi][ni][1]);
                         acc[mi][ni][2] = fmaf(float(d[2]), ad1[mi] * bd0, acc[mi][ni][2]);
@@ -3355,8 +3368,8 @@ nemo_tc_moe_down_iq3_xxs_kernel(const NemoTcMoETile* __restrict__ tiles, const i
 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi) {
                     int d[4];
-                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
-                             int(b0), int(b1));
+                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]), int(b0),
+                             int(b1));
                     acc[mi][ni][0] = fmaf(float(d[0]), ad0[mi] * bd0, acc[mi][ni][0]);
                     acc[mi][ni][1] = fmaf(float(d[1]), ad0[mi] * bd1, acc[mi][ni][1]);
                     acc[mi][ni][2] = fmaf(float(d[2]), ad1[mi] * bd0, acc[mi][ni][2]);
@@ -3503,8 +3516,8 @@ nemo_tc_moe_up_iq3_xxs_soa_kernel(const NemoTcMoETile* __restrict__ tiles, const
 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi) {
                     int d[4];
-                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
-                             int(b0), int(b1));
+                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]), int(b0),
+                             int(b1));
                     acc[mi][ni][0] = fmaf(float(d[0]), ad0[mi] * bd0, acc[mi][ni][0]);
                     acc[mi][ni][1] = fmaf(float(d[1]), ad0[mi] * bd1, acc[mi][ni][1]);
                     acc[mi][ni][2] = fmaf(float(d[2]), ad1[mi] * bd0, acc[mi][ni][2]);
@@ -3556,10 +3569,11 @@ nemo_tc_moe_up_iq3_xxs_soa_kernel(const NemoTcMoETile* __restrict__ tiles, const
     }
 }
 
-__global__ void __launch_bounds__(256)
-nemo_tc_moe_down_iq3_xxs_soa_kernel(const NemoTcMoETile* __restrict__ tiles, const int32_t* __restrict__ dst_ids,
-                                    const uint32_t* __restrict__ Hq, const float* __restrict__ Hd, int total_rows,
-                                    float* __restrict__ dst) {
+__global__ void __launch_bounds__(256) nemo_tc_moe_down_iq3_xxs_soa_kernel(const NemoTcMoETile* __restrict__ tiles,
+                                                                           const int32_t* __restrict__ dst_ids,
+                                                                           const uint32_t* __restrict__ Hq,
+                                                                           const float* __restrict__ Hd, int total_rows,
+                                                                           float* __restrict__ dst) {
     constexpr int nsb = 4096 / 256;
     constexpr int nb = 4096 / 32;
 
@@ -3660,8 +3674,8 @@ nemo_tc_moe_down_iq3_xxs_soa_kernel(const NemoTcMoETile* __restrict__ tiles, con
 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi) {
                     int d[4];
-                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
-                             int(b0), int(b1));
+                    iq_mma32(d, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]), int(b0),
+                             int(b1));
                     acc[mi][ni][0] = fmaf(float(d[0]), ad0[mi] * bd0, acc[mi][ni][0]);
                     acc[mi][ni][1] = fmaf(float(d[1]), ad0[mi] * bd1, acc[mi][ni][1]);
                     acc[mi][ni][2] = fmaf(float(d[2]), ad1[mi] * bd0, acc[mi][ni][2]);
@@ -3696,9 +3710,8 @@ nemo_tc_moe_down_iq3_xxs_soa_kernel(const NemoTcMoETile* __restrict__ tiles, con
 
 }   // namespace
 
-void nemo_tc_moe_up_iq3_xxs(const NemoTcMoETile* tiles, int ntiles, const int32_t* tok_ids,
-                            const void* lat_packed, int n_tok, void* hid_packed, int total_rows,
-                            void* stream, bool soa) {
+void nemo_tc_moe_up_iq3_xxs(const NemoTcMoETile* tiles, int ntiles, const int32_t* tok_ids, const void* lat_packed,
+                            int n_tok, void* hid_packed, int total_rows, void* stream, bool soa) {
     if (ntiles <= 0 || total_rows <= 0) return;
     const auto* xq = static_cast<const uint32_t*>(lat_packed);
     const auto* xd = reinterpret_cast<const float*>(xq + size_t(768 / 32) * n_tok * 8);
@@ -3714,8 +3727,8 @@ void nemo_tc_moe_up_iq3_xxs(const NemoTcMoETile* tiles, int ntiles, const int32_
     check("nemo_tc_moe_up_iq3_xxs");
 }
 
-void nemo_tc_moe_down_iq3_xxs(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids,
-                              const void* hid_packed, int total_rows, float* dst, void* stream, bool soa) {
+void nemo_tc_moe_down_iq3_xxs(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids, const void* hid_packed,
+                              int total_rows, float* dst, void* stream, bool soa) {
     if (ntiles <= 0 || total_rows <= 0) return;
     const auto* hq = static_cast<const uint32_t*>(hid_packed);
     const auto* hd = reinterpret_cast<const float*>(hq + size_t(4096 / 32) * total_rows * 8);
@@ -3743,8 +3756,8 @@ namespace {
 // kvalues_mxfp4's doubling).  ah = 0 is elements 0..15 (the low nibbles of qs),
 // ah = 1 elements 16..31 (the high nibbles): the two halves of the block that
 // the m16n8k32 MMA step consumes as one k32 operand.
-__device__ __forceinline__ void mxfp4_half(const uint8_t* __restrict__ row, int kn, int ah,
-                                          uint32_t (&w)[4], float& d) {
+__device__ __forceinline__ void mxfp4_half(const uint8_t* __restrict__ row, int kn, int ah, uint32_t (&w)[4],
+                                           float& d) {
     const block_mxfp4* b = reinterpret_cast<const block_mxfp4*>(row) + kn;
     int8_t v[16];
 #pragma unroll
@@ -3852,8 +3865,8 @@ nemo_tc_moe_up_mxfp4_kernel(const NemoTcMoETile* __restrict__ tiles, const int32
 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi) {
                     int dd[4];
-                    iq_mma32(dd, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
-                             int(b0), int(b1));
+                    iq_mma32(dd, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]), int(b0),
+                             int(b1));
                     acc[mi][ni][0] = fmaf(float(dd[0]), ad0[mi] * bd0, acc[mi][ni][0]);
                     acc[mi][ni][1] = fmaf(float(dd[1]), ad0[mi] * bd1, acc[mi][ni][1]);
                     acc[mi][ni][2] = fmaf(float(dd[2]), ad1[mi] * bd0, acc[mi][ni][2]);
@@ -3909,10 +3922,11 @@ nemo_tc_moe_up_mxfp4_kernel(const NemoTcMoETile* __restrict__ tiles, const int32
 
 // 4096 -> 768, scattering each row to dst_ids.  One CTA covers 128 of the 768
 // output rows.
-__global__ void __launch_bounds__(256)
-nemo_tc_moe_down_mxfp4_kernel(const NemoTcMoETile* __restrict__ tiles, const int32_t* __restrict__ dst_ids,
-                              const uint32_t* __restrict__ Hq, const float* __restrict__ Hd, int total_rows,
-                              float* __restrict__ dst) {
+__global__ void __launch_bounds__(256) nemo_tc_moe_down_mxfp4_kernel(const NemoTcMoETile* __restrict__ tiles,
+                                                                     const int32_t* __restrict__ dst_ids,
+                                                                     const uint32_t* __restrict__ Hq,
+                                                                     const float* __restrict__ Hd, int total_rows,
+                                                                     float* __restrict__ dst) {
     constexpr int nb = 4096 / 32;
     constexpr size_t w_row_bytes = nb * sizeof(block_mxfp4);
 
@@ -3990,8 +4004,8 @@ nemo_tc_moe_down_mxfp4_kernel(const NemoTcMoETile* __restrict__ tiles, const int
 #pragma unroll
                 for (int mi = 0; mi < 2; ++mi) {
                     int dd[4];
-                    iq_mma32(dd, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
-                             int(b0), int(b1));
+                    iq_mma32(dd, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]), int(b0),
+                             int(b1));
                     acc[mi][ni][0] = fmaf(float(dd[0]), ad0[mi] * bd0, acc[mi][ni][0]);
                     acc[mi][ni][1] = fmaf(float(dd[1]), ad0[mi] * bd1, acc[mi][ni][1]);
                     acc[mi][ni][2] = fmaf(float(dd[2]), ad1[mi] * bd0, acc[mi][ni][2]);
@@ -4026,8 +4040,8 @@ nemo_tc_moe_down_mxfp4_kernel(const NemoTcMoETile* __restrict__ tiles, const int
 
 }   // namespace
 
-void nemo_tc_moe_up_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* tok_ids,
-                          const void* lat_packed, int n_tok, void* hid_packed, int total_rows, void* stream) {
+void nemo_tc_moe_up_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* tok_ids, const void* lat_packed,
+                          int n_tok, void* hid_packed, int total_rows, void* stream) {
     if (ntiles <= 0 || total_rows <= 0) return;
     const auto* xq = static_cast<const uint32_t*>(lat_packed);
     const auto* xd = reinterpret_cast<const float*>(xq + size_t(768 / 32) * n_tok * 8);
@@ -4038,8 +4052,8 @@ void nemo_tc_moe_up_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t*
     check("nemo_tc_moe_up_mxfp4");
 }
 
-void nemo_tc_moe_down_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids,
-                            const void* hid_packed, int total_rows, float* dst, void* stream) {
+void nemo_tc_moe_down_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids, const void* hid_packed,
+                            int total_rows, float* dst, void* stream) {
     if (ntiles <= 0 || total_rows <= 0) return;
     const auto* hq = static_cast<const uint32_t*>(hid_packed);
     const auto* hd = reinterpret_cast<const float*>(hq + size_t(4096 / 32) * total_rows * 8);
@@ -4050,16 +4064,16 @@ void nemo_tc_moe_down_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_
 
 void nemo_pack_prompt(const float* x, void* packed, int width, int rows, void* stream) {
     const dim3 grid(width / 32, rows / 8);
-    nemo_pack_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(x, static_cast<int*>(packed), width / 32);
+    nemo_pack_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(x, static_cast<int*>(packed), width / 32);
     check("nemo_pack_prompt");
 }
 
-void nemo_dense_prompt(int type, const void* w, const void* packed, float* y, int width, int outputs,
-                       int rows, void* stream) {
+void nemo_dense_prompt(int type, const void* w, const void* packed, float* y, int width, int outputs, int rows,
+                       void* stream) {
     const dim3 grid((outputs + 3) / 4, rows / 8);
     const size_t stride = iq_row_bytes(type, width);
     auto run = [&]<class Cols>() {
-        nemo_dense_kernel<Cols><<<grid, 128, 0, (cudaStream_t)stream>>>(
+        nemo_dense_kernel<Cols><<<grid, 128, 0, (cudaStream_t) stream>>>(
             static_cast<const uint8_t*>(w), stride, static_cast<const int*>(packed), y, width / 32, outputs);
     };
     switch (type) {
@@ -4071,19 +4085,16 @@ void nemo_dense_prompt(int type, const void* w, const void* packed, float* y, in
     check("nemo_dense_prompt");
 }
 
-void nemo_cold_iq3_xxs(const NemoColdTile* tiles, int ntiles, const void* q8k,
-                       bool up, float* output, void* stream) {
+void nemo_cold_iq3_xxs(const NemoColdTile* tiles, int ntiles, const void* q8k, bool up, float* output, void* stream) {
     if (!ntiles) return;
     const auto* x = static_cast<const block_q8_K*>(q8k);
-    if (up)
-        nemo_cold_kernel<768, 4096><<<dim3(4096 / 16, ntiles), 128, 0, (cudaStream_t) stream>>>(tiles, x, output);
-    else
-        nemo_cold_kernel<4096, 768><<<dim3(768 / 16, ntiles), 128, 0, (cudaStream_t) stream>>>(tiles, x, output);
+    if (up) nemo_cold_kernel<768, 4096><<<dim3(4096 / 16, ntiles), 128, 0, (cudaStream_t) stream>>>(tiles, x, output);
+    else nemo_cold_kernel<4096, 768><<<dim3(768 / 16, ntiles), 128, 0, (cudaStream_t) stream>>>(tiles, x, output);
     check("nemo_cold_iq3_xxs");
 }
 
 void nemo_gather_latent(const NemoPromptBatch& batch, const void* xq, void* packed, void* stream) {
-    nemo_latent_tiles_kernel<<<batch.count / 8, 192, 0, (cudaStream_t)stream>>>(
+    nemo_latent_tiles_kernel<<<batch.count / 8, 192, 0, (cudaStream_t) stream>>>(
         batch, static_cast<const block_q8_1*>(xq), static_cast<int*>(packed));
     check("nemo_gather_latent");
 }
@@ -4091,8 +4102,8 @@ void nemo_gather_latent(const NemoPromptBatch& batch, const void* xq, void* pack
 void nemo_prompt_tiles(const NemoPromptBatch& batch, bool up, const void* packed, float* y, void* stream) {
     const dim3 grid((up ? 4096 : 768) / 4, batch.count / 8);
     const int* q = static_cast<const int*>(packed);
-    if (up) nemo_tiles_kernel<true><<<grid, 128, 0, (cudaStream_t)stream>>>(batch, q, y);
-    else nemo_tiles_kernel<false><<<grid, 128, 0, (cudaStream_t)stream>>>(batch, q, y);
+    if (up) nemo_tiles_kernel<true><<<grid, 128, 0, (cudaStream_t) stream>>>(batch, q, y);
+    else nemo_tiles_kernel<false><<<grid, 128, 0, (cudaStream_t) stream>>>(batch, q, y);
     check("nemo_prompt_tiles");
 }
 
@@ -4100,8 +4111,8 @@ namespace {
 
 // Coalesced 1-row-per-lane IQ3_XXS SOA dot product against NC broadcast Q8_1 blocks (32 K-elements).
 template <int NC, class XCols>
-__device__ __forceinline__ void iq3_soa_sub_dot(const Iq3Tile32* tp, int sub, int lane, float dw,
-                                                const uint32_t* sGrid, const XCols& xc, int kb, float (&acc)[NC]) {
+__device__ __forceinline__ void iq3_soa_sub_dot(const Iq3Tile32* tp, int sub, int lane, float dw, const uint32_t* sGrid,
+                                                const XCols& xc, int kb, float (&acc)[NC]) {
     const uint2 qv = tp->qs[sub][lane];
     const uint32_t aux = tp->aux[sub][lane];
     const float w_scale = dw * (0.5f * float(aux >> 28) + 0.25f);
@@ -4135,8 +4146,8 @@ __device__ __forceinline__ void iq3_soa_sub_dot(const Iq3Tile32* tp, int sub, in
 
 // Coalesced 1-row-per-lane IQ3_XXS SOA dot product reading iq3xxs_grid via L1/RO cache (zero smem for decode).
 template <int NC, class XCols>
-__device__ __forceinline__ void iq3_soa_sub_dot_l1(const Iq3Tile32* tp, int sub, int r, float dw,
-                                                   const XCols& xc, int kb, float (&acc)[NC]) {
+__device__ __forceinline__ void iq3_soa_sub_dot_l1(const Iq3Tile32* tp, int sub, int r, float dw, const XCols& xc,
+                                                   int kb, float (&acc)[NC]) {
     const uint2 qv = tp->qs[sub][r];
     const uint32_t aux = tp->aux[sub][r];
     const float w_scale = dw * (0.5f * float(aux >> 28) + 0.25f);
@@ -4171,8 +4182,8 @@ __device__ __forceinline__ void iq3_soa_sub_dot_l1(const Iq3Tile32* tp, int sub,
 // Coalesced 1-row-per-lane IQ2_S SOA dot product against NC broadcast Q8_1 blocks (32 K-elements).
 // Reads iq2s_grid directly via L1/RO cache (no 8 KB smem copy overhead in decode).
 template <int NC, class XCols>
-__device__ __forceinline__ void iq2s_soa_sub_dot_l1(const Iq2sTile32* tp, int sub, int r, float dw,
-                                                    const XCols& xc, int kb, float (&acc)[NC]) {
+__device__ __forceinline__ void iq2s_soa_sub_dot_l1(const Iq2sTile32* tp, int sub, int r, float dw, const XCols& xc,
+                                                    int kb, float (&acc)[NC]) {
     const uint32_t qs_w = tp->qs[sub][r];
     const uint32_t signs_w = tp->signs[sub][r];
     const int qh = tp->qh[sub][r];
@@ -4234,8 +4245,7 @@ nemo_prompt_iq3_xxs_soa_kernel(NemoExpertBatch batch, const block_q8_1* __restri
     const Iq3Tile32* W = reinterpret_cast<const Iq3Tile32*>(Up ? batch.up[slot] : batch.dn[slot]) + size_t(tm) * nsb;
     IndexedQ81Cols<NC> xc;
 #pragma unroll
-    for (int i = 0; i < NC; ++i)
-        xc.rows[i] = x + size_t(Up ? batch.tok[slot + i] : slot + i) * nb;
+    for (int i = 0; i < NC; ++i) xc.rows[i] = x + size_t(Up ? batch.tok[slot + i] : slot + i) * nb;
 
     float acc[NC] = {};
     for (int kb = warp; kb < nb; kb += 8) {
@@ -4257,9 +4267,9 @@ nemo_prompt_iq3_xxs_soa_kernel(NemoExpertBatch batch, const block_q8_1* __restri
     }
 }
 
-__global__ void __launch_bounds__(256)
-nemo_grouped_up_iq3_xxs_soa_kernel(NemoExpertBatch batch, int n_lat, int n_ff,
-                                   const block_q8_1* __restrict__ xq, block_q8_1* __restrict__ hq) {
+__global__ void __launch_bounds__(256) nemo_grouped_up_iq3_xxs_soa_kernel(NemoExpertBatch batch, int n_lat, int n_ff,
+                                                                          const block_q8_1* __restrict__ xq,
+                                                                          block_q8_1* __restrict__ hq) {
     const int tm = blockIdx.x;
     const int s = blockIdx.y;
     const int tid = threadIdx.x;
@@ -4292,9 +4302,9 @@ nemo_grouped_up_iq3_xxs_soa_kernel(NemoExpertBatch batch, int n_lat, int n_ff,
     }
 }
 
-__global__ void __launch_bounds__(256)
-nemo_grouped_down_iq3_xxs_soa_kernel(NemoExpertBatch batch, int n_lat, int n_ff,
-                                     const block_q8_1* __restrict__ hq, float* __restrict__ out) {
+__global__ void __launch_bounds__(256) nemo_grouped_down_iq3_xxs_soa_kernel(NemoExpertBatch batch, int n_lat, int n_ff,
+                                                                            const block_q8_1* __restrict__ hq,
+                                                                            float* __restrict__ out) {
     const int tm = blockIdx.x;
     const int s = blockIdx.y;
     const int tid = threadIdx.x;
@@ -4375,10 +4385,10 @@ void nemo_grouped_moe(int up_type, int down_type, size_t up_row, size_t down_row
     const auto* xq = (const block_q8_1*) x_q8_1;
     auto* hq = (block_q8_1*) h_q8_1;
     if (soa && up_type == GgmlType::IQ3_XXS && down_type == GgmlType::IQ3_XXS) {
-        nemo_grouped_up_iq3_xxs_soa_kernel<<<dim3((unsigned)(n_ff / 32), (unsigned)batch.count), 256, 0, s>>>(
+        nemo_grouped_up_iq3_xxs_soa_kernel<<<dim3((unsigned) (n_ff / 32), (unsigned) batch.count), 256, 0, s>>>(
             batch, n_lat, n_ff, xq, hq);
         check("nemo_grouped_moe/up_soa");
-        nemo_grouped_down_iq3_xxs_soa_kernel<<<dim3((unsigned)(n_lat / 32), (unsigned)batch.count), 256, 0, s>>>(
+        nemo_grouped_down_iq3_xxs_soa_kernel<<<dim3((unsigned) (n_lat / 32), (unsigned) batch.count), 256, 0, s>>>(
             batch, n_lat, n_ff, hq, out);
         check("nemo_grouped_moe/down_soa");
         return;
@@ -4436,9 +4446,9 @@ __global__ void nemo_pack_pair_kernel(const float* __restrict__ x, int* __restri
 }
 
 template <class C, int Width, int Rows>
-__global__ void __launch_bounds__(128)
-nemo_pair_dense_kernel(const uint8_t* __restrict__ w, size_t stride, const int* __restrict__ q,
-                       float* __restrict__ y, int width, int outputs) {
+__global__ void __launch_bounds__(128) nemo_pair_dense_kernel(const uint8_t* __restrict__ w, size_t stride,
+                                                              const int* __restrict__ q, float* __restrict__ y,
+                                                              int width, int outputs) {
     const int row = (blockIdx.x * 4 + (threadIdx.x >> 5)) * Rows;
     if (row >= outputs) return;
     const int lane = threadIdx.x & 31;
@@ -4483,9 +4493,10 @@ struct TwoTokQ81 {
     }
 };
 
-__global__ void __launch_bounds__(512)
-nemo_grouped_up_iq3_xxs_dedup_kernel(NemoDedupBatch batch, size_t up_row, int n_lat, int n_ff,
-                                     const block_q8_1* __restrict__ xq, block_q8_1* __restrict__ hq) {
+__global__ void __launch_bounds__(512) nemo_grouped_up_iq3_xxs_dedup_kernel(NemoDedupBatch batch, size_t up_row,
+                                                                            int n_lat, int n_ff,
+                                                                            const block_q8_1* __restrict__ xq,
+                                                                            block_q8_1* __restrict__ hq) {
     using F = Fmt<GgmlType::IQ3_XXS>;
     const int c = blockIdx.x;
     const int s = blockIdx.y;
@@ -4557,9 +4568,10 @@ nemo_grouped_up_iq3_xxs_dedup_kernel(NemoDedupBatch batch, size_t up_row, int n_
     }
 }
 
-__global__ void __launch_bounds__(256)
-nemo_grouped_down_iq3_xxs_dedup_kernel(NemoDedupBatch batch, size_t down_row, int n_lat, int n_ff,
-                                       const block_q8_1* __restrict__ hq, float* __restrict__ out) {
+__global__ void __launch_bounds__(256) nemo_grouped_down_iq3_xxs_dedup_kernel(NemoDedupBatch batch, size_t down_row,
+                                                                              int n_lat, int n_ff,
+                                                                              const block_q8_1* __restrict__ hq,
+                                                                              float* __restrict__ out) {
     using F = Fmt<GgmlType::IQ3_XXS>;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
@@ -4616,8 +4628,8 @@ nemo_grouped_down_iq3_xxs_dedup_kernel(NemoDedupBatch batch, size_t down_row, in
 
 // Coalesced 1-row-per-lane IQ3_S SOA dot product reading iq3s_grid via L1/RO cache.
 template <int NC, class XCols>
-__device__ __forceinline__ void iq3s_soa_sub_dot_l1(const Iq3sTile32* tp, int sub, int r, float dw,
-                                                    const XCols& xc, int kb, float (&acc)[NC]) {
+__device__ __forceinline__ void iq3s_soa_sub_dot_l1(const Iq3sTile32* tp, int sub, int r, float dw, const XCols& xc,
+                                                    int kb, float (&acc)[NC]) {
     const uint2 qv = tp->qs[sub][r];
     const uint32_t signs_w = tp->signs[sub][r];
     const int qh = tp->qh[sub][r];
@@ -4673,8 +4685,8 @@ __device__ __forceinline__ void q8_0_soa_dot(const Q80Tile32* tp, int r, const X
 // Fast SOA pair decode: 4 warps/CTA (128 threads), all 4 warps split kbx%4 on 4 rows x 8 subs (M/4 CTAs).
 template <int TYPE>
 __global__ void __launch_bounds__(128)
-nemo_pair_dense_soa_split4_kernel(const void* __restrict__ w_void, const int* __restrict__ q,
-                                  float* __restrict__ y, int width, int outputs) {
+nemo_pair_dense_soa_split4_kernel(const void* __restrict__ w_void, const int* __restrict__ q, float* __restrict__ y,
+                                  int width, int outputs) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int sub = lane >> 2;
@@ -4731,7 +4743,8 @@ nemo_pair_dense_soa_split4_kernel(const void* __restrict__ w_void, const int* __
     if (threadIdx.x < 4) {
         const int o = blockIdx.x * 4 + threadIdx.x;
         if (o < outputs) {
-            y[o] = sRed[0][0][threadIdx.x] + sRed[1][0][threadIdx.x] + sRed[2][0][threadIdx.x] + sRed[3][0][threadIdx.x];
+            y[o] =
+                sRed[0][0][threadIdx.x] + sRed[1][0][threadIdx.x] + sRed[2][0][threadIdx.x] + sRed[3][0][threadIdx.x];
             y[size_t(outputs) + o] =
                 sRed[0][1][threadIdx.x] + sRed[1][1][threadIdx.x] + sRed[2][1][threadIdx.x] + sRed[3][1][threadIdx.x];
         }
@@ -4741,8 +4754,8 @@ nemo_pair_dense_soa_split4_kernel(const void* __restrict__ w_void, const int* __
 // Fast SOA pair decode for large M >= 4096: 4 warps/CTA, 2 warps per 8 rows (split kbx even/odd), M/16 CTAs.
 template <int TYPE>
 __global__ void __launch_bounds__(128)
-nemo_pair_dense_soa_split2_kernel(const void* __restrict__ w_void, const int* __restrict__ q,
-                                  float* __restrict__ y, int width, int outputs) {
+nemo_pair_dense_soa_split2_kernel(const void* __restrict__ w_void, const int* __restrict__ q, float* __restrict__ y,
+                                  int width, int outputs) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int wgrp = warp >> 1;
@@ -4802,9 +4815,8 @@ nemo_pair_dense_soa_split2_kernel(const void* __restrict__ w_void, const int* __
 }
 
 template <int TYPE>
-__device__ __forceinline__ void nemo_soa_accumulate(const void* __restrict__ w_void,
-                                                    PlainQ81Cols<1> xc, int n_in, int out_row,
-                                                    int warp, int sub, float (&acc)[1]) {
+__device__ __forceinline__ void nemo_soa_accumulate(const void* __restrict__ w_void, PlainQ81Cols<1> xc, int n_in,
+                                                    int out_row, int warp, int sub, float (&acc)[1]) {
     const int tm = out_row >> 5;
     const int r = out_row & 31;
     const int nsb = n_in / 256;
@@ -4839,10 +4851,9 @@ __device__ __forceinline__ void nemo_soa_accumulate(const void* __restrict__ w_v
 }
 
 template <int TYPE>
-__device__ __forceinline__ void nemo_soa_project(const void* __restrict__ weights,
-                                                const block_q8_1* __restrict__ xq,
-                                                float* __restrict__ y, int n_in, int n_out,
-                                                int row, int col, int type = TYPE) {
+__device__ __forceinline__ void nemo_soa_project(const void* __restrict__ weights, const block_q8_1* __restrict__ xq,
+                                                 float* __restrict__ y, int n_in, int n_out, int row, int col,
+                                                 int type = TYPE) {
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int r4 = lane & 3;
@@ -4885,8 +4896,8 @@ __device__ __forceinline__ void nemo_soa_project(const void* __restrict__ weight
 }
 
 template <int TYPE>
-__global__ void __launch_bounds__(128)
-nemo_iq_mmvq_soa_kernel(const void* weights, const block_q8_1* xq, float* y, int n_in, int n_out) {
+__global__ void __launch_bounds__(128) nemo_iq_mmvq_soa_kernel(const void* weights, const block_q8_1* xq, float* y,
+                                                               int n_in, int n_out) {
     nemo_soa_project<TYPE>(weights, xq, y, n_in, n_out, blockIdx.x * 4, blockIdx.y);
 }
 
@@ -4895,9 +4906,8 @@ struct NemoSoaJobTable {
     int first[kNemoSoaJobs];
 };
 
-__global__ void __launch_bounds__(128)
-nemo_iq_mmvq_soa_jobs_kernel(const __grid_constant__ NemoSoaJobTable table, int count,
-                             const block_q8_1* xq, int width) {
+__global__ void __launch_bounds__(128) nemo_iq_mmvq_soa_jobs_kernel(const __grid_constant__ NemoSoaJobTable table,
+                                                                    int count, const block_q8_1* xq, int width) {
     // Schedule all tokens of a projection together so they can reuse its weights in L2.
     int job = count - 1;
     while (int(blockIdx.x) < table.first[job]) --job;
@@ -4907,9 +4917,10 @@ nemo_iq_mmvq_soa_jobs_kernel(const __grid_constant__ NemoSoaJobTable table, int 
     nemo_soa_project<-1>(j.weights, xq, j.out, width, j.outputs, (block % blocks) * 4, block / blocks, j.type);
 }
 
-__global__ void __launch_bounds__(256)
-nemo_grouped_up_iq3_xxs_dedup_soa_kernel(NemoDedupBatch batch, int n_lat, int n_ff,
-                                         const block_q8_1* __restrict__ xq, block_q8_1* __restrict__ hq) {
+__global__ void __launch_bounds__(256) nemo_grouped_up_iq3_xxs_dedup_soa_kernel(NemoDedupBatch batch, int n_lat,
+                                                                                int n_ff,
+                                                                                const block_q8_1* __restrict__ xq,
+                                                                                block_q8_1* __restrict__ hq) {
     const int tm = blockIdx.x;
     const int s = blockIdx.y;
     const int tid = threadIdx.x;
@@ -4942,7 +4953,8 @@ nemo_grouped_up_iq3_xxs_dedup_soa_kernel(NemoDedupBatch batch, int n_lat, int n_
             float sum = 0.0f;
 #pragma unroll
             for (int w = 0; w < 8; ++w) sum += sRed0[w][lane];
-            q8_1_warp_block(nemo_clamped_relu2_val(sum), [&] { return hq + size_t(batch.hq0[s]) * hb + tm; }, lane, lane == 0);
+            q8_1_warp_block(
+                nemo_clamped_relu2_val(sum), [&] { return hq + size_t(batch.hq0[s]) * hb + tm; }, lane, lane == 0);
         }
     } else {
         TwoTokQ81 xp{xq + size_t(t0) * xb, xq + size_t(t1) * xb};
@@ -4959,19 +4971,22 @@ nemo_grouped_up_iq3_xxs_dedup_soa_kernel(NemoDedupBatch batch, int n_lat, int n_
             float sum = 0.0f;
 #pragma unroll
             for (int w = 0; w < 8; ++w) sum += sRed0[w][lane];
-            q8_1_warp_block(nemo_clamped_relu2_val(sum), [&] { return hq + size_t(batch.hq0[s]) * hb + tm; }, lane, lane == 0);
+            q8_1_warp_block(
+                nemo_clamped_relu2_val(sum), [&] { return hq + size_t(batch.hq0[s]) * hb + tm; }, lane, lane == 0);
         } else if (warp == 1) {
             float sum = 0.0f;
 #pragma unroll
             for (int w = 0; w < 8; ++w) sum += sRed1[w][lane];
-            q8_1_warp_block(nemo_clamped_relu2_val(sum), [&] { return hq + size_t(batch.hq1[s]) * hb + tm; }, lane, lane == 0);
+            q8_1_warp_block(
+                nemo_clamped_relu2_val(sum), [&] { return hq + size_t(batch.hq1[s]) * hb + tm; }, lane, lane == 0);
         }
     }
 }
 
-__global__ void __launch_bounds__(256)
-nemo_grouped_down_iq3_xxs_dedup_soa_kernel(NemoDedupBatch batch, int n_lat, int n_ff,
-                                           const block_q8_1* __restrict__ hq, float* __restrict__ out) {
+__global__ void __launch_bounds__(256) nemo_grouped_down_iq3_xxs_dedup_soa_kernel(NemoDedupBatch batch, int n_lat,
+                                                                                  int n_ff,
+                                                                                  const block_q8_1* __restrict__ hq,
+                                                                                  float* __restrict__ out) {
     const int tm = blockIdx.x;
     const int s = blockIdx.y;
     const int tid = threadIdx.x;
@@ -5031,12 +5046,12 @@ nemo_grouped_down_iq3_xxs_dedup_soa_kernel(NemoDedupBatch batch, int n_lat, int 
 
 }   // namespace
 
-void nemo_iq_mmvq_soa(int type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
-                      int ncols, void* stream) {
+void nemo_iq_mmvq_soa(int type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                      void* stream) {
     if (ncols <= 0) return;
     const auto s = static_cast<cudaStream_t>(stream);
     const auto* xq = static_cast<const block_q8_1*>(x_q8_1);
-    const dim3 grid((unsigned)((n_out + 3) / 4), (unsigned)ncols);
+    const dim3 grid((unsigned) ((n_out + 3) / 4), (unsigned) ncols);
     switch (type) {
         case GgmlType::IQ3_XXS:
             nemo_iq_mmvq_soa_kernel<GgmlType::IQ3_XXS><<<grid, 128, 0, s>>>(weights, xq, y, n_in, n_out);
@@ -5050,16 +5065,13 @@ void nemo_iq_mmvq_soa(int type, const void* weights, const void* x_q8_1, float* 
         case GgmlType::Q8_0:
             nemo_iq_mmvq_soa_kernel<GgmlType::Q8_0><<<grid, 128, 0, s>>>(weights, xq, y, n_in, n_out);
             break;
-        default:
-            refuse("nemo_iq_mmvq_soa: unsupported type %d", type);
+        default: refuse("nemo_iq_mmvq_soa: unsupported type %d", type);
     }
     check("nemo_iq_mmvq_soa");
 }
 
-void nemo_iq_mmvq_soa_jobs(const NemoSoaJob* jobs, int count, const void* x_q8_1, int width,
-                           int rows, void* stream) {
-    if (count < 1 || count > kNemoSoaJobs || rows < 1)
-        refuse("nemo_iq_mmvq_soa_jobs: invalid batch shape");
+void nemo_iq_mmvq_soa_jobs(const NemoSoaJob* jobs, int count, const void* x_q8_1, int width, int rows, void* stream) {
+    if (count < 1 || count > kNemoSoaJobs || rows < 1) refuse("nemo_iq_mmvq_soa_jobs: invalid batch shape");
     if (count == 1) {
         const auto& j = jobs[0];
         nemo_iq_mmvq_soa(j.type, j.weights, x_q8_1, j.out, width, j.outputs, rows, stream);
@@ -5096,26 +5108,25 @@ void nemo_pair_dense(int type, const void* w, const void* packed, float* y, int 
     const auto* W = static_cast<const uint8_t*>(w);
     const auto* Q = static_cast<const int*>(packed);
     const auto s = (cudaStream_t) stream;
-    if (soa && (type == GgmlType::IQ3_XXS || type == GgmlType::IQ2_S || type == GgmlType::IQ3_S || type == GgmlType::Q8_0)) {
+    if (soa &&
+        (type == GgmlType::IQ3_XXS || type == GgmlType::IQ2_S || type == GgmlType::IQ3_S || type == GgmlType::Q8_0)) {
         const bool use_split2 = (outputs >= 4096 && (outputs % 16) == 0 && type != GgmlType::Q8_0);
         if (use_split2) {
-            const unsigned g = (unsigned)(outputs / 16);
+            const unsigned g = (unsigned) (outputs / 16);
             if (type == GgmlType::IQ3_XXS)
                 nemo_pair_dense_soa_split2_kernel<GgmlType::IQ3_XXS><<<g, 128, 0, s>>>(W, Q, y, width, outputs);
             else if (type == GgmlType::IQ2_S)
                 nemo_pair_dense_soa_split2_kernel<GgmlType::IQ2_S><<<g, 128, 0, s>>>(W, Q, y, width, outputs);
-            else
-                nemo_pair_dense_soa_split2_kernel<GgmlType::IQ3_S><<<g, 128, 0, s>>>(W, Q, y, width, outputs);
+            else nemo_pair_dense_soa_split2_kernel<GgmlType::IQ3_S><<<g, 128, 0, s>>>(W, Q, y, width, outputs);
         } else {
-            const unsigned g = (unsigned)((outputs + 3) / 4);
+            const unsigned g = (unsigned) ((outputs + 3) / 4);
             if (type == GgmlType::IQ3_XXS)
                 nemo_pair_dense_soa_split4_kernel<GgmlType::IQ3_XXS><<<g, 128, 0, s>>>(W, Q, y, width, outputs);
             else if (type == GgmlType::IQ2_S)
                 nemo_pair_dense_soa_split4_kernel<GgmlType::IQ2_S><<<g, 128, 0, s>>>(W, Q, y, width, outputs);
             else if (type == GgmlType::IQ3_S)
                 nemo_pair_dense_soa_split4_kernel<GgmlType::IQ3_S><<<g, 128, 0, s>>>(W, Q, y, width, outputs);
-            else
-                nemo_pair_dense_soa_split4_kernel<GgmlType::Q8_0><<<g, 128, 0, s>>>(W, Q, y, width, outputs);
+            else nemo_pair_dense_soa_split4_kernel<GgmlType::Q8_0><<<g, 128, 0, s>>>(W, Q, y, width, outputs);
         }
         check("nemo_pair_dense/soa");
         return;
@@ -5123,9 +5134,11 @@ void nemo_pair_dense(int type, const void* w, const void* packed, float* y, int 
     auto launch = [&]<class C>() {
         if (width == 3072) {
             if (outputs == 4096 || outputs == 4608) {
-                nemo_pair_dense_kernel<C, 3072, 2><<<(unsigned) ((outputs + 7) / 8), 128, 0, s>>>(W, rb, Q, y, width, outputs);
+                nemo_pair_dense_kernel<C, 3072, 2>
+                    <<<(unsigned) ((outputs + 7) / 8), 128, 0, s>>>(W, rb, Q, y, width, outputs);
             } else {
-                nemo_pair_dense_kernel<C, 3072, 1><<<(unsigned) ((outputs + 3) / 4), 128, 0, s>>>(W, rb, Q, y, width, outputs);
+                nemo_pair_dense_kernel<C, 3072, 1>
+                    <<<(unsigned) ((outputs + 3) / 4), 128, 0, s>>>(W, rb, Q, y, width, outputs);
             }
         } else {
             nemo_pair_dense_kernel<C, 0, 1><<<(unsigned) ((outputs + 3) / 4), 128, 0, s>>>(W, rb, Q, y, width, outputs);

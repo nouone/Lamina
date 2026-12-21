@@ -222,8 +222,8 @@ void HttpServer::wire() {
         // without an API key every request first passes the Host check (DNS rebinding); with a key a rebinding page
         // cannot authenticate, so tunnels and proxies that pass their own name keep working
         const std::string host = req.get_header_value("Host");
-        const bool any = std::find(site_.allowed_hosts.begin(), site_.allowed_hosts.end(), "*") !=
-                         site_.allowed_hosts.end();
+        const bool any =
+            std::find(site_.allowed_hosts.begin(), site_.allowed_hosts.end(), "*") != site_.allowed_hosts.end();
         if (truthy(site_.api_key) || host_allowed(host, site_.host_names, any))
             return httplib::Server::HandlerResponse::Unhandled;
         log_line(
@@ -471,15 +471,16 @@ void get_models_routed(Exchange& x) {
         if (cfgm.context > 0) m["context_length"] = cfgm.context;
         if (cfgm.gpus > 0) m["gpus"] = cfgm.gpus;
         if (!cfgm.file.empty()) m["file"] = cfgm.file;   // its model file's base name: the quant the picker shows
-        if (cfgm.vision) m["vision"] = {{"image", true}};   // its profile has an image encoder (video: the loaded row's)
-        if (i == cur && svc != nullptr) {   // the loaded model: the row a one-model server gives
+        if (cfgm.vision)
+            m["vision"] = {{"image", true}};   // its profile has an image encoder (video: the loaded row's)
+        if (i == cur && svc != nullptr) {      // the loaded model: the row a one-model server gives
             m["status"] = {{"value", "loaded"}};
             m["meta"] = {{"n_ctx", svc->reported_ctx()}};
-            m["architecture"] = {{"input_modalities",
-                                   svc->vision == nullptr ? json::array({"text"})
-                                   : svc->vision->video_refusal().empty() ? json::array({"text", "image", "video"})
-                                                                          : json::array({"text", "image"})},
-                                  {"output_modalities", json::array({"text"})}};
+            m["architecture"] = {{"input_modalities", svc->vision == nullptr ? json::array({"text"})
+                                                      : svc->vision->video_refusal().empty()
+                                                          ? json::array({"text", "image", "video"})
+                                                          : json::array({"text", "image"})},
+                                 {"output_modalities", json::array({"text"})}};
             if (svc->vision != nullptr && (!svc->vision->media_path().empty() || !svc->vision->local_files()))
                 m["meta"]["media_path"] = svc->vision->local_files() ? svc->vision->media_path() : "";
             const std::vector<std::string> aliases = svc->aliases_now();
@@ -1410,8 +1411,8 @@ void unknown_model_reply(Exchange& x, const std::string& path, const std::string
                                               {"role", "assistant"},
                                               {"status", "completed"},
                                               {"content", json::array({{"type", "output_text"},
-                                                                        {"text", text},
-                                                                        {"annotations", json::array()}})}})},
+                                                                       {"text", text},
+                                                                       {"annotations", json::array()}})}})},
                       {"usage", {{"input_tokens", 0}, {"output_tokens", 0}, {"total_tokens", 0}}}});
         return;
     }
@@ -1429,11 +1430,11 @@ void unknown_model_reply(Exchange& x, const std::string& path, const std::string
 /// one-model server's queue is), the model that did not load (a 503 saying why), or the server stopping
 void join_refused_reply(Exchange& x, const JoinResult& jr, const std::string& model) {
     if (jr.outcome == JoinOutcome::kQueueFull || jr.outcome == JoinOutcome::kTimeout) {
-        const std::string why = jr.error.empty()
-                                    ? "the server is busy: request model \"" + model + "\" again later"
-                                    : jr.error;
-        x.reply(429, error_json(why, "rate_limit_error",
-                                jr.outcome == JoinOutcome::kQueueFull ? "queue_full" : "queue_wait_timeout"),
+        const std::string why =
+            jr.error.empty() ? "the server is busy: request model \"" + model + "\" again later" : jr.error;
+        x.reply(429,
+                error_json(why, "rate_limit_error",
+                           jr.outcome == JoinOutcome::kQueueFull ? "queue_full" : "queue_wait_timeout"),
                 json::object(), 1);
         return;
     }
@@ -1478,8 +1479,7 @@ void do_post(Service* sp, HttpServer& server, const httplib::Request& req, httpl
             const std::string asked = jstr(body, "model");
             const int idx = router.resolve(asked);
             if (idx < 0) {
-                x.reply(400, error_json(unknown_model_text(router, asked), "invalid_request_error",
-                                        "model_not_found"));
+                x.reply(400, error_json(unknown_model_text(router, asked), "invalid_request_error", "model_not_found"));
                 return;
             }
             JoinResult jr = router.join(idx, nullptr);
@@ -1520,8 +1520,7 @@ void do_post(Service* sp, HttpServer& server, const httplib::Request& req, httpl
                 const std::string text = unknown_model_text(router, asked);
                 if (path == "/v1/chat/completions" || path == "/v1/messages" || path == "/v1/responses")
                     unknown_model_reply(x, path, asked, text);
-                else
-                    x.reply(400, error_json(text, "invalid_request_error", "model_not_found"));
+                else x.reply(400, error_json(text, "invalid_request_error", "model_not_found"));
                 return;
             }
             JoinResult jr = router.join(idx, nullptr);
@@ -1535,8 +1534,8 @@ void do_post(Service* sp, HttpServer& server, const httplib::Request& req, httpl
                 return;
             }
             if (jr.waited_s >= 1.0)   // (a swap waited on: said, so a slow answer is not taken for a slow model)
-                log_line("model \"" + router.id(idx) + "\" ready after " +
-                         std::to_string((int) (jr.waited_s + 0.5)) + " s of queueing (a swap underway)");
+                log_line("model \"" + router.id(idx) + "\" ready after " + std::to_string((int) (jr.waited_s + 0.5)) +
+                         " s of queueing (a swap underway)");
             x.bind_model(bound, std::make_shared<ModelLease>(std::move(jr.lease)));
         }
     }

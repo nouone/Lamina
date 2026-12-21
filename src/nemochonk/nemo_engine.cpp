@@ -74,8 +74,8 @@ bool mxfp4_rows(int w_type) {
 #endif
 }
 
-void cpu_dot_rows(int w_type, const uint8_t* w, size_t row_bytes, int n_in,
-                  const void* const* acts, int nt, float* const* outs, int r0, int r1) {
+void cpu_dot_rows(int w_type, const uint8_t* w, size_t row_bytes, int n_in, const void* const* acts, int nt,
+                  float* const* outs, int r0, int r1) {
 #if defined(__x86_64__) || defined(_M_X64)
     static const bool has_avx512 = lamina::kernels::cpu::cpu_avx512_ok();
     static const bool has_avx2 = lamina::kernels::cpu::cpu_avx2_ok();
@@ -137,8 +137,7 @@ CpuPool::CpuPool(int threads) : n_threads_(std::max(1, threads)) {
                 }
                 if (ep == my_epoch && !stop_.load(std::memory_order_relaxed)) {
                     sleepers_.fetch_add(1, std::memory_order_seq_cst);
-                    if (epoch_.load(std::memory_order_seq_cst) == my_epoch &&
-                        !stop_.load(std::memory_order_relaxed)) {
+                    if (epoch_.load(std::memory_order_seq_cst) == my_epoch && !stop_.load(std::memory_order_relaxed)) {
                         std::unique_lock<std::mutex> lk(mu_);
                         cv_start_.wait(lk, [&] {
                             return stop_.load(std::memory_order_relaxed) ||
@@ -276,14 +275,14 @@ void NemoEngine::PhaseProf::flush(cudaStream_t s, int n) {
     const int64_t want = decode ? 64 : 4096;
     if (*cnt >= want) {
         const double c = double(*cnt);
-        std::fprintf(stderr, "[nemo-prof] %s: %.3f ms/token over %lld tokens\n",
-                     decode ? "decode" : "prefill", *tot / c, (long long)*cnt);
+        std::fprintf(stderr, "[nemo-prof] %s: %.3f ms/token over %lld tokens\n", decode ? "decode" : "prefill",
+                     *tot / c, (long long) *cnt);
         for (int b = 0; b < n_buckets; ++b)
-            std::fprintf(stderr, "[nemo-prof]   %-12s %8.3f ms/token (%5.1f%% of forward)\n",
-                         bname[b], acc[b] / c, *tot > 0.0 ? 100.0 * acc[b] / *tot : 0.0);
+            std::fprintf(stderr, "[nemo-prof]   %-12s %8.3f ms/token (%5.1f%% of forward)\n", bname[b], acc[b] / c,
+                         *tot > 0.0 ? 100.0 * acc[b] / *tot : 0.0);
         if (decode && host_cpu_calls > 0)
             std::fprintf(stderr, "[nemo-prof]   %-12s %8.3f ms/token blocked in the CPU tier (%lld calls)\n",
-                         "cpu_tier", host_cpu_ms / c, (long long)host_cpu_calls);
+                         "cpu_tier", host_cpu_ms / c, (long long) host_cpu_calls);
         for (int b = 0; b < n_buckets; ++b) acc[b] = 0.0;
         *tot = 0.0;
         *cnt = 0;
@@ -367,10 +366,8 @@ void NemoEngine::init(std::unique_ptr<NemoModel> model, int ctx, bool fp8, bool 
     ck(cudaMalloc(&snapshots_, size_t(kMaxVerify - 1) * sizeof(Recurrent)), "snapshots");
 
     const size_t kv_row_bytes = fp8_kv ? kFp8RowBytes : (2 * 256 + 128) * 2;
-    for (int i = 0; i < kKvLayers; ++i)
-        ck(cudaMalloc(&kv_[i], size_t(max_ctx) * kv_row_bytes), "kv");
-    if (use_mtp)
-        ck(cudaMalloc(&mtp_kv_, size_t(max_ctx) * kv_row_bytes), "mtp_kv");
+    for (int i = 0; i < kKvLayers; ++i) ck(cudaMalloc(&kv_[i], size_t(max_ctx) * kv_row_bytes), "kv");
+    if (use_mtp) ck(cudaMalloc(&mtp_kv_, size_t(max_ctx) * kv_row_bytes), "mtp_kv");
 
     ck(cudaMalloc(&attn_scratch_, attention_scratch_bytes(max_ctx)), "attn_scratch");
     ck(cudaMalloc(&d_emb_buf_, size_t(kPromptChunk) * kWidth * sizeof(float)), "d_emb_buf");
@@ -406,14 +403,20 @@ void NemoEngine::init(std::unique_ptr<NemoModel> model, int ctx, bool fp8, bool 
     ck(cudaMalloc(&d0_scatter_idx_, size_t(kPromptChunk) * kTopK * sizeof(int)), "d0_scatter_idx");
 
     ck(cudaHostAlloc(&h_ids_, size_t(kPromptChunk) * kTopK * sizeof(int), cudaHostAllocPortable), "h_ids");
-    ck(cudaHostAlloc(&h_latent_, size_t(kPromptChunk) * kExpertLatent * sizeof(float), cudaHostAllocPortable), "h_latent");
-    ck(cudaHostAlloc(&h_scatter_src_, size_t(kPromptChunk) * kTopK * kExpertLatent * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "h_scatter_src");
-    ck(cudaHostAlloc(&h_scatter_f16_, size_t(kPromptChunk) * kTopK * kExpertLatent * sizeof(uint16_t), cudaHostAllocPortable), "h_scatter_f16");
+    ck(cudaHostAlloc(&h_latent_, size_t(kPromptChunk) * kExpertLatent * sizeof(float), cudaHostAllocPortable),
+       "h_latent");
+    ck(cudaHostAlloc(&h_scatter_src_, size_t(kPromptChunk) * kTopK * kExpertLatent * sizeof(float),
+                     cudaHostAllocPortable | cudaHostAllocMapped),
+       "h_scatter_src");
+    ck(cudaHostAlloc(&h_scatter_f16_, size_t(kPromptChunk) * kTopK * kExpertLatent * sizeof(uint16_t),
+                     cudaHostAllocPortable),
+       "h_scatter_f16");
     if (cudaHostGetDevicePointer(&mapped_scatter_, h_scatter_src_, 0) != cudaSuccess) {
         (void) cudaGetLastError();
         mapped_scatter_ = nullptr;
     }
-    ck(cudaHostAlloc(&h_scatter_idx_, size_t(kPromptChunk) * kTopK * sizeof(int), cudaHostAllocPortable), "h_scatter_idx");
+    ck(cudaHostAlloc(&h_scatter_idx_, size_t(kPromptChunk) * kTopK * sizeof(int), cudaHostAllocPortable),
+       "h_scatter_idx");
 
     if (m->gpu1 >= 0 && m->n_gpu1_experts > 0) {
         peer_.init(m->gpu1);
@@ -444,8 +447,7 @@ NemoEngine::~NemoEngine() {
         for (int l = 0; l < kMoeLayers; ++l)
             for (int e = 0; e < kExperts; ++e)
                 ranked.emplace_back(expert_counts_[size_t(l) * kExperts + e], (uint32_t(l) << 16) | uint32_t(e));
-        std::stable_sort(ranked.begin(), ranked.end(),
-                         [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         if (FILE* f = std::fopen(dump_profile_path_.c_str(), "wb")) {
             const uint32_t n_ranked = uint32_t(ranked.size());
             const uint32_t hdr[5] = {1u, uint32_t(kMoeLayers), uint32_t(kExperts), n_ranked, n_ranked};
@@ -455,8 +457,8 @@ NemoEngine::~NemoEngine() {
                 std::fwrite(pair, 2, 2, f);
             }
             std::fclose(f);
-            std::fprintf(stderr, "lamina nemochonk: wrote %u expert ranks to %s\n",
-                         n_ranked, dump_profile_path_.c_str());
+            std::fprintf(stderr, "lamina nemochonk: wrote %u expert ranks to %s\n", n_ranked,
+                         dump_profile_path_.c_str());
         }
     }
     cudaSetDevice(m->gpu0);
@@ -518,8 +520,8 @@ void NemoEngine::reset() {
 }
 
 void NemoEngine::remember_prompt_hidden(int row) {
-    ck(cudaMemcpyAsync(d_mtp_h_, last_hidden_dev(row), kWidth * sizeof(float),
-                       cudaMemcpyDeviceToDevice, stream_), "prompt hidden");
+    ck(cudaMemcpyAsync(d_mtp_h_, last_hidden_dev(row), kWidth * sizeof(float), cudaMemcpyDeviceToDevice, stream_),
+       "prompt hidden");
 }
 
 void NemoEngine::qmat_linear(const QMat& mat, const float* x, float* out, int n, uint8_t* q8_1, cudaStream_t st) {
@@ -559,8 +561,7 @@ void NemoEngine::qmat_linear(const QMat& mat, const float* x, float* out, int n,
     int off = 0;
     // On the main stream dense projections complete before the next
     // mixture uses mid. Reuse mid for packed INT8 TC activations with zero weight scratch.
-    const bool tc_ok = (packed_iq(mat) && mat.n_in % 256 == 0) ||
-                       (mat.type == GgmlType::Q8_0 && mat.n_in % 32 == 0);
+    const bool tc_ok = (packed_iq(mat) && mat.n_in % 256 == 0) || (mat.type == GgmlType::Q8_0 && mat.n_in % 32 == 0);
     if (n >= mma_min_rows && st == stream_ && mat.n_in <= 12288 && tc_ok) {
         lamina::kernels::nemo_tc_pack_act(x, w_->mid, mat.n_in, n, false, st);
         lamina::kernels::nemo_tc_dense(mat.type, mat.data, w_->mid, out, mat.n_in, mat.n_out, n, st, mat.soa);
@@ -572,24 +573,26 @@ void NemoEngine::qmat_linear(const QMat& mat, const float* x, float* out, int n,
     if (!mat.soa && n >= 8 && st == stream_ && (packed_iq(mat) || packed_q80) && mat.n_in <= 12288) {
         off = n / 8 * 8;
         lamina::kernels::nemo_pack_prompt(x, w_->mid, mat.n_in, off, st);
-        if (packed_q80)
-            lamina::kernels::nemo_q80_prompt(mat.data, w_->mid, out, mat.n_in, mat.n_out, off, st);
-        else
-            lamina::kernels::nemo_dense_prompt(mat.type, mat.data, w_->mid, out, mat.n_in, mat.n_out, off, st);
+        if (packed_q80) lamina::kernels::nemo_q80_prompt(mat.data, w_->mid, out, mat.n_in, mat.n_out, off, st);
+        else lamina::kernels::nemo_dense_prompt(mat.type, mat.data, w_->mid, out, mat.n_in, mat.n_out, off, st);
     }
     for (; off < n; off += 8) {
         const int cur = std::min(8, n - off);
         lamina::kernels::native_quantize_q8_1(x + size_t(off) * mat.n_in, q8_1, mat.n_in, cur, st);
         if (mat.soa)
-            lamina::kernels::nemo_iq_mmvq_soa(mat.type, mat.data, q8_1, out + size_t(off) * mat.n_out, mat.n_in, mat.n_out, cur, st);
+            lamina::kernels::nemo_iq_mmvq_soa(mat.type, mat.data, q8_1, out + size_t(off) * mat.n_out, mat.n_in,
+                                              mat.n_out, cur, st);
         else if (use_native)
-            lamina::kernels::native_mmvq(mat.type, mat.data, q8_1, out + size_t(off) * mat.n_out, mat.n_in, mat.n_out, cur, st);
+            lamina::kernels::native_mmvq(mat.type, mat.data, q8_1, out + size_t(off) * mat.n_out, mat.n_in, mat.n_out,
+                                         cur, st);
         else
-            lamina::kernels::iq_mmvq(mat.type, mat.data, q8_1, out + size_t(off) * mat.n_out, mat.n_in, mat.n_out, cur, st);
+            lamina::kernels::iq_mmvq(mat.type, mat.data, q8_1, out + size_t(off) * mat.n_out, mat.n_in, mat.n_out, cur,
+                                     st);
     }
 }
 
-void NemoEngine::qmat_linear_preq(const QMat& mat, const float* x, const uint8_t* q8_1, float* out, int n, cudaStream_t st) {
+void NemoEngine::qmat_linear_preq(const QMat& mat, const float* x, const uint8_t* q8_1, float* out, int n,
+                                  cudaStream_t st) {
     if (mat.type == lamina::GgmlType::F32) {
         f32_gemv_rows(x, static_cast<const float*>(mat.data), out, mat.n_in, mat.n_out, n, st);
         return;
@@ -603,12 +606,10 @@ void NemoEngine::qmat_linear_preq(const QMat& mat, const float* x, const uint8_t
         return;
     }
     if (mat.rows) throw std::runtime_error("nemochonk: a row-major matrix needs row-major activations");
-    if (mat.soa)
-        lamina::kernels::nemo_iq_mmvq_soa(mat.type, mat.data, q8_1, out, mat.n_in, mat.n_out, n, st);
+    if (mat.soa) lamina::kernels::nemo_iq_mmvq_soa(mat.type, mat.data, q8_1, out, mat.n_in, mat.n_out, n, st);
     else if (lamina::kernels::native_mmvq_supported(mat.type))
         lamina::kernels::native_mmvq(mat.type, mat.data, q8_1, out, mat.n_in, mat.n_out, n, st);
-    else
-        lamina::kernels::iq_mmvq(mat.type, mat.data, q8_1, out, mat.n_in, mat.n_out, n, st);
+    else lamina::kernels::iq_mmvq(mat.type, mat.data, q8_1, out, mat.n_in, mat.n_out, n, st);
 }
 
 void NemoEngine::project_rows(std::initializer_list<Projection> list, const float* x, int n, bool relu2) {
@@ -685,7 +686,8 @@ void NemoEngine::cpu_experts(const ExpertLayer& el, int n, int dst_offset, const
             float* x = mid[i] + r0;
             for (int j = 0; j < step; ++j) x[j] = cpu_clamped_relu2(x[j]);
             cpu_quant_row(el.down_act_cpu, x, step,
-                          cpu_hidden_.data() + (batch.first + i) * hid_bytes + (task % stripes) * (hid_bytes / stripes));
+                          cpu_hidden_.data() + (batch.first + i) * hid_bytes +
+                              (task % stripes) * (hid_bytes / stripes));
         }
     };
     auto down = [&](int task, int) {
@@ -698,17 +700,21 @@ void NemoEngine::cpu_experts(const ExpertLayer& el, int n, int dst_offset, const
             hqs[i] = cpu_hidden_.data() + (batch.first + i) * hid_bytes;
             outs[i] = h_scatter_src_ + (dst_offset + batch.first + i) * kExpertLatent;
         }
-        cpu_dot_rows(el.down_type, batch.weights + el.down_off, el.down_row, kExpertHidden,
-                     hqs, batch.rows, outs, r0, r0 + step);
+        cpu_dot_rows(el.down_type, batch.weights + el.down_off, el.down_row, kExpertHidden, hqs, batch.rows, outs, r0,
+                     r0 + step);
     };
     if (stripes == 1) {
         const auto t0 = std::chrono::steady_clock::now();
-        pool_->parallel_for(jobs, [&](int task, int tid) {
-            up(task, tid);
-            down(task, tid);
-        }, launch);
+        pool_->parallel_for(
+            jobs,
+            [&](int task, int tid) {
+                up(task, tid);
+                down(task, tid);
+            },
+            launch);
         if (prof_.on && n <= kMaxVerify) {
-            prof_.host_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            prof_.host_cpu_ms +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             ++prof_.host_cpu_calls;
         }
     } else {
@@ -716,7 +722,8 @@ void NemoEngine::cpu_experts(const ExpertLayer& el, int n, int dst_offset, const
         pool_->parallel_for(jobs * stripes, up, launch);
         pool_->parallel_for(jobs * stripes, down);
         if (prof_.on && n <= kMaxVerify) {
-            prof_.host_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            prof_.host_cpu_ms +=
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             ++prof_.host_cpu_calls;
         }
     }
@@ -726,8 +733,7 @@ namespace {
 // GPU-only INT8 TC staging area for cold IQ3_XXS experts.
 // Transfers only raw expert blobs + tiny tile metadata over PCIe and runs
 // fused up+relu2 and down+scatter directly on GPU 0 with zero CPU stall.
-template <int Rows, int Tiles>
-struct ColdTcWork {
+template <int Rows, int Tiles> struct ColdTcWork {
     lamina::kernels::NemoTcMoETile up[Tiles];
     lamina::kernels::NemoTcMoETile down[Tiles];
     int32_t toks[Rows];
@@ -737,7 +743,7 @@ struct ColdTcWork {
 bool cold_supported(const ExpertLayer& el) {
     return el.up_type == GgmlType::IQ3_XXS && el.down_type == GgmlType::IQ3_XXS;
 }
-}  // namespace
+}   // namespace
 
 bool NemoEngine::ColdStage::init(size_t blob_bytes, bool direct) {
     if (attempted) return device.get() != nullptr;
@@ -753,8 +759,8 @@ bool NemoEngine::ColdStage::init(size_t blob_bytes, bool direct) {
     if (cap < 32) return false;
     const size_t dev_bytes = blobs_off + size_t(cap) * blob_bytes;
     const size_t host_bytes = direct ? meta_aligned : (meta_aligned + size_t(cap) * blob_bytes);
-    if (!stream.create(cudaStreamNonBlocking) || !done.create(cudaEventDisableTiming) ||
-        !device.alloc(dev_bytes) || !host.alloc(host_bytes, cudaHostAllocDefault)) {
+    if (!stream.create(cudaStreamNonBlocking) || !done.create(cudaEventDisableTiming) || !device.alloc(dev_bytes) ||
+        !host.alloc(host_bytes, cudaHostAllocDefault)) {
         device.reset();
         done.reset();
         stream.reset();
@@ -771,9 +777,7 @@ NemoEngine::StagedRows NemoEngine::start_staged_experts(const ExpertLayer& el, i
     constexpr size_t blobs_off = meta_aligned + ((hid_bytes + 255) & ~size_t(255));
     int cold_rows = 0, tiles = 0;
     if (n < 64 || gcpu.empty() || !cold_supported(el)) return {};
-    std::sort(gcpu.begin(), gcpu.end(), [](const Group& a, const Group& b) {
-        return a.slots.size() > b.slots.size();
-    });
+    std::sort(gcpu.begin(), gcpu.end(), [](const Group& a, const Group& b) { return a.slots.size() > b.slots.size(); });
     if (gcpu.front().slots.size() < 8 || !cold_.init(el.blob_bytes, m->pinned_experts.get() != nullptr)) return {};
 
     auto* host = cold_.host.as<Stage>();
@@ -806,7 +810,8 @@ NemoEngine::StagedRows NemoEngine::start_staged_experts(const ExpertLayer& el, i
     if (m->pinned_experts.get()) {
         for (int i = 0; i < count; ++i)
             ck(cudaMemcpyAsync(dw + size_t(i) * el.blob_bytes, el.ptr[gcpu[i].expert], el.blob_bytes,
-                               cudaMemcpyHostToDevice, st), "stage direct");
+                               cudaMemcpyHostToDevice, st),
+               "stage direct");
     } else {
         constexpr int step = 8;
         for (int first = 0; first < count; first += step) {
@@ -823,13 +828,15 @@ NemoEngine::StagedRows NemoEngine::start_staged_experts(const ExpertLayer& el, i
     // Repack staged cold experts in-place into Iq3Tile32 SOA on cold_.stream (3x faster TC compute!).
     lamina::kernels::nemo_repack_iq3_experts_inplace(dw, count, el.down_off, el.blob_bytes, st);
     ck(cudaMemcpyAsync(dev->up, host->up, size_t(tiles) * sizeof(lamina::kernels::NemoTcMoETile),
-                       cudaMemcpyHostToDevice, st), "cold up tiles");
+                       cudaMemcpyHostToDevice, st),
+       "cold up tiles");
     ck(cudaMemcpyAsync(dev->down, host->down, size_t(tiles) * sizeof(lamina::kernels::NemoTcMoETile),
-                       cudaMemcpyHostToDevice, st), "cold dn tiles");
-    ck(cudaMemcpyAsync(dev->toks, host->toks, size_t(cold_rows) * sizeof(int32_t),
-                       cudaMemcpyHostToDevice, st), "cold toks");
-    ck(cudaMemcpyAsync(dev->slots, host->slots, size_t(cold_rows) * sizeof(int32_t),
-                       cudaMemcpyHostToDevice, st), "cold slots");
+                       cudaMemcpyHostToDevice, st),
+       "cold dn tiles");
+    ck(cudaMemcpyAsync(dev->toks, host->toks, size_t(cold_rows) * sizeof(int32_t), cudaMemcpyHostToDevice, st),
+       "cold toks");
+    ck(cudaMemcpyAsync(dev->slots, host->slots, size_t(cold_rows) * sizeof(int32_t), cudaMemcpyHostToDevice, st),
+       "cold slots");
     ck(cudaStreamWaitEvent(st, lat_tc_ready_, 0), "cold wait lat_tc");
     lamina::kernels::nemo_tc_moe_up_iq3_xxs(dev->up, tiles, dev->toks, d0_lat_tc_, n, dev_hid, cold_rows, st, true);
     lamina::kernels::nemo_tc_moe_down_iq3_xxs(dev->down, tiles, dev->slots, dev_hid, cold_rows, w_->partial, st, true);
@@ -863,8 +870,7 @@ bool NemoEngine::PeerColdStage::init(int peer_dev, size_t blob_bytes, bool direc
     }
     if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess ||
         !dma_done.create(cudaEventDisableTiming) || !compute_done.create(cudaEventDisableTiming) ||
-        !half_done.create(cudaEventDisableTiming) ||
-        cudaMalloc(&dev_blobs, size_t(cap) * blob_bytes) != cudaSuccess ||
+        !half_done.create(cudaEventDisableTiming) || cudaMalloc(&dev_blobs, size_t(cap) * blob_bytes) != cudaSuccess ||
         cudaMalloc(&dev_meta, meta_aligned) != cudaSuccess ||
         cudaHostAlloc(&host_meta, meta_aligned, cudaHostAllocPortable) != cudaSuccess ||
         (!direct && cudaHostAlloc(&host_stage, size_t(cap) * blob_bytes, cudaHostAllocPortable) != cudaSuccess)) {
@@ -876,8 +882,8 @@ bool NemoEngine::PeerColdStage::init(int peer_dev, size_t blob_bytes, bool direc
     }
     dev = peer_dev;
     cap_experts = cap;
-    std::fprintf(stderr, "lamina nemochonk: peer GPU %d cold stage enabled (%d experts, %.1f MiB)\n",
-                 peer_dev, cap, double(size_t(cap) * blob_bytes) / (1024.0 * 1024.0));
+    std::fprintf(stderr, "lamina nemochonk: peer GPU %d cold stage enabled (%d experts, %.1f MiB)\n", peer_dev, cap,
+                 double(size_t(cap) * blob_bytes) / (1024.0 * 1024.0));
     ck(cudaSetDevice(prev), "peer cold restore");
     return true;
 }
@@ -1045,19 +1051,20 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
             if (g1_count > 0) {
                 ck(cudaSetDevice(peer_.dev), "moe set peer");
                 ck(cudaMemcpyAsync(peer_.d1_latent, h_latent_, size_t(n) * kExpertLatent * sizeof(float),
-                                   cudaMemcpyHostToDevice, peer_.stream), "peer lat h2d");
+                                   cudaMemcpyHostToDevice, peer_.stream),
+                   "peer lat h2d");
                 lamina::kernels::native_quantize_q8_1(peer_.d1_latent, peer_.d1_lat_q8, kExpertLatent, n, peer_.stream);
                 if (use_dedup)
                     lamina::kernels::nemo_grouped_iq3_xxs_dedup(el.up_row, el.down_row, kExpertLatent, kExpertHidden,
                                                                 d1, peer_.d1_lat_q8, peer_.d1_moe_hq8, peer_.d1_out,
                                                                 peer_.stream, m->gpu_experts_soa);
                 else
-                    lamina::kernels::nemo_grouped_moe(el.up_type, el.down_type, el.up_row, el.down_row,
-                                                      kExpertLatent, kExpertHidden, b1,
-                                                      peer_.d1_lat_q8, peer_.d1_moe_hq8, peer_.d1_out, peer_.stream,
-                                                      m->gpu_experts_soa);
+                    lamina::kernels::nemo_grouped_moe(el.up_type, el.down_type, el.up_row, el.down_row, kExpertLatent,
+                                                      kExpertHidden, b1, peer_.d1_lat_q8, peer_.d1_moe_hq8,
+                                                      peer_.d1_out, peer_.stream, m->gpu_experts_soa);
                 ck(cudaMemcpyAsync(h_scatter_src_, peer_.d1_out, size_t(g1_count) * kExpertLatent * sizeof(float),
-                                   cudaMemcpyDeviceToHost, peer_.stream), "peer out d2h");
+                                   cudaMemcpyDeviceToHost, peer_.stream),
+                   "peer out d2h");
                 ck(cudaEventRecord(peer_.done, peer_.stream), "record peer result");
                 ck(cudaSetDevice(m->gpu0), "moe restore gpu0");
             }
@@ -1071,9 +1078,8 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
                                                                 d0, d0_lat_q8_, d0_moe_hq8_, w_->partial, stream_,
                                                                 m->gpu_experts_soa);
                 else
-                    lamina::kernels::nemo_grouped_moe(el.up_type, el.down_type, el.up_row, el.down_row,
-                                                      kExpertLatent, kExpertHidden, b0,
-                                                      d0_lat_q8_, d0_moe_hq8_, w_->partial, stream_,
+                    lamina::kernels::nemo_grouped_moe(el.up_type, el.down_type, el.up_row, el.down_row, kExpertLatent,
+                                                      kExpertHidden, b0, d0_lat_q8_, d0_moe_hq8_, w_->partial, stream_,
                                                       m->gpu_experts_soa);
             }
         });
@@ -1091,15 +1097,15 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
             // The next route_ready_ also fences reuse of the host rows.
             if (!mapped_scatter_)
                 ck(cudaMemcpyAsync(d0_scatter_src_, h_scatter_src_, size_t(n_scatter) * kExpertLatent * sizeof(float),
-                                   cudaMemcpyHostToDevice, stream_), "decode rows h2d");
-            mix_decode(w_->routing, w_->partial, mapped_scatter_ ? mapped_scatter_ : d0_scatter_src_,
-                       rows, w_->mixture, n, stream_);
+                                   cudaMemcpyHostToDevice, stream_),
+                   "decode rows h2d");
+            mix_decode(w_->routing, w_->partial, mapped_scatter_ ? mapped_scatter_ : d0_scatter_src_, rows, w_->mixture,
+                       n, stream_);
             return;
         }
         mix_partials(w_->routing, w_->partial, w_->mixture, n, stream_);
         return;
     }
-
 
     // Multi-token path (prefill): group active slots by (tier, expert_id)
     std::vector<Group> g0, g1, gcpu;
@@ -1126,8 +1132,7 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
         vec[gi].slots.push_back(s);
     }
 
-    const bool q_up = (el.up_type != lamina::GgmlType::F32 &&
-                       el.up_type != lamina::GgmlType::BF16 &&
+    const bool q_up = (el.up_type != lamina::GgmlType::F32 && el.up_type != lamina::GgmlType::BF16 &&
                        el.up_type != lamina::GgmlType::F16);
     const size_t lat_q8_row = size_t(kExpertLatent / 32) * 36;
     const bool preq_multi = q_up && n <= 8;
@@ -1138,12 +1143,9 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
     const bool mxfp4 = el.up_type == GgmlType::MXFP4 && el.down_type == GgmlType::MXFP4;
     const bool exp_soa = grouped && m->gpu_experts_soa;
     const bool use_tc_moe = mxfp4 || (grouped && (n >= 32 || (exp_soa && n >= 8)));
-    auto launch_groups = [&](const std::vector<Group>& groups, const float* latent,
-                             uint8_t* xq, uint8_t* xtc, bool lat_tc_already_packed,
-                             uint8_t* hq, void* tc_hid, int max_hid_rows,
-                             TcMoeMeta* hmeta, TcMoeMeta* dmeta,
-                             float* mid, float* dst, cudaStream_t st,
-                             std::vector<int>* slots) {
+    auto launch_groups = [&](const std::vector<Group>& groups, const float* latent, uint8_t* xq, uint8_t* xtc,
+                             bool lat_tc_already_packed, uint8_t* hq, void* tc_hid, int max_hid_rows, TcMoeMeta* hmeta,
+                             TcMoeMeta* dmeta, float* mid, float* dst, cudaStream_t st, std::vector<int>* slots) {
         using namespace lamina::kernels;
         if (use_tc_moe) {
             if (!lat_tc_already_packed) nemo_tc_pack_act(latent, xtc, kExpertLatent, n, false, st);
@@ -1165,7 +1167,7 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
             };
 
             // MXFP4 tiles of any size take the tensor-core path; IQ3_XXS needs >= 4 rows.
-    const int tc_min = mxfp4 ? 1 : ((slots && !exp_soa) ? 8 : 4);
+            const int tc_min = mxfp4 ? 1 : ((slots && !exp_soa) ? 8 : 4);
             for (const auto& group : groups) {
                 const int rows = int(group.slots.size());
                 if (rows < tc_min) {
@@ -1191,22 +1193,26 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
 
             if (total_rows > 0) {
                 ck(cudaMemcpyAsync(dmeta->up, hmeta->up, size_t(total_tiles) * sizeof(NemoTcMoETile),
-                                   cudaMemcpyHostToDevice, st), "tc moe up tiles");
+                                   cudaMemcpyHostToDevice, st),
+                   "tc moe up tiles");
                 ck(cudaMemcpyAsync(dmeta->down, hmeta->down, size_t(total_tiles) * sizeof(NemoTcMoETile),
-                                   cudaMemcpyHostToDevice, st), "tc moe dn tiles");
+                                   cudaMemcpyHostToDevice, st),
+                   "tc moe dn tiles");
                 ck(cudaMemcpyAsync(dmeta->toks, hmeta->toks, size_t(total_rows) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st), "tc moe toks");
+                                   cudaMemcpyHostToDevice, st),
+                   "tc moe toks");
                 ck(cudaMemcpyAsync(dmeta->dsts, hmeta->dsts, size_t(total_rows) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, st), "tc moe dsts");
+                                   cudaMemcpyHostToDevice, st),
+                   "tc moe dsts");
                 for (const auto& sp : spans) {
                     if (mxfp4) {
-                        nemo_tc_moe_up_mxfp4(dmeta->up + sp.tile_off, sp.tile_cnt, dmeta->toks + sp.row_off,
-                                             xtc, n, tc_hid, sp.row_cnt, st);
-                        nemo_tc_moe_down_mxfp4(dmeta->down + sp.tile_off, sp.tile_cnt, dmeta->dsts + sp.row_off,
-                                               tc_hid, sp.row_cnt, dst, st);
+                        nemo_tc_moe_up_mxfp4(dmeta->up + sp.tile_off, sp.tile_cnt, dmeta->toks + sp.row_off, xtc, n,
+                                             tc_hid, sp.row_cnt, st);
+                        nemo_tc_moe_down_mxfp4(dmeta->down + sp.tile_off, sp.tile_cnt, dmeta->dsts + sp.row_off, tc_hid,
+                                               sp.row_cnt, dst, st);
                     } else {
-                        nemo_tc_moe_up_iq3_xxs(dmeta->up + sp.tile_off, sp.tile_cnt, dmeta->toks + sp.row_off,
-                                               xtc, n, tc_hid, sp.row_cnt, st, exp_soa);
+                        nemo_tc_moe_up_iq3_xxs(dmeta->up + sp.tile_off, sp.tile_cnt, dmeta->toks + sp.row_off, xtc, n,
+                                               tc_hid, sp.row_cnt, st, exp_soa);
                         nemo_tc_moe_down_iq3_xxs(dmeta->down + sp.tile_off, sp.tile_cnt, dmeta->dsts + sp.row_off,
                                                  tc_hid, sp.row_cnt, dst, st, exp_soa);
                     }
@@ -1362,28 +1368,33 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
                     ck(cudaStreamWaitEvent(peer_cold_.stream, peer_cold_.compute_done, 0), "peer cold wait prev");
                 if (m->pinned_experts.get()) {
                     for (int i = 0; i < pcount; ++i)
-                        ck(cudaMemcpyAsync(peer_cold_.dev_blobs + size_t(i) * el.blob_bytes,
-                                           el.ptr[gcpu[i].expert], el.blob_bytes,
-                                           cudaMemcpyHostToDevice, peer_cold_.stream), "peer cold direct");
+                        ck(cudaMemcpyAsync(peer_cold_.dev_blobs + size_t(i) * el.blob_bytes, el.ptr[gcpu[i].expert],
+                                           el.blob_bytes, cudaMemcpyHostToDevice, peer_cold_.stream),
+                           "peer cold direct");
                 } else {
                     for (int i = 0; i < pcount; ++i) {
-                        std::memcpy(peer_cold_.host_stage + size_t(i) * el.blob_bytes,
-                                    el.ptr[gcpu[i].expert], el.blob_bytes);
+                        std::memcpy(peer_cold_.host_stage + size_t(i) * el.blob_bytes, el.ptr[gcpu[i].expert],
+                                    el.blob_bytes);
                         ck(cudaMemcpyAsync(peer_cold_.dev_blobs + size_t(i) * el.blob_bytes,
                                            peer_cold_.host_stage + size_t(i) * el.blob_bytes, el.blob_bytes,
-                                           cudaMemcpyHostToDevice, peer_cold_.stream), "peer cold staged");
+                                           cudaMemcpyHostToDevice, peer_cold_.stream),
+                           "peer cold staged");
                     }
                 }
-                lamina::kernels::nemo_repack_iq3_experts_inplace(
-                    peer_cold_.dev_blobs, pcount, el.down_off, el.blob_bytes, peer_cold_.stream);
+                lamina::kernels::nemo_repack_iq3_experts_inplace(peer_cold_.dev_blobs, pcount, el.down_off,
+                                                                 el.blob_bytes, peer_cold_.stream);
                 ck(cudaMemcpyAsync(dmeta->up, hmeta->up, size_t(pc_tiles) * sizeof(lamina::kernels::NemoTcMoETile),
-                                   cudaMemcpyHostToDevice, peer_cold_.stream), "peer cold up tiles");
+                                   cudaMemcpyHostToDevice, peer_cold_.stream),
+                   "peer cold up tiles");
                 ck(cudaMemcpyAsync(dmeta->down, hmeta->down, size_t(pc_tiles) * sizeof(lamina::kernels::NemoTcMoETile),
-                                   cudaMemcpyHostToDevice, peer_cold_.stream), "peer cold dn tiles");
-                ck(cudaMemcpyAsync(dmeta->toks, hmeta->toks, size_t(pc_rows) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, peer_cold_.stream), "peer cold toks");
+                                   cudaMemcpyHostToDevice, peer_cold_.stream),
+                   "peer cold dn tiles");
+                ck(cudaMemcpyAsync(dmeta->toks, hmeta->toks, size_t(pc_rows) * sizeof(int32_t), cudaMemcpyHostToDevice,
+                                   peer_cold_.stream),
+                   "peer cold toks");
                 ck(cudaMemcpyAsync(dmeta->slots, hmeta->slots, size_t(pc_rows) * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice, peer_cold_.stream), "peer cold slots");
+                                   cudaMemcpyHostToDevice, peer_cold_.stream),
+                   "peer cold slots");
                 ck(cudaEventRecord(peer_cold_.dma_done, peer_cold_.stream), "peer cold dma done");
                 ck(cudaSetDevice(m->gpu0), "peer cold restore gpu0");
                 gcpu.erase(gcpu.begin(), gcpu.begin() + pcount);
@@ -1397,13 +1408,13 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
         peer_slots.reserve(total_slots);
         ck(cudaSetDevice(peer_.dev), "moe set peer");
         ck(cudaMemcpyAsync(peer_.d1_latent, h_latent_, size_t(n) * kExpertLatent * sizeof(float),
-                           cudaMemcpyHostToDevice, peer_.stream), "peer lat h2d");
+                           cudaMemcpyHostToDevice, peer_.stream),
+           "peer lat h2d");
         if (!g1.empty()) {
             if (grouped || mxfp4) {
-                launch_groups(g1, peer_.d1_latent, peer_.d1_lat_q8, peer_.d1_lat_tc, false,
-                              peer_.d1_moe_hq8, peer_.d1_tc_hid, PeerBuffers::tc_max_hid_rows,
-                              peer_.h1_tc_meta, peer_.d1_tc_meta, peer_.d1_mid,
-                              peer_.d1_out, peer_.stream, &peer_slots);
+                launch_groups(g1, peer_.d1_latent, peer_.d1_lat_q8, peer_.d1_lat_tc, false, peer_.d1_moe_hq8,
+                              peer_.d1_tc_hid, PeerBuffers::tc_max_hid_rows, peer_.h1_tc_meta, peer_.d1_tc_meta,
+                              peer_.d1_mid, peer_.d1_out, peer_.stream, &peer_slots);
             } else if (preq_multi) {
                 lamina::kernels::native_quantize_q8_1(peer_.d1_latent, peer_.d1_lat_q8, kExpertLatent, n, peer_.stream);
             }
@@ -1423,17 +1434,20 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
                         const int tok = grp.toks[off];
                         const float* x_in = peer_.d1_latent + size_t(tok) * kExpertLatent;
                         if (preq_multi)
-                            qmat_linear_preq(up_m, x_in, peer_.d1_lat_q8 + size_t(tok) * lat_q8_row, peer_.d1_mid, 1, peer_.stream);
-                        else
-                            qmat_linear(up_m, x_in, peer_.d1_mid, 1, peer_.d1_q8_1, peer_.stream);
+                            qmat_linear_preq(up_m, x_in, peer_.d1_lat_q8 + size_t(tok) * lat_q8_row, peer_.d1_mid, 1,
+                                             peer_.stream);
+                        else qmat_linear(up_m, x_in, peer_.d1_mid, 1, peer_.d1_q8_1, peer_.stream);
                     } else {
                         ck(cudaMemcpyAsync(peer_.d1_gather_idx, grp.toks.data() + off, size_t(cur) * sizeof(int),
-                                           cudaMemcpyHostToDevice, peer_.stream), "peer gidx");
-                        gather_rows_f32(peer_.d1_latent, peer_.d1_gather_idx, peer_.d1_x_gather, kExpertLatent, cur, peer_.stream);
+                                           cudaMemcpyHostToDevice, peer_.stream),
+                           "peer gidx");
+                        gather_rows_f32(peer_.d1_latent, peer_.d1_gather_idx, peer_.d1_x_gather, kExpertLatent, cur,
+                                        peer_.stream);
                         qmat_linear(up_m, peer_.d1_x_gather, peer_.d1_mid, cur, peer_.d1_q8_1, peer_.stream);
                     }
                     clamped_relu2(peer_.d1_mid, cur * kExpertHidden, peer_.stream);
-                    qmat_linear(dn_m, peer_.d1_mid, peer_.d1_out + size_t(out_pos) * kExpertLatent, cur, peer_.d1_q8_1, peer_.stream);
+                    qmat_linear(dn_m, peer_.d1_mid, peer_.d1_out + size_t(out_pos) * kExpertLatent, cur, peer_.d1_q8_1,
+                                peer_.stream);
                     for (int k = 0; k < cur; ++k) peer_slots.push_back(grp.slots[off + k]);
                     out_pos += cur;
                 }
@@ -1444,36 +1458,37 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
         if (two_stage_scatter) {
             f32_to_f16_rows(peer_.d1_out, peer_.d1_out_f16, g1_rows * kExpertLatent, peer_.stream);
             ck(cudaMemcpyAsync(h_scatter_f16_, peer_.d1_out_f16, size_t(g1_rows) * kExpertLatent * sizeof(uint16_t),
-                               cudaMemcpyDeviceToHost, peer_.stream), "peer g1 f16 d2h");
+                               cudaMemcpyDeviceToHost, peer_.stream),
+               "peer g1 f16 d2h");
             ck(cudaEventRecord(peer_cold_.half_done, peer_.stream), "peer g1 half done");
         }
         if (pc_rows > 0) {
             auto* dmeta = reinterpret_cast<PeerColdWork*>(peer_cold_.dev_meta);
             ck(cudaStreamWaitEvent(peer_.stream, peer_cold_.dma_done, 0), "peer wait cold dma");
-            lamina::kernels::nemo_tc_moe_up_iq3_xxs(dmeta->up, pc_tiles, dmeta->toks,
-                                                    peer_.d1_lat_tc, n, peer_.d1_tc_hid, pc_rows, peer_.stream, true);
-            lamina::kernels::nemo_tc_moe_down_iq3_xxs(dmeta->down, pc_tiles, dmeta->slots,
-                                                      peer_.d1_tc_hid, pc_rows,
-                                                      peer_.d1_out + size_t(g1_rows) * kExpertLatent,
-                                                      peer_.stream, true);
+            lamina::kernels::nemo_tc_moe_up_iq3_xxs(dmeta->up, pc_tiles, dmeta->toks, peer_.d1_lat_tc, n,
+                                                    peer_.d1_tc_hid, pc_rows, peer_.stream, true);
+            lamina::kernels::nemo_tc_moe_down_iq3_xxs(dmeta->down, pc_tiles, dmeta->slots, peer_.d1_tc_hid, pc_rows,
+                                                      peer_.d1_out + size_t(g1_rows) * kExpertLatent, peer_.stream,
+                                                      true);
             ck(cudaEventRecord(peer_cold_.compute_done, peer_.stream), "peer cold compute done");
             peer_cold_.in_use = true;
             f32_to_f16_rows(peer_.d1_out + size_t(g1_rows) * kExpertLatent,
-                            peer_.d1_out_f16 + size_t(g1_rows) * kExpertLatent,
-                            pc_rows * kExpertLatent, peer_.stream);
-            ck(cudaMemcpyAsync(h_scatter_f16_ + size_t(g1_rows) * kExpertLatent,
-                               peer_.d1_out_f16 + size_t(g1_rows) * kExpertLatent,
-                               size_t(pc_rows) * kExpertLatent * sizeof(uint16_t),
-                               cudaMemcpyDeviceToHost, peer_.stream), "peer cold f16 d2h");
+                            peer_.d1_out_f16 + size_t(g1_rows) * kExpertLatent, pc_rows * kExpertLatent, peer_.stream);
+            ck(cudaMemcpyAsync(
+                   h_scatter_f16_ + size_t(g1_rows) * kExpertLatent, peer_.d1_out_f16 + size_t(g1_rows) * kExpertLatent,
+                   size_t(pc_rows) * kExpertLatent * sizeof(uint16_t), cudaMemcpyDeviceToHost, peer_.stream),
+               "peer cold f16 d2h");
             peer_slots.insert(peer_slots.end(), pc_global_slots.begin(), pc_global_slots.end());
             out_pos += pc_rows;
         } else if (use_f16_scatter && g1_rows > 0) {
             f32_to_f16_rows(peer_.d1_out, peer_.d1_out_f16, g1_rows * kExpertLatent, peer_.stream);
             ck(cudaMemcpyAsync(h_scatter_f16_, peer_.d1_out_f16, size_t(g1_rows) * kExpertLatent * sizeof(uint16_t),
-                               cudaMemcpyDeviceToHost, peer_.stream), "peer out f16 d2h");
+                               cudaMemcpyDeviceToHost, peer_.stream),
+               "peer out f16 d2h");
         } else if (g1_rows > 0) {
             ck(cudaMemcpyAsync(h_scatter_src_, peer_.d1_out, size_t(g1_rows) * kExpertLatent * sizeof(float),
-                               cudaMemcpyDeviceToHost, peer_.stream), "peer out d2h");
+                               cudaMemcpyDeviceToHost, peer_.stream),
+               "peer out d2h");
         }
         ck(cudaEventRecord(peer_.done, peer_.stream), "record peer result");
         ck(cudaSetDevice(m->gpu0), "moe restore gpu0");
@@ -1485,30 +1500,36 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
             if (two_stage_scatter) {
                 ck(cudaStreamWaitEvent(scatter_stream_, peer_cold_.half_done, 0), "scatter wait peer half");
                 ck(cudaMemcpyAsync(d0_scatter_idx_, h_scatter_idx_, size_t(g1_rows) * sizeof(int),
-                                   cudaMemcpyHostToDevice, scatter_stream_), "peer g1 idx h2d");
+                                   cudaMemcpyHostToDevice, scatter_stream_),
+                   "peer g1 idx h2d");
                 ck(cudaMemcpyAsync(d0_f16, h_scatter_f16_, size_t(g1_rows) * kExpertLatent * sizeof(uint16_t),
-                                   cudaMemcpyHostToDevice, scatter_stream_), "peer g1 f16 h2d");
+                                   cudaMemcpyHostToDevice, scatter_stream_),
+                   "peer g1 f16 h2d");
                 if (use_tc_moe) ck(cudaStreamWaitEvent(scatter_stream_, lat_tc_ready_, 0), "scatter wait mixer");
                 scatter_rows_f16(d0_f16, d0_scatter_idx_, w_->partial, kExpertLatent, g1_rows, scatter_stream_);
 
                 ck(cudaStreamWaitEvent(scatter_stream_, peer_.done, 0), "scatter wait peer cold");
                 ck(cudaMemcpyAsync(d0_scatter_idx_ + g1_rows, h_scatter_idx_ + g1_rows, size_t(pc_rows) * sizeof(int),
-                                   cudaMemcpyHostToDevice, scatter_stream_), "peer cold idx h2d");
-                ck(cudaMemcpyAsync(d0_f16 + size_t(g1_rows) * kExpertLatent,
-                                   h_scatter_f16_ + size_t(g1_rows) * kExpertLatent,
-                                   size_t(pc_rows) * kExpertLatent * sizeof(uint16_t),
-                                   cudaMemcpyHostToDevice, scatter_stream_), "peer cold f16 h2d");
-                scatter_rows_f16(d0_f16 + size_t(g1_rows) * kExpertLatent,
-                                 d0_scatter_idx_ + g1_rows, w_->partial, kExpertLatent, pc_rows, scatter_stream_);
+                                   cudaMemcpyHostToDevice, scatter_stream_),
+                   "peer cold idx h2d");
+                ck(cudaMemcpyAsync(
+                       d0_f16 + size_t(g1_rows) * kExpertLatent, h_scatter_f16_ + size_t(g1_rows) * kExpertLatent,
+                       size_t(pc_rows) * kExpertLatent * sizeof(uint16_t), cudaMemcpyHostToDevice, scatter_stream_),
+                   "peer cold f16 h2d");
+                scatter_rows_f16(d0_f16 + size_t(g1_rows) * kExpertLatent, d0_scatter_idx_ + g1_rows, w_->partial,
+                                 kExpertLatent, pc_rows, scatter_stream_);
             } else {
                 ck(cudaStreamWaitEvent(scatter_stream_, peer_.done, 0), "scatter wait peer");
                 ck(cudaMemcpyAsync(d0_scatter_idx_, h_scatter_idx_, peer_slots.size() * sizeof(int),
-                                   cudaMemcpyHostToDevice, scatter_stream_), "peer idx h2d");
+                                   cudaMemcpyHostToDevice, scatter_stream_),
+                   "peer idx h2d");
                 ck(cudaMemcpyAsync(d0_f16, h_scatter_f16_, peer_slots.size() * kExpertLatent * sizeof(uint16_t),
-                                   cudaMemcpyHostToDevice, scatter_stream_), "peer f16 h2d");
+                                   cudaMemcpyHostToDevice, scatter_stream_),
+                   "peer f16 h2d");
                 // Wait for mixer (which uses w_->partial for attention scores/GDP history) before scattering!
                 if (use_tc_moe) ck(cudaStreamWaitEvent(scatter_stream_, lat_tc_ready_, 0), "scatter wait mixer");
-                scatter_rows_f16(d0_f16, d0_scatter_idx_, w_->partial, kExpertLatent, int(peer_slots.size()), scatter_stream_);
+                scatter_rows_f16(d0_f16, d0_scatter_idx_, w_->partial, kExpertLatent, int(peer_slots.size()),
+                                 scatter_stream_);
             }
             ck(cudaEventRecord(scatter_done_, scatter_stream_), "record peer scatter done");
         }
@@ -1517,8 +1538,7 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
     // Main GPU experts follow the mixer on the same stream.
     constexpr int kMainTcMaxHidRows = int(sizeof(Work::mid) / ((kExpertHidden / 32) * 36));
     if (!g0.empty() && (grouped || mxfp4))
-        launch_groups(g0, w_->latent, d0_lat_q8_, d0_lat_tc_, use_tc_moe,
-                      d0_moe_hq8_, w_->mid, kMainTcMaxHidRows,
+        launch_groups(g0, w_->latent, d0_lat_q8_, d0_lat_tc_, use_tc_moe, d0_moe_hq8_, w_->mid, kMainTcMaxHidRows,
                       h0_tc_meta_, d0_tc_meta_, w_->mid, w_->partial, stream_, nullptr);
     else if (!g0.empty() && preq_multi)
         lamina::kernels::native_quantize_q8_1(w_->latent, d0_lat_q8_, kExpertLatent, n, stream_);
@@ -1536,19 +1556,20 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
                     float* dst = w_->partial + size_t(grp.slots[off]) * kExpertLatent;
                     if (preq_multi)
                         qmat_linear_preq(up_m, x_in, d0_lat_q8_ + size_t(tok) * lat_q8_row, d0_mid_tmp_, 1, stream_);
-                    else
-                        qmat_linear(up_m, x_in, d0_mid_tmp_, 1, w_->q8_1, stream_);
+                    else qmat_linear(up_m, x_in, d0_mid_tmp_, 1, w_->q8_1, stream_);
                     clamped_relu2(d0_mid_tmp_, kExpertHidden, stream_);
                     qmat_linear(dn_m, d0_mid_tmp_, dst, 1, w_->q8_1, stream_);
                 } else {
                     ck(cudaMemcpyAsync(d0_gather_idx_, grp.toks.data() + off, size_t(cur) * sizeof(int),
-                                       cudaMemcpyHostToDevice, stream_), "g0 gidx");
+                                       cudaMemcpyHostToDevice, stream_),
+                       "g0 gidx");
                     gather_rows_f32(w_->latent, d0_gather_idx_, d0_x_gather_, kExpertLatent, cur, stream_);
                     qmat_linear(up_m, d0_x_gather_, d0_mid_tmp_, cur, w_->q8_1, stream_);
                     clamped_relu2(d0_mid_tmp_, cur * kExpertHidden, stream_);
                     qmat_linear(dn_m, d0_mid_tmp_, d0_out_tmp_, cur, w_->q8_1, stream_);
                     ck(cudaMemcpyAsync(d0_gather_idx_, grp.slots.data() + off, size_t(cur) * sizeof(int),
-                                       cudaMemcpyHostToDevice, stream_), "g0 sidx");
+                                       cudaMemcpyHostToDevice, stream_),
+                       "g0 sidx");
                     scatter_rows_f32(d0_out_tmp_, d0_gather_idx_, w_->partial, kExpertLatent, cur, stream_);
                 }
             }
@@ -1575,8 +1596,7 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
     if (use_f16_scatter && cpu_out_count > 0) {
         pool_->parallel_for(cpu_out_count, [&](int r, int) {
             ggml_fp32_to_fp16_row(h_scatter_src_ + size_t(r) * kExpertLatent,
-                                  h_scatter_f16_ + size_t(peer_slots.size() + r) * kExpertLatent,
-                                  kExpertLatent);
+                                  h_scatter_f16_ + size_t(peer_slots.size() + r) * kExpertLatent, kExpertLatent);
         });
     }
 
@@ -1590,20 +1610,24 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
             auto* d0_f16 = reinterpret_cast<uint16_t*>(d0_scatter_src_) + p_off * kExpertLatent;
             int* d0_idx = d0_scatter_idx_ + p_off;
             ck(cudaMemcpyAsync(d0_idx, h_scatter_idx_ + p_off, size_t(cpu_out_count) * sizeof(int),
-                               cudaMemcpyHostToDevice, stream_), "cpu idx h2d");
+                               cudaMemcpyHostToDevice, stream_),
+               "cpu idx h2d");
             ck(cudaMemcpyAsync(d0_f16, h_scatter_f16_ + p_off * kExpertLatent,
-                               size_t(cpu_out_count) * kExpertLatent * sizeof(uint16_t),
-                               cudaMemcpyHostToDevice, stream_), "cpu f16 h2d");
+                               size_t(cpu_out_count) * kExpertLatent * sizeof(uint16_t), cudaMemcpyHostToDevice,
+                               stream_),
+               "cpu f16 h2d");
             scatter_rows_f16(d0_f16, d0_idx, w_->partial, kExpertLatent, cpu_out_count, stream_);
         }
     } else {
         if (!peer_slots.empty()) ck(cudaStreamWaitEvent(stream_, peer_.done, 0), "wait for peer result");
         const int n_scatter = int(peer_slots.size()) + cpu_out_count;
         if (n_scatter > 0) {
-            ck(cudaMemcpyAsync(d0_scatter_idx_, h_scatter_idx_, size_t(n_scatter) * sizeof(int),
-                               cudaMemcpyHostToDevice, stream_), "scatter idx h2d");
+            ck(cudaMemcpyAsync(d0_scatter_idx_, h_scatter_idx_, size_t(n_scatter) * sizeof(int), cudaMemcpyHostToDevice,
+                               stream_),
+               "scatter idx h2d");
             ck(cudaMemcpyAsync(d0_scatter_src_, h_scatter_src_, size_t(n_scatter) * kExpertLatent * sizeof(float),
-                               cudaMemcpyHostToDevice, stream_), "scatter src h2d");
+                               cudaMemcpyHostToDevice, stream_),
+               "scatter src h2d");
             scatter_rows_f32(d0_scatter_src_, d0_scatter_idx_, w_->partial, kExpertLatent, n_scatter, stream_);
         }
     }
@@ -1650,8 +1674,8 @@ bool NemoEngine::MtpPeerCache::init(int peer_dev, size_t exp_bytes) {
     std::fill(std::begin(slot_of), std::end(slot_of), -1);
     exp_of.assign(cap, -1);
     last_used.assign(cap, 0);
-    std::fprintf(stderr, "lamina nemochonk: MTP peer GPU %d LRU cache enabled (%d/%d experts, %.1f MiB)\n",
-                 peer_dev, cap, kExperts, double(size_t(cap) * exp_bytes) / (1024.0 * 1024.0));
+    std::fprintf(stderr, "lamina nemochonk: MTP peer GPU %d LRU cache enabled (%d/%d experts, %.1f MiB)\n", peer_dev,
+                 cap, kExperts, double(size_t(cap) * exp_bytes) / (1024.0 * 1024.0));
     ck(cudaSetDevice(prev), "mtp cache restore");
     return true;
 }
@@ -1689,8 +1713,7 @@ void NemoEngine::run_mtp_moe(const Block& /*b*/) {
         el.down_row = dn_row;
         el.down_off = down_off;
 
-        const bool peer_ok = peer_.dev >= 0 &&
-                             lamina::kernels::nemo_grouped_supported(mtp.up_type, mtp.down_type) &&
+        const bool peer_ok = peer_.dev >= 0 && lamina::kernels::nemo_grouped_supported(mtp.up_type, mtp.down_type) &&
                              mtp_cache_.init(peer_.dev, mtp.expert_bytes);
         if (peer_ok) {
             ++mtp_cache_.tick;
@@ -1755,13 +1778,16 @@ void NemoEngine::run_mtp_moe(const Block& /*b*/) {
                 if (b1.count > 0) {
                     ck(cudaSetDevice(peer_.dev), "mtp set peer");
                     ck(cudaMemcpyAsync(peer_.d1_latent, h_latent_, size_t(kExpertLatent) * sizeof(float),
-                                       cudaMemcpyHostToDevice, peer_.stream), "mtp peer lat h2d");
-                    lamina::kernels::native_quantize_q8_1(peer_.d1_latent, peer_.d1_lat_q8, kExpertLatent, 1, peer_.stream);
-                    lamina::kernels::nemo_grouped_moe(mtp.up_type, mtp.down_type, up_row, dn_row,
-                                                      kExpertLatent, kExpertHidden, b1,
-                                                      peer_.d1_lat_q8, peer_.d1_moe_hq8, peer_.d1_out, peer_.stream);
+                                       cudaMemcpyHostToDevice, peer_.stream),
+                       "mtp peer lat h2d");
+                    lamina::kernels::native_quantize_q8_1(peer_.d1_latent, peer_.d1_lat_q8, kExpertLatent, 1,
+                                                          peer_.stream);
+                    lamina::kernels::nemo_grouped_moe(mtp.up_type, mtp.down_type, up_row, dn_row, kExpertLatent,
+                                                      kExpertHidden, b1, peer_.d1_lat_q8, peer_.d1_moe_hq8,
+                                                      peer_.d1_out, peer_.stream);
                     ck(cudaMemcpyAsync(h_scatter_src_, peer_.d1_out, size_t(b1.count) * kExpertLatent * sizeof(float),
-                                       cudaMemcpyDeviceToHost, peer_.stream), "mtp peer out d2h");
+                                       cudaMemcpyDeviceToHost, peer_.stream),
+                       "mtp peer out d2h");
                     ck(cudaEventRecord(peer_.done, peer_.stream), "mtp record peer");
                     ck(cudaSetDevice(m->gpu0), "mtp restore gpu0");
                 }
@@ -1775,9 +1801,10 @@ void NemoEngine::run_mtp_moe(const Block& /*b*/) {
             for (int i = 0; i < cpu_idx; ++i) rows.remote[h_scatter_idx_[kTopK + i]] = b1.count + i + 1;
             if (!mapped_scatter_)
                 ck(cudaMemcpyAsync(d0_scatter_src_, h_scatter_src_, size_t(kTopK) * kExpertLatent * sizeof(float),
-                                   cudaMemcpyHostToDevice, stream_), "mtp scatter h2d");
-            mix_decode(w_->routing, w_->partial, mapped_scatter_ ? mapped_scatter_ : d0_scatter_src_,
-                       rows, w_->mixture, 1, stream_);
+                                   cudaMemcpyHostToDevice, stream_),
+                   "mtp scatter h2d");
+            mix_decode(w_->routing, w_->partial, mapped_scatter_ ? mapped_scatter_ : d0_scatter_src_, rows, w_->mixture,
+                       1, stream_);
 
             // Queue async cache fill on peer stream (overlapped with main verify step!)
             if (fill_cnt > 0) {
@@ -1788,11 +1815,11 @@ void NemoEngine::run_mtp_moe(const Block& /*b*/) {
                 ck(cudaSetDevice(peer_.dev), "mtp fill set peer");
                 for (int i = 0; i < fill_cnt; ++i) {
                     std::memcpy(mtp_cache_.host_stage + size_t(i) * mtp.expert_bytes,
-                                mtp.experts_host + size_t(fill_exps[i]) * mtp.expert_bytes,
-                                mtp.expert_bytes);
+                                mtp.experts_host + size_t(fill_exps[i]) * mtp.expert_bytes, mtp.expert_bytes);
                     ck(cudaMemcpyAsync(mtp_cache_.dev_buf + size_t(fill_slots[i]) * mtp.expert_bytes,
-                                       mtp_cache_.host_stage + size_t(i) * mtp.expert_bytes,
-                                       mtp.expert_bytes, cudaMemcpyHostToDevice, peer_.stream), "mtp fill h2d");
+                                       mtp_cache_.host_stage + size_t(i) * mtp.expert_bytes, mtp.expert_bytes,
+                                       cudaMemcpyHostToDevice, peer_.stream),
+                       "mtp fill h2d");
                 }
                 ck(cudaEventRecord(mtp_cache_.fill_done, peer_.stream), "mtp fill record");
                 mtp_cache_.fill_pending = true;
@@ -1808,16 +1835,15 @@ void NemoEngine::run_mtp_moe(const Block& /*b*/) {
         }
         cpu_experts(el, 1, 0);
         ck(cudaMemcpyAsync(w_->partial, h_scatter_src_, size_t(kTopK) * kExpertLatent * sizeof(float),
-                           cudaMemcpyHostToDevice, stream_), "mtp partial h2d");
+                           cudaMemcpyHostToDevice, stream_),
+           "mtp partial h2d");
         mix_partials(w_->routing, w_->partial, w_->mixture, 1, stream_);
         return;
     }
 
-    const bool q_up = (mtp.up_type != lamina::GgmlType::F32 &&
-                       mtp.up_type != lamina::GgmlType::BF16 &&
+    const bool q_up = (mtp.up_type != lamina::GgmlType::F32 && mtp.up_type != lamina::GgmlType::BF16 &&
                        mtp.up_type != lamina::GgmlType::F16);
-    if (q_up)
-        lamina::kernels::native_quantize_q8_1(w_->latent, d0_lat_q8_, kExpertLatent, 1, stream_);
+    if (q_up) lamina::kernels::native_quantize_q8_1(w_->latent, d0_lat_q8_, kExpertLatent, 1, stream_);
     for (int s = 0; s < kTopK; ++s) {
         const int e = h_ids_[s];
         const uint8_t* blob = mtp.experts_dev + size_t(e) * mtp.expert_bytes;
@@ -1843,11 +1869,14 @@ void NemoEngine::run_block(int bi, int bucket, int n, bool save_snapshots) {
         if (!(fuse_cross && bi > 0))
             read_wide_pair(streams, b.shortcut, b.mixer, w_->skip, w_->x, n, m->hp.rms_eps, stream_);
         qmat_linear(b.router, w_->skip, w_->scores, n, w_->q8_1, stream_);
-        route_topk(w_->scores, b.bias, w_->ids, w_->routing, n,
-                   m->hp.expert_weights_scale, m->hp.expert_weights_norm, m->hp.router_bias_on_logits, stream_);
+        route_topk(w_->scores, b.bias, w_->ids, w_->routing, n, m->hp.expert_weights_scale, m->hp.expert_weights_norm,
+                   m->hp.router_bias_on_logits, stream_);
         qmat_linear(b.down, w_->skip, w_->latent, n, w_->q8_1, stream_);
-        ck(cudaMemcpyAsync(h_ids_, w_->ids, size_t(n * kTopK) * sizeof(int), cudaMemcpyDeviceToHost, stream_), "moe ids d2h");
-        ck(cudaMemcpyAsync(h_latent_, w_->latent, size_t(n) * kExpertLatent * sizeof(float), cudaMemcpyDeviceToHost, stream_), "moe lat d2h");
+        ck(cudaMemcpyAsync(h_ids_, w_->ids, size_t(n * kTopK) * sizeof(int), cudaMemcpyDeviceToHost, stream_),
+           "moe ids d2h");
+        ck(cudaMemcpyAsync(h_latent_, w_->latent, size_t(n) * kExpertLatent * sizeof(float), cudaMemcpyDeviceToHost,
+                           stream_),
+           "moe lat d2h");
         ck(cudaEventRecord(route_ready_, stream_), "record route");
     }
 
@@ -1884,48 +1913,50 @@ void NemoEngine::run_block(int bi, int bucket, int n, bool save_snapshots) {
         rms_norm_rows(w_->mixture, b.latent_norm, n, kExpertLatent, m->hp.rms_eps, w_->normed, stream_);
         qmat_linear(b.up, w_->normed, w_->routed, n, w_->q8_1, stream_);
         if (next_blk && next_blk->is_moe) {
-            write_read_wide_pair(streams, b.ffn_write, w_->update, w_->routed,
-                                 next_blk->shortcut, next_blk->mixer, w_->skip, w_->x, n, m->hp.rms_eps, stream_);
+            write_read_wide_pair(streams, b.ffn_write, w_->update, w_->routed, next_blk->shortcut, next_blk->mixer,
+                                 w_->skip, w_->x, n, m->hp.rms_eps, stream_);
         } else if (next_blk) {
-            write_read_wide(streams, b.ffn_write, w_->update, w_->routed,
-                            next_blk->mixer, w_->x, n, m->hp.rms_eps, stream_);
+            write_read_wide(streams, b.ffn_write, w_->update, w_->routed, next_blk->mixer, w_->x, n, m->hp.rms_eps,
+                            stream_);
         } else if (fuse_readout) {
-            write_read_wide(streams, b.ffn_write, w_->update, w_->routed,
-                            m->readout, d_last_h_, n, m->hp.rms_eps, stream_);
+            write_read_wide(streams, b.ffn_write, w_->update, w_->routed, m->readout, d_last_h_, n, m->hp.rms_eps,
+                            stream_);
         } else {
             write_wide(streams, b.ffn_write, w_->update, w_->routed, n, stream_);
         }
     }
 }
 
-void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshots,
-                           bool skip_mixer_read, const Block* next_blk, bool fuse_readout) {
+void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshots, bool skip_mixer_read,
+                           const Block* next_blk, bool fuse_readout) {
     auto* streams = &w_->streams[0][0];
     uint8_t* packed_pair = w_->q8_1 + 65536;
     auto proj_pair = [&](const QMat& mat, const float* x, float* out) {
         if (packed_iq(mat))
-            lamina::kernels::nemo_pair_dense(mat.type, mat.data, packed_pair, out, mat.n_in, mat.n_out, stream_, mat.soa);
-        else
-            qmat_linear_preq(mat, x, w_->q8_1, out, 2, stream_);
+            lamina::kernels::nemo_pair_dense(mat.type, mat.data, packed_pair, out, mat.n_in, mat.n_out, stream_,
+                                             mat.soa);
+        else qmat_linear_preq(mat, x, w_->q8_1, out, 2, stream_);
     };
     auto tc_ok = [](const QMat& mat) {
-        return (packed_iq(mat) && mat.n_in % 256 == 0) ||
-               (mat.type == GgmlType::Q8_0 && mat.n_in % 32 == 0);
+        return (packed_iq(mat) && mat.n_in % 256 == 0) || (mat.type == GgmlType::Q8_0 && mat.n_in % 32 == 0);
     };
     auto proj_tc = [&](const QMat& mat, const float* x, float* out) {
-        if (mat.rows)
-            lamina::kernels::nemo_q8_rows_tc(mat.data, w_->mid, out, mat.n_in, mat.n_out, n, stream_);
+        if (mat.rows) lamina::kernels::nemo_q8_rows_tc(mat.data, w_->mid, out, mat.n_in, mat.n_out, n, stream_);
         else if (tc_ok(mat))
             lamina::kernels::nemo_tc_dense(mat.type, mat.data, w_->mid, out, mat.n_in, mat.n_out, n, stream_, mat.soa);
-        else
-            qmat_linear(mat, x, out, n, w_->q8_1, stream_);
+        else qmat_linear(mat, x, out, n, w_->q8_1, stream_);
     };
     if (!b.is_moe && !skip_mixer_read) read_wide(streams, b.mixer, w_->x, n, m->hp.rms_eps, stream_);
     if (b.is_gdp) {
         DeltaWork* d = &w_->delta;
         if (b.q.rows && n <= lamina::kernels::kNemoQ8Rows) {
-            project_rows({{&b.k, d->k}, {&b.v, d->v}, {&b.q, d->q}, {&b.delta.gate, d->gate},
-                          {&b.delta.beta, d->beta}, {&b.delta.decay, d->decay}}, w_->x, n);
+            project_rows({{&b.k, d->k},
+                          {&b.v, d->v},
+                          {&b.q, d->q},
+                          {&b.delta.gate, d->gate},
+                          {&b.delta.beta, d->beta},
+                          {&b.delta.decay, d->decay}},
+                         w_->x, n);
         } else if (n == 2) {
             lamina::kernels::nemo_pack_pair(w_->x, packed_pair, kWidth, w_->q8_1, false, stream_);
             proj_pair(b.q, w_->x, d->q);
@@ -1941,10 +1972,8 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
             auto project = [&](const QMat& mat, float* out) {
                 // The grouped launch pays off for short IQ batches and single-row Q8_0.
                 const bool fuse = (n <= 4 && packed_iq(mat)) || (n == 1 && mat.type == GgmlType::Q8_0);
-                if (fuse && mat.soa && mat.n_in == kWidth)
-                    jobs[count++] = {mat.data, out, mat.type, mat.n_out};
-                else
-                    qmat_linear_preq(mat, w_->x, w_->q8_1, out, n, stream_);
+                if (fuse && mat.soa && mat.n_in == kWidth) jobs[count++] = {mat.data, out, mat.type, mat.n_out};
+                else qmat_linear_preq(mat, w_->x, w_->q8_1, out, n, stream_);
             };
             project(b.q, d->q);
             project(b.k, d->k);
@@ -1952,8 +1981,7 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
             project(b.delta.gate, d->gate);
             project(b.delta.beta, d->beta);
             project(b.delta.decay, d->decay);
-            if (count)
-                lamina::kernels::nemo_iq_mmvq_soa_jobs(jobs, count, w_->q8_1, kWidth, n, stream_);
+            if (count) lamina::kernels::nemo_iq_mmvq_soa_jobs(jobs, count, w_->q8_1, kWidth, n, stream_);
         } else if (n >= (b.q.rows ? rows_mma_min : mma_min_rows)) {
             lamina::kernels::nemo_tc_pack_act(w_->x, w_->mid, kWidth, n, false, stream_);
             proj_tc(b.q, w_->x, d->q);
@@ -1962,9 +1990,8 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
             proj_tc(b.delta.gate, w_->x, d->gate);
             proj_tc(b.delta.beta, w_->x, d->beta);
             proj_tc(b.delta.decay, w_->x, d->decay);
-        } else if (n % 8 == 0 && !b.q.rows && !b.q.soa && !b.k.soa && !b.v.soa &&
-                   !b.delta.gate.soa && !b.delta.beta.soa && !b.delta.decay.soa &&
-                   packed_iq(b.q) && packed_iq(b.k) && packed_iq(b.v) &&
+        } else if (n % 8 == 0 && !b.q.rows && !b.q.soa && !b.k.soa && !b.v.soa && !b.delta.gate.soa &&
+                   !b.delta.beta.soa && !b.delta.decay.soa && packed_iq(b.q) && packed_iq(b.k) && packed_iq(b.v) &&
                    packed_iq(b.delta.gate) && packed_iq(b.delta.beta) && packed_iq(b.delta.decay)) {
             lamina::kernels::nemo_pack_prompt(w_->x, w_->mid, kWidth, n, stream_);
             auto project = [&](const QMat& mat, float* out) {
@@ -1991,10 +2018,10 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
         AttentionWork* a = &w_->mqa;
         if (b.q.rows && n <= lamina::kernels::kNemoQ8Rows) {
             if (bucket > 2048)
-                project_rows({{&b.q, a->q}, {&b.k, a->k}, {&b.v, a->v}, {&b.index.k, a->tmp},
-                              {&b.index.weights, a->iw}}, w_->x, n);
-            else
-                project_rows({{&b.q, a->q}, {&b.k, a->k}, {&b.v, a->v}, {&b.index.k, a->tmp}}, w_->x, n);
+                project_rows(
+                    {{&b.q, a->q}, {&b.k, a->k}, {&b.v, a->v}, {&b.index.k, a->tmp}, {&b.index.weights, a->iw}}, w_->x,
+                    n);
+            else project_rows({{&b.q, a->q}, {&b.k, a->k}, {&b.v, a->v}, {&b.index.k, a->tmp}}, w_->x, n);
             layernorm_affine_rows(a->tmp, b.index.k_norm, b.index.k_bias, n, 128, m->hp.ln_eps, a->ik, stream_);
             if (bucket > 2048) {
                 layernorm_affine_rows(w_->x, b.index.q_norm, b.index.q_bias, n, kWidth, m->hp.ln_eps, a->tmp, stream_);
@@ -2019,16 +2046,14 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
             auto project = [&](const QMat& mat, float* out) {
                 if (mat.soa && mat.n_in == kWidth && (packed_iq(mat) || mat.type == GgmlType::Q8_0))
                     jobs[count++] = {mat.data, out, mat.type, mat.n_out};
-                else
-                    qmat_linear_preq(mat, w_->x, w_->q8_1, out, n, stream_);
+                else qmat_linear_preq(mat, w_->x, w_->q8_1, out, n, stream_);
             };
             project(b.q, a->q);
             project(b.k, a->k);
             project(b.v, a->v);
             project(b.index.k, a->tmp);
             if (bucket > 2048) project(b.index.weights, a->iw);
-            if (count)
-                lamina::kernels::nemo_iq_mmvq_soa_jobs(jobs, count, w_->q8_1, kWidth, n, stream_);
+            if (count) lamina::kernels::nemo_iq_mmvq_soa_jobs(jobs, count, w_->q8_1, kWidth, n, stream_);
             layernorm_affine_rows(a->tmp, b.index.k_norm, b.index.k_bias, n, 128, m->hp.ln_eps, a->ik, stream_);
             if (bucket > 2048) {
                 // The index query projects a normalized input and reuses the activation scratch.
@@ -2059,8 +2084,8 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
                 qmat_linear(b.index.weights, w_->x, a->iw, n, w_->q8_1, stream_);
             }
         }
-        attention(w_->pos, max_ctx, bucket, a->q, a->k, a->v, a->iq, a->ik, a->iw,
-                  kv_[b.kv_idx], attn_scratch_, a->y, stream_, n, fp8_kv, w_);
+        attention(w_->pos, max_ctx, bucket, a->q, a->k, a->v, a->iq, a->ik, a->iw, kv_[b.kv_idx], attn_scratch_, a->y,
+                  stream_, n, fp8_kv, w_);
         qmat_linear(b.o, a->y, w_->update, n, w_->q8_1, stream_);
     }
     // Both dense and shared FFNs consume the post-mixer wide residual: fuse write_wide + read_wide!
@@ -2068,51 +2093,51 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
         const int width = b.is_moe ? kExpertHidden : 12288;
         write_read_wide(streams, b.mixer_write, w_->update, nullptr, b.ffn, w_->x, n, m->hp.rms_eps, stream_);
         qmat_linear(b.w1, w_->x, w_->hidden, n, w_->q8_1, stream_);
-        const bool q_w2 = (b.w2.type != lamina::GgmlType::F32 &&
-                           b.w2.type != lamina::GgmlType::BF16 &&
+        const bool q_w2 = (b.w2.type != lamina::GgmlType::F32 && b.w2.type != lamina::GgmlType::BF16 &&
                            b.w2.type != lamina::GgmlType::F16);
         if (b.w2.rows && n <= lamina::kernels::kNemoQ8Rows) {
             project_rows({{&b.w2, w_->update}}, w_->hidden, n, true);
         } else if (n == 2 && packed_iq(b.w2) && (width <= 4096 || b.w2.type == GgmlType::IQ3_S)) {
             lamina::kernels::nemo_pack_pair(w_->hidden, packed_pair, width, nullptr, true, stream_);
-            lamina::kernels::nemo_pair_dense(b.w2.type, b.w2.data, packed_pair, w_->update, width, kWidth, stream_, b.w2.soa);
+            lamina::kernels::nemo_pair_dense(b.w2.type, b.w2.data, packed_pair, w_->update, width, kWidth, stream_,
+                                             b.w2.soa);
         } else if (n <= 8 && q_w2 && !b.w2.rows) {
             lamina::kernels::nemo_clamped_relu2_q8_1(w_->hidden, int64_t(width) * n, w_->q8_1, stream_);
             qmat_linear_preq(b.w2, w_->hidden, w_->q8_1, w_->update, n, stream_);
         } else if (n >= (b.w2.rows ? rows_mma_min : mma_min_rows) && tc_ok(b.w2)) {
             lamina::kernels::nemo_tc_pack_act(w_->hidden, w_->mid, width, n, true, stream_);
-            if (b.w2.rows)
-                lamina::kernels::nemo_q8_rows_tc(b.w2.data, w_->mid, w_->update, width, kWidth, n, stream_);
+            if (b.w2.rows) lamina::kernels::nemo_q8_rows_tc(b.w2.data, w_->mid, w_->update, width, kWidth, n, stream_);
             else
-                lamina::kernels::nemo_tc_dense(b.w2.type, b.w2.data, w_->mid, w_->update, width, kWidth, n, stream_, b.w2.soa);
+                lamina::kernels::nemo_tc_dense(b.w2.type, b.w2.data, w_->mid, w_->update, width, kWidth, n, stream_,
+                                               b.w2.soa);
         } else {
             clamped_relu2(w_->hidden, width * n, stream_);
             qmat_linear(b.w2, w_->hidden, w_->update, n, w_->q8_1, stream_);
         }
         if (!b.is_moe) {
             if (next_blk && next_blk->is_moe) {
-                write_read_wide_pair(streams, b.ffn_write, w_->update, nullptr,
-                                     next_blk->shortcut, next_blk->mixer, w_->skip, w_->x, n, m->hp.rms_eps, stream_);
+                write_read_wide_pair(streams, b.ffn_write, w_->update, nullptr, next_blk->shortcut, next_blk->mixer,
+                                     w_->skip, w_->x, n, m->hp.rms_eps, stream_);
             } else if (next_blk) {
-                write_read_wide(streams, b.ffn_write, w_->update, nullptr,
-                                next_blk->mixer, w_->x, n, m->hp.rms_eps, stream_);
+                write_read_wide(streams, b.ffn_write, w_->update, nullptr, next_blk->mixer, w_->x, n, m->hp.rms_eps,
+                                stream_);
             } else if (fuse_readout) {
-                write_read_wide(streams, b.ffn_write, w_->update, nullptr,
-                                m->readout, d_last_h_, n, m->hp.rms_eps, stream_);
+                write_read_wide(streams, b.ffn_write, w_->update, nullptr, m->readout, d_last_h_, n, m->hp.rms_eps,
+                                stream_);
             } else {
                 write_wide(streams, b.ffn_write, w_->update, nullptr, n, stream_);
             }
         }
     } else {
         if (next_blk && next_blk->is_moe) {
-            write_read_wide_pair(streams, b.mixer_write, w_->update, nullptr,
-                                 next_blk->shortcut, next_blk->mixer, w_->skip, w_->x, n, m->hp.rms_eps, stream_);
+            write_read_wide_pair(streams, b.mixer_write, w_->update, nullptr, next_blk->shortcut, next_blk->mixer,
+                                 w_->skip, w_->x, n, m->hp.rms_eps, stream_);
         } else if (next_blk) {
-            write_read_wide(streams, b.mixer_write, w_->update, nullptr,
-                            next_blk->mixer, w_->x, n, m->hp.rms_eps, stream_);
+            write_read_wide(streams, b.mixer_write, w_->update, nullptr, next_blk->mixer, w_->x, n, m->hp.rms_eps,
+                            stream_);
         } else if (fuse_readout) {
-            write_read_wide(streams, b.mixer_write, w_->update, nullptr,
-                            m->readout, d_last_h_, n, m->hp.rms_eps, stream_);
+            write_read_wide(streams, b.mixer_write, w_->update, nullptr, m->readout, d_last_h_, n, m->hp.rms_eps,
+                            stream_);
         } else {
             write_wide(streams, b.mixer_write, w_->update, nullptr, n, stream_);
         }
@@ -2141,8 +2166,7 @@ void NemoEngine::forward(const int32_t* tokens, int n, int n_logits, bool save_s
 
     // Readout hidden states for all n rows (already fused into block 39 for n > kMaxVerify).
     if (prof_.on) prof_.mark("head", stream_);
-    if (n <= kMaxVerify)
-        read_wide(&w_->streams[0][0], m->readout, d_last_h_, n, m->hp.rms_eps, stream_);
+    if (n <= kMaxVerify) read_wide(&w_->streams[0][0], m->readout, d_last_h_, n, m->hp.rms_eps, stream_);
     if (n_logits > 0) {
         const int first = n - n_logits;
         qmat_linear(m->head, d_last_h_ + size_t(first) * kWidth, d_logits_, n_logits, w_->q8_1, stream_);
@@ -2155,12 +2179,13 @@ int32_t NemoEngine::sample(const lamina::kernels::SamplerParams& sp, int row, co
     const int hlen = sp.penalty_last_n > 0 ? std::min<int>(256, std::min<int>(sp.penalty_last_n, int(hist.size()))) : 0;
     const bool plain_greedy = (sp.greedy || sp.temperature <= 0.f) && hlen == 0;
     if (plain_greedy && argmax_scratch_) {
-        lamina::kernels::argmax_rows(d_logits_ + size_t(row) * m->hp.n_vocab, 1, m->hp.n_vocab,
-                                     argmax_scratch_, d_pick_, stream_);
+        lamina::kernels::argmax_rows(d_logits_ + size_t(row) * m->hp.n_vocab, 1, m->hp.n_vocab, argmax_scratch_,
+                                     d_pick_, stream_);
     } else {
         if (hlen > 0) {
             ck(cudaMemcpyAsync(d_hist_, hist.data() + (hist.size() - hlen), size_t(hlen) * sizeof(int),
-                               cudaMemcpyHostToDevice, stream_), "hist h2d");
+                               cudaMemcpyHostToDevice, stream_),
+               "hist h2d");
         }
         lamina::kernels::sample_tokens(d_logits_ + size_t(row) * m->hp.n_vocab, 1, m->hp.n_vocab,
                                        hlen > 0 ? d_hist_ : nullptr, hlen, sp, d_pick_, stream_, sampler_scratch_);
@@ -2181,20 +2206,23 @@ void NemoEngine::mtp_prefill_cache(const int32_t* tokens, const float* d_h_rows,
         int h_pos[kPromptChunk];
         for (int i = 0; i < cur; ++i) h_pos[i] = start_pos + off + i;
         ck(cudaMemcpyAsync(w_->pos, h_pos, size_t(cur) * sizeof(int), cudaMemcpyHostToDevice, stream_), "mtp pos");
-        ck(cudaMemcpyAsync(d_tokens_, tokens + off, size_t(cur) * sizeof(int), cudaMemcpyHostToDevice, stream_), "mtp tok");
+        ck(cudaMemcpyAsync(d_tokens_, tokens + off, size_t(cur) * sizeof(int), cudaMemcpyHostToDevice, stream_),
+           "mtp tok");
         embed_tokens(d_tokens_, d_emb_buf_, cur, stream_);
-        mtp_pair_norm(d_emb_buf_, d_h_rows + size_t(off) * kWidth, mtp.enorm, mtp.hnorm, w_->hidden, cur, m->hp.rms_eps, stream_);
+        mtp_pair_norm(d_emb_buf_, d_h_rows + size_t(off) * kWidth, mtp.enorm, mtp.hnorm, w_->hidden, cur, m->hp.rms_eps,
+                      stream_);
         qmat_linear(mtp.eh_proj, w_->hidden, w_->update, cur, w_->q8_1, stream_);
         rms_norm_rows(w_->update, b.mixer.norm, cur, kWidth, m->hp.rms_eps, w_->routed, stream_);
         auto mtp_tc_ok = [](const QMat& mat) {
-            return (packed_iq(mat) && mat.n_in % 256 == 0) ||
-                   (mat.type == GgmlType::Q8_0 && mat.n_in % 32 == 0);
+            return (packed_iq(mat) && mat.n_in % 256 == 0) || (mat.type == GgmlType::Q8_0 && mat.n_in % 32 == 0);
         };
         if (cur >= mma_min_rows && (mtp_tc_ok(b.k) || mtp_tc_ok(b.v) || mtp_tc_ok(b.index.k))) {
             lamina::kernels::nemo_tc_pack_act(w_->routed, w_->mid, kWidth, cur, false, stream_);
             auto run_p = [&](const QMat& mat, float* out) {
                 if (mat.rows) lamina::kernels::nemo_q8_rows_tc(mat.data, w_->mid, out, kWidth, mat.n_out, cur, stream_);
-                else if (mtp_tc_ok(mat)) lamina::kernels::nemo_tc_dense(mat.type, mat.data, w_->mid, out, kWidth, mat.n_out, cur, stream_, mat.soa);
+                else if (mtp_tc_ok(mat))
+                    lamina::kernels::nemo_tc_dense(mat.type, mat.data, w_->mid, out, kWidth, mat.n_out, cur, stream_,
+                                                   mat.soa);
                 else qmat_linear(mat, w_->routed, out, cur, w_->q8_1, stream_);
             };
             run_p(b.k, a.k);
@@ -2210,8 +2238,7 @@ void NemoEngine::mtp_prefill_cache(const int32_t* tokens, const float* d_h_rows,
     }
 }
 
-int32_t NemoEngine::mtp_draft_one(int32_t token, const float* d_h_in, int mtp_pos, float* d_h_out,
-                                  float* out_margin) {
+int32_t NemoEngine::mtp_draft_one(int32_t token, const float* d_h_in, int mtp_pos, float* d_h_out, float* out_margin) {
     const MtpWeights& mtp = m->mtp;
     const Block& b = mtp.block;
     AttentionWork& a = w_->mqa;
@@ -2224,12 +2251,13 @@ int32_t NemoEngine::mtp_draft_one(int32_t token, const float* d_h_in, int mtp_po
     // Dispatch the MTP experts from the pre-attention shortcut too.
     rms_norm_rows(w_->update, b.shortcut.norm, 1, kWidth, m->hp.rms_eps, w_->skip, stream_);
     qmat_linear(b.router, w_->skip, w_->scores, 1, w_->q8_1, stream_);
-    route_topk(w_->scores, b.bias, w_->ids, w_->routing, 1,
-               m->hp.expert_weights_scale, m->hp.expert_weights_norm, m->hp.router_bias_on_logits, stream_);
+    route_topk(w_->scores, b.bias, w_->ids, w_->routing, 1, m->hp.expert_weights_scale, m->hp.expert_weights_norm,
+               m->hp.router_bias_on_logits, stream_);
     qmat_linear(b.down, w_->skip, w_->latent, 1, w_->q8_1, stream_);
     ck(cudaMemcpyAsync(h_ids_, w_->ids, size_t(kTopK) * sizeof(int), cudaMemcpyDeviceToHost, stream_), "mtp ids");
     if (mtp.experts_host)
-        ck(cudaMemcpyAsync(h_latent_, w_->latent, kExpertLatent * sizeof(float), cudaMemcpyDeviceToHost, stream_), "mtp lat");
+        ck(cudaMemcpyAsync(h_latent_, w_->latent, kExpertLatent * sizeof(float), cudaMemcpyDeviceToHost, stream_),
+           "mtp lat");
     ck(cudaEventRecord(route_ready_, stream_), "mtp record route");
 
     int bkt = 2048;
@@ -2240,8 +2268,7 @@ int32_t NemoEngine::mtp_draft_one(int32_t token, const float* d_h_in, int mtp_po
         if (bucket > 2048)
             project_rows({{&b.q, a.q}, {&b.k, a.k}, {&b.v, a.v}, {&b.index.k, a.tmp}, {&b.index.weights, a.iw}},
                          w_->routed, 1);
-        else
-            project_rows({{&b.q, a.q}, {&b.k, a.k}, {&b.v, a.v}, {&b.index.k, a.tmp}}, w_->routed, 1);
+        else project_rows({{&b.q, a.q}, {&b.k, a.k}, {&b.v, a.v}, {&b.index.k, a.tmp}}, w_->routed, 1);
     } else {
         lamina::kernels::native_quantize_q8_1(w_->routed, w_->q8_1, kWidth, 1, stream_);
         qmat_linear_preq(b.q, w_->routed, w_->q8_1, a.q, 1, stream_);
@@ -2255,7 +2282,8 @@ int32_t NemoEngine::mtp_draft_one(int32_t token, const float* d_h_in, int mtp_po
         layernorm_affine_rows(w_->routed, b.index.q_norm, b.index.q_bias, 1, kWidth, m->hp.ln_eps, a.tmp, stream_);
         qmat_linear(b.index.q, a.tmp, a.iq, 1, w_->q8_1, stream_);
     }
-    attention(w_->pos, max_ctx, bucket, a.q, a.k, a.v, a.iq, a.ik, a.iw, mtp_kv_, attn_scratch_, a.y, stream_, 1, fp8_kv);
+    attention(w_->pos, max_ctx, bucket, a.q, a.k, a.v, a.iq, a.ik, a.iw, mtp_kv_, attn_scratch_, a.y, stream_, 1,
+              fp8_kv);
 
     qmat_linear(b.o, a.y, w_->skip, 1, w_->q8_1, stream_);
     add_inplace(w_->skip, w_->update, kWidth, stream_);
@@ -2265,7 +2293,8 @@ int32_t NemoEngine::mtp_draft_one(int32_t token, const float* d_h_in, int mtp_po
     qmat_linear(b.w1, w_->x, w_->hidden, 1, w_->q8_1, stream_);
     if (b.w2.rows) {
         project_rows({{&b.w2, w_->update}}, w_->hidden, 1, true);
-    } else if (b.w2.type != lamina::GgmlType::F32 && b.w2.type != lamina::GgmlType::BF16 && b.w2.type != lamina::GgmlType::F16) {
+    } else if (b.w2.type != lamina::GgmlType::F32 && b.w2.type != lamina::GgmlType::BF16 &&
+               b.w2.type != lamina::GgmlType::F16) {
         lamina::kernels::nemo_clamped_relu2_q8_1(w_->hidden, kExpertHidden, w_->q8_1, stream_);
         qmat_linear_preq(b.w2, w_->hidden, w_->q8_1, w_->update, 1, stream_);
     } else {
@@ -2290,7 +2319,8 @@ int32_t NemoEngine::mtp_draft_one(int32_t token, const float* d_h_in, int mtp_po
         lamina::kernels::SamplerParams greedy{};
         greedy.greedy = true;
         greedy.temperature = 0.f;
-        lamina::kernels::sample_tokens(d_logits_, 1, m->hp.n_vocab, nullptr, 0, greedy, d_pick_, stream_, sampler_scratch_);
+        lamina::kernels::sample_tokens(d_logits_, 1, m->hp.n_vocab, nullptr, 0, greedy, d_pick_, stream_,
+                                       sampler_scratch_);
     }
     int32_t tok = 0;
     float margin = 0.0f;
@@ -2304,11 +2334,13 @@ int32_t NemoEngine::mtp_draft_one(int32_t token, const float* d_h_in, int mtp_po
 
 void NemoEngine::commit_prefix(int kept, int total_rows) {
     if (kept < total_rows) {
-        ck(cudaMemcpyAsync(state_, snapshots_ + (kept - 1), sizeof(Recurrent), cudaMemcpyDeviceToDevice, stream_), "commit state");
+        ck(cudaMemcpyAsync(state_, snapshots_ + (kept - 1), sizeof(Recurrent), cudaMemcpyDeviceToDevice, stream_),
+           "commit state");
         pos -= (total_rows - kept);
     }
     ck(cudaMemcpyAsync(d_mtp_h_, d_last_h_ + size_t(kept - 1) * kWidth, size_t(kWidth) * sizeof(float),
-                       cudaMemcpyDeviceToDevice, stream_), "commit mtp_h");
+                       cudaMemcpyDeviceToDevice, stream_),
+       "commit mtp_h");
 }
 
 int NemoEngine::verify_drafts(int32_t anchor, const std::vector<int32_t>& drafts_in,
@@ -2331,7 +2363,8 @@ int NemoEngine::verify_drafts(int32_t anchor, const std::vector<int32_t>& drafts
     if (plain_greedy && argmax_scratch_) {
         int32_t picks[kMaxVerify];
         lamina::kernels::argmax_rows(d_logits_, n, m->hp.n_vocab, argmax_scratch_, d_pick_, stream_);
-        ck(cudaMemcpyAsync(picks, d_pick_, size_t(n) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_), "verify picks d2h");
+        ck(cudaMemcpyAsync(picks, d_pick_, size_t(n) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_),
+           "verify picks d2h");
         ck(cudaStreamSynchronize(stream_), "verify picks sync");
         for (int i = 0; i < n; ++i) {
             const int32_t picked = picks[i];
@@ -2368,13 +2401,12 @@ int NemoEngine::verify_drafts(int32_t anchor, const std::vector<int32_t>& drafts
 
 void NemoEngine::read_logits(std::vector<float>& out, int row) {
     out.resize(m->hp.n_vocab);
-    ck(cudaMemcpyAsync(out.data(), d_logits_ + size_t(row) * m->hp.n_vocab,
-                       size_t(m->hp.n_vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream_), "read logits");
+    ck(cudaMemcpyAsync(out.data(), d_logits_ + size_t(row) * m->hp.n_vocab, size_t(m->hp.n_vocab) * sizeof(float),
+                       cudaMemcpyDeviceToHost, stream_),
+       "read logits");
     ck(cudaStreamSynchronize(stream_), "read logits sync");
 }
 
-void NemoEngine::sync_stream() {
-    ck(cudaStreamSynchronize(stream_), "sync_stream");
-}
+void NemoEngine::sync_stream() { ck(cudaStreamSynchronize(stream_), "sync_stream"); }
 
 }   // namespace lamina::nemochonk

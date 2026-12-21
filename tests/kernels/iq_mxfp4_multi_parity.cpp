@@ -90,8 +90,8 @@ int run_case(int n_in, int n_out, cudaStream_t s) {
                             fr = r;
                             break;
                         }
-                std::printf("%d x %d ncols %d: not bitwise equal (col %d row %d: %.9g vs %.9g)\n", n_in, n_out, nc,
-                            fc, fr, yn[(size_t) fc * n_out + fr], y1[(size_t) fc * n_out + fr]);
+                std::printf("%d x %d ncols %d: not bitwise equal (col %d row %d: %.9g vs %.9g)\n", n_in, n_out, nc, fc,
+                            fr, yn[(size_t) fc * n_out + fr], y1[(size_t) fc * n_out + fr]);
                 ++bad;
             }
         }
@@ -131,14 +131,14 @@ int run_case(int n_in, int n_out, cudaStream_t s) {
     cudaFree(dx);
     return (bad || !(rel < 2e-2)) ? 1 : 0;
 }
-}  // namespace
+}   // namespace
 
 int main() {
     cudaStream_t s;
     if (!ck(cudaStreamCreate(&s), "stream")) return 1;
     int failures = 0;
-    failures += run_case(768, 4096, s);    // up projection
-    failures += run_case(4096, 768, s);    // down projection
+    failures += run_case(768, 4096, s);   // up projection
+    failures += run_case(4096, 768, s);   // down projection
     if (!ck(cudaStreamDestroy(s), "destroy")) return 1;
     std::printf("iq_mxfp4_multi_parity: %d failures\n", failures);
     return failures ? 1 : 0;

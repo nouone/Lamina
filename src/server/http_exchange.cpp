@@ -165,8 +165,8 @@ Failure current_failure() {
 
 // ============================================================================================ one request
 Exchange::Exchange(Service* svc, HttpServer& server, const httplib::Request& req, httplib::Response& res)
-    : svc(svc), server(server), req(req), res(res),
-      ticket(svc != nullptr ? svc->turn_tickets.fetch_add(1) : 0), queued_at(mono()) {
+    : svc(svc), server(server), req(req), res(res), ticket(svc != nullptr ? svc->turn_tickets.fetch_add(1) : 0),
+      queued_at(mono()) {
     path = req.path;
     while (!path.empty() && path.back() == '/') path.pop_back();
 }
@@ -183,9 +183,7 @@ void Exchange::bind_model(std::shared_ptr<Service> target, std::shared_ptr<Model
     bind_model(*model, std::move(held));
 }
 
-const ServiceOptions& Exchange::opts() const {
-    return svc != nullptr ? svc->opt : server.site();
-}
+const ServiceOptions& Exchange::opts() const { return svc != nullptr ? svc->opt : server.site(); }
 
 Exchange::~Exchange() {
     try {
@@ -210,8 +208,8 @@ void Exchange::cors() {
     std::string allow;
     if (std::find(opts().cors_origins.begin(), opts().cors_origins.end(), "*") != opts().cors_origins.end()) {
         allow = "*";
-    } else if (!origin.empty() && std::find(opts().cors_origins.begin(), opts().cors_origins.end(), origin) !=
-                                      opts().cors_origins.end()) {
+    } else if (!origin.empty() &&
+               std::find(opts().cors_origins.begin(), opts().cors_origins.end(), origin) != opts().cors_origins.end()) {
         allow = origin;
         res.set_header("Vary", "Origin");
     } else {
@@ -259,8 +257,8 @@ bool Exchange::foreign_origin() {
     if (origin.empty()) return false;
     const size_t sep = origin.find("://");
     const std::string rest = sep == std::string::npos ? origin : origin.substr(sep + 3);
-    return rest != header("Host") && std::find(opts().trusted_origins.begin(), opts().trusted_origins.end(),
-                                               origin) == opts().trusted_origins.end();
+    return rest != header("Host") && std::find(opts().trusted_origins.begin(), opts().trusted_origins.end(), origin) ==
+                                         opts().trusted_origins.end();
 }
 
 bool Exchange::foreign_page(bool json_body) {

@@ -1,6 +1,6 @@
 // src/nemochonk/nemo_kernels.cu - CUDA kernels for NemoChonk Nano (GGUF layout).
-#include "nemo_types.hpp"
 #include "lamina/kernels/q8_1_finite.hpp"
+#include "nemo_types.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -12,8 +12,7 @@ namespace lamina::nemochonk {
 namespace {
 
 void check_cuda(cudaError_t e, const char* where) {
-    if (e != cudaSuccess)
-        throw std::runtime_error(std::string("nemochonk ") + where + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) throw std::runtime_error(std::string("nemochonk ") + where + ": " + cudaGetErrorString(e));
 }
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
@@ -37,8 +36,8 @@ __global__ void copy_to_streams_kernel(const float* emb_rows, Work* w) {
 // Both MoE branches start at the same residual. Schedule their independent
 // reductions in a single grid, using 128-bit float4 loads/stores.
 template <bool Pair>
-__global__ void read_wide_kernel(const float* __restrict__ streams, Read first, Read second,
-                                 float* __restrict__ x, float* __restrict__ z, float eps) {
+__global__ void read_wide_kernel(const float* __restrict__ streams, Read first, Read second, float* __restrict__ x,
+                                 float* __restrict__ z, float eps) {
     const bool other = Pair && blockIdx.y;
     const Read read = other ? second : first;
     float* out = other ? z : x;
@@ -77,8 +76,8 @@ __global__ void read_wide_kernel(const float* __restrict__ streams, Read first, 
     }
 }
 
-__global__ void write_wide_kernel(float* __restrict__ streams, Write write,
-                                  const float* __restrict__ y, const float* __restrict__ extra) {
+__global__ void write_wide_kernel(float* __restrict__ streams, Write write, const float* __restrict__ y,
+                                  const float* __restrict__ extra) {
     const int row = blockIdx.y;
     const int i = blockIdx.x * 256 + threadIdx.x;
     float4* s0 = reinterpret_cast<float4*>(streams + size_t(row) * 3 * kWidth);
@@ -87,7 +86,10 @@ __global__ void write_wide_kernel(float* __restrict__ streams, Write write,
     float4 x = reinterpret_cast<const float4*>(y + size_t(row) * kWidth)[i];
     if (extra) {
         const float4 e = reinterpret_cast<const float4*>(extra + size_t(row) * kWidth)[i];
-        x.x += e.x; x.y += e.y; x.z += e.z; x.w += e.w;
+        x.x += e.x;
+        x.y += e.y;
+        x.z += e.z;
+        x.w += e.w;
     }
     const float4 v0 = s0[i], v1 = s1[i], v2 = s2[i];
     const float* m = write.mix;
@@ -95,26 +97,22 @@ __global__ void write_wide_kernel(float* __restrict__ streams, Write write,
     const float m00 = m[0], m01 = m[1], m02 = m[2];
     const float m10 = m[3], m11 = m[4], m12 = m[5];
     const float m20 = m[6], m21 = m[7], m22 = m[8];
-    s0[i] = make_float4(m00 * v0.x + m01 * v1.x + m02 * v2.x + w0 * x.x,
-                        m00 * v0.y + m01 * v1.y + m02 * v2.y + w0 * x.y,
-                        m00 * v0.z + m01 * v1.z + m02 * v2.z + w0 * x.z,
-                        m00 * v0.w + m01 * v1.w + m02 * v2.w + w0 * x.w);
-    s1[i] = make_float4(m10 * v0.x + m11 * v1.x + m12 * v2.x + w1 * x.x,
-                        m10 * v0.y + m11 * v1.y + m12 * v2.y + w1 * x.y,
-                        m10 * v0.z + m11 * v1.z + m12 * v2.z + w1 * x.z,
-                        m10 * v0.w + m11 * v1.w + m12 * v2.w + w1 * x.w);
-    s2[i] = make_float4(m20 * v0.x + m21 * v1.x + m22 * v2.x + w2 * x.x,
-                        m20 * v0.y + m21 * v1.y + m22 * v2.y + w2 * x.y,
-                        m20 * v0.z + m21 * v1.z + m22 * v2.z + w2 * x.z,
-                        m20 * v0.w + m21 * v1.w + m22 * v2.w + w2 * x.w);
+    s0[i] =
+        make_float4(m00 * v0.x + m01 * v1.x + m02 * v2.x + w0 * x.x, m00 * v0.y + m01 * v1.y + m02 * v2.y + w0 * x.y,
+                    m00 * v0.z + m01 * v1.z + m02 * v2.z + w0 * x.z, m00 * v0.w + m01 * v1.w + m02 * v2.w + w0 * x.w);
+    s1[i] =
+        make_float4(m10 * v0.x + m11 * v1.x + m12 * v2.x + w1 * x.x, m10 * v0.y + m11 * v1.y + m12 * v2.y + w1 * x.y,
+                    m10 * v0.z + m11 * v1.z + m12 * v2.z + w1 * x.z, m10 * v0.w + m11 * v1.w + m12 * v2.w + w1 * x.w);
+    s2[i] =
+        make_float4(m20 * v0.x + m21 * v1.x + m22 * v2.x + w2 * x.x, m20 * v0.y + m21 * v1.y + m22 * v2.y + w2 * x.y,
+                    m20 * v0.z + m21 * v1.z + m22 * v2.z + w2 * x.z, m20 * v0.w + m21 * v1.w + m22 * v2.w + w2 * x.w);
 }
 
 // Fused write_wide + read_wide (or read_wide_pair): eliminates the 36 KB/tok DRAM re-read of streams!
 template <bool Pair>
-__global__ void write_read_wide_kernel(float* __restrict__ streams, Write write,
-                                       const float* __restrict__ y, const float* __restrict__ extra,
-                                       Read r1, Read r2, float* __restrict__ out1, float* __restrict__ out2,
-                                       float eps) {
+__global__ void write_read_wide_kernel(float* __restrict__ streams, Write write, const float* __restrict__ y,
+                                       const float* __restrict__ extra, Read r1, Read r2, float* __restrict__ out1,
+                                       float* __restrict__ out2, float eps) {
     __shared__ float sums1[8];
     __shared__ float sums2[Pair ? 8 : 1];
     const int row = blockIdx.x;
@@ -147,34 +145,32 @@ __global__ void write_read_wide_kernel(float* __restrict__ streams, Write write,
         float4 x = yp[j];
         if (ep) {
             const float4 e = ep[j];
-            x.x += e.x; x.y += e.y; x.z += e.z; x.w += e.w;
+            x.x += e.x;
+            x.y += e.y;
+            x.z += e.z;
+            x.w += e.w;
         }
         const float4 v0 = s0[j], v1 = s1[j], v2 = s2[j];
-        const float4 ns0 = make_float4(m00 * v0.x + m01 * v1.x + m02 * v2.x + w0 * x.x,
-                                       m00 * v0.y + m01 * v1.y + m02 * v2.y + w0 * x.y,
-                                       m00 * v0.z + m01 * v1.z + m02 * v2.z + w0 * x.z,
-                                       m00 * v0.w + m01 * v1.w + m02 * v2.w + w0 * x.w);
-        const float4 ns1 = make_float4(m10 * v0.x + m11 * v1.x + m12 * v2.x + w1 * x.x,
-                                       m10 * v0.y + m11 * v1.y + m12 * v2.y + w1 * x.y,
-                                       m10 * v0.z + m11 * v1.z + m12 * v2.z + w1 * x.z,
-                                       m10 * v0.w + m11 * v1.w + m12 * v2.w + w1 * x.w);
-        const float4 ns2 = make_float4(m20 * v0.x + m21 * v1.x + m22 * v2.x + w2 * x.x,
-                                       m20 * v0.y + m21 * v1.y + m22 * v2.y + w2 * x.y,
-                                       m20 * v0.z + m21 * v1.z + m22 * v2.z + w2 * x.z,
-                                       m20 * v0.w + m21 * v1.w + m22 * v2.w + w2 * x.w);
-        s0[j] = ns0; s1[j] = ns1; s2[j] = ns2;
+        const float4 ns0 = make_float4(
+            m00 * v0.x + m01 * v1.x + m02 * v2.x + w0 * x.x, m00 * v0.y + m01 * v1.y + m02 * v2.y + w0 * x.y,
+            m00 * v0.z + m01 * v1.z + m02 * v2.z + w0 * x.z, m00 * v0.w + m01 * v1.w + m02 * v2.w + w0 * x.w);
+        const float4 ns1 = make_float4(
+            m10 * v0.x + m11 * v1.x + m12 * v2.x + w1 * x.x, m10 * v0.y + m11 * v1.y + m12 * v2.y + w1 * x.y,
+            m10 * v0.z + m11 * v1.z + m12 * v2.z + w1 * x.z, m10 * v0.w + m11 * v1.w + m12 * v2.w + w1 * x.w);
+        const float4 ns2 = make_float4(
+            m20 * v0.x + m21 * v1.x + m22 * v2.x + w2 * x.x, m20 * v0.y + m21 * v1.y + m22 * v2.y + w2 * x.y,
+            m20 * v0.z + m21 * v1.z + m22 * v2.z + w2 * x.z, m20 * v0.w + m21 * v1.w + m22 * v2.w + w2 * x.w);
+        s0[j] = ns0;
+        s1[j] = ns1;
+        s2[j] = ns2;
 
-        const float4 q1 = make_float4(a1 * ns0.x + b1 * ns1.x + c1 * ns2.x,
-                                      a1 * ns0.y + b1 * ns1.y + c1 * ns2.y,
-                                      a1 * ns0.z + b1 * ns1.z + c1 * ns2.z,
-                                      a1 * ns0.w + b1 * ns1.w + c1 * ns2.w);
+        const float4 q1 = make_float4(a1 * ns0.x + b1 * ns1.x + c1 * ns2.x, a1 * ns0.y + b1 * ns1.y + c1 * ns2.y,
+                                      a1 * ns0.z + b1 * ns1.z + c1 * ns2.z, a1 * ns0.w + b1 * ns1.w + c1 * ns2.w);
         val1[i] = q1;
         ss1 += q1.x * q1.x + q1.y * q1.y + q1.z * q1.z + q1.w * q1.w;
         if constexpr (Pair) {
-            const float4 q2 = make_float4(a2 * ns0.x + b2 * ns1.x + c2 * ns2.x,
-                                          a2 * ns0.y + b2 * ns1.y + c2 * ns2.y,
-                                          a2 * ns0.z + b2 * ns1.z + c2 * ns2.z,
-                                          a2 * ns0.w + b2 * ns1.w + c2 * ns2.w);
+            const float4 q2 = make_float4(a2 * ns0.x + b2 * ns1.x + c2 * ns2.x, a2 * ns0.y + b2 * ns1.y + c2 * ns2.y,
+                                          a2 * ns0.z + b2 * ns1.z + c2 * ns2.z, a2 * ns0.w + b2 * ns1.w + c2 * ns2.w);
             val2[i] = q2;
             ss2 += q2.x * q2.x + q2.y * q2.y + q2.z * q2.z + q2.w * q2.w;
         }
@@ -222,8 +218,7 @@ __device__ void convolve(int head, int lane, float* input, float (*hist)[N], con
     for (int j = 0; j < D / 32; ++j) input[head * D + lane + j * 32] = x[j] * norm;
 }
 
-template <int N, int D>
-__device__ void save_history(int head, int lane, const float (&src)[3][N], float (&dst)[3][N]) {
+template <int N, int D> __device__ void save_history(int head, int lane, const float (&src)[3][N], float (&dst)[3][N]) {
 #pragma unroll
     for (int j = 0; j < D; j += 32) {
         const int i = head * D + lane + j;
@@ -242,8 +237,7 @@ struct History {
 };
 static_assert(sizeof(History) * ((kPromptChunk + stripe - 1) / stripe) <= sizeof(Work::partial));
 
-template<int N>
-__device__ void copy_start(int i, const float* x, const float (&state)[3][N], float (&dst)[3][N]) {
+template <int N> __device__ void copy_start(int i, const float* x, const float (&state)[3][N], float (&dst)[3][N]) {
     const int start = blockIdx.y * stripe;
 #pragma unroll
     for (int t = 0; t < 3; ++t) dst[t][i] = start ? x[(start - 3 + t) * N + i] : state[t][i];
@@ -258,9 +252,8 @@ __global__ void history_kernel(const DeltaWork* w, const DeltaState* state, Hist
 }
 
 template <int N, int Cells>
-__device__ __forceinline__ void store_conv_history(int head, int lane, float (&dst)[3][N],
-                                                   const float (&h0)[Cells], const float (&h1)[Cells],
-                                                   const float (&h2)[Cells]) {
+__device__ __forceinline__ void store_conv_history(int head, int lane, float (&dst)[3][N], const float (&h0)[Cells],
+                                                   const float (&h1)[Cells], const float (&h2)[Cells]) {
 #pragma unroll
     for (int j = 0; j < Cells; ++j) {
         const int i = head * Cells * 32 + lane + j * 32;
@@ -270,9 +263,9 @@ __device__ __forceinline__ void store_conv_history(int head, int lane, float (&d
     }
 }
 
-template<bool Striped, bool RegisterHistory = Striped, int Warps = 4>
-__global__ void conv_kernel(DeltaWeights d, DeltaWork* w, DeltaState* state, int n, float decay_min,
-                            Verification save, History* histories) {
+template <bool Striped, bool RegisterHistory = Striped, int Warps = 4>
+__global__ void conv_kernel(DeltaWeights d, DeltaWork* w, DeltaState* state, int n, float decay_min, Verification save,
+                            History* histories) {
     const int head = blockIdx.x * Warps + threadIdx.x / 32;
     const int lane = threadIdx.x & 31;
     const int first = blockIdx.y * stripe;
@@ -427,8 +420,8 @@ __global__ void conv_kernel(DeltaWeights d, DeltaWork* w, DeltaState* state, int
 // GGUF stores k, v, beta in update-major order: (step=0..2, head=0..23, dim).
 // Both prompt and decode use 1,536 warps (1 v-row per warp, 4.8 CTAs/SM) with float4 state & __ldg loads.
 template <bool Save>
-__global__ void __launch_bounds__(128)
-update_kernel(DeltaWork* __restrict__ w, DeltaState* __restrict__ state, int n, Verification save) {
+__global__ void __launch_bounds__(128) update_kernel(DeltaWork* __restrict__ w, DeltaState* __restrict__ state, int n,
+                                                     Verification save) {
     const int h = blockIdx.y;
     const int v = blockIdx.x * 4 + (threadIdx.x >> 5);
     const int lane = threadIdx.x & 31;
@@ -443,15 +436,20 @@ update_kernel(DeltaWork* __restrict__ w, DeltaState* __restrict__ state, int n, 
     for (int r = 0; r < n; ++r) {
         const int head = r * 24 + h;
         const float dec = __ldg(d_base + head);
-        s.x *= dec; s.y *= dec; s.z *= dec; s.w *= dec;
+        s.x *= dec;
+        s.y *= dec;
+        s.z *= dec;
+        s.w *= dec;
 #pragma unroll
         for (int step = 0; step < 3; ++step) {
             const int j = r * 72 + step * 24 + h;
             const float4 kv = __ldg(reinterpret_cast<const float4*>(k_base + j * 128) + lane);
             const float pred = fmaf(s.w, kv.w, fmaf(s.z, kv.z, fmaf(s.y, kv.y, s.x * kv.x)));
             const float delta = (__ldg(v_base + j * 64 + v) - warp_sum(pred)) * __ldg(b_base + j);
-            s.x = fmaf(delta, kv.x, s.x); s.y = fmaf(delta, kv.y, s.y);
-            s.z = fmaf(delta, kv.z, s.z); s.w = fmaf(delta, kv.w, s.w);
+            s.x = fmaf(delta, kv.x, s.x);
+            s.y = fmaf(delta, kv.y, s.y);
+            s.z = fmaf(delta, kv.z, s.z);
+            s.w = fmaf(delta, kv.w, s.w);
         }
         const float4 qv = __ldg(reinterpret_cast<const float4*>(q_base + head * 128) + lane);
         const float y = warp_sum(fmaf(s.w, qv.w, fmaf(s.z, qv.z, fmaf(s.y, qv.y, s.x * qv.x)))) * rsqrtf(128.f);
@@ -471,11 +469,10 @@ update_kernel(DeltaWork* __restrict__ w, DeltaState* __restrict__ state, int n, 
 
 __device__ __forceinline__ void mma_f16_16x8x16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                 uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 __device__ __forceinline__ uint32_t pack_f2h2(float a, float b) {
@@ -494,8 +491,8 @@ struct WyChunk16 {
 };
 static_assert(sizeof(WyChunk16) * ((kPromptChunk + 15) / 16) * 24 <= sizeof(Work::partial));
 
-__global__ void __launch_bounds__(128)
-wy16_stage1_kernel(const DeltaWork* __restrict__ w, WyChunk16* __restrict__ chunks, int n) {
+__global__ void __launch_bounds__(128) wy16_stage1_kernel(const DeltaWork* __restrict__ w,
+                                                          WyChunk16* __restrict__ chunks, int n) {
     const int c = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
     const int warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int r0 = c * 16;
@@ -527,7 +524,8 @@ wy16_stage1_kernel(const DeltaWork* __restrict__ w, WyChunk16* __restrict__ chun
     for (int r = 0; r < 48; r += 4) {
         const int row = r + r_off;
         if (row < M_act) {
-            const float4 v = reinterpret_cast<const float4*>(w->k + ((r0 + row / 3) * 72 + (row % 3) * 24 + h) * 128)[col4];
+            const float4 v =
+                reinterpret_cast<const float4*>(w->k + ((r0 + row / 3) * 72 + (row % 3) * 24 + h) * 128)[col4];
             sK[row][col4 * 2 + 0] = pack_f2h2(v.x, v.y);
             sK[row][col4 * 2 + 1] = pack_f2h2(v.z, v.w);
         } else {
@@ -563,9 +561,8 @@ wy16_stage1_kernel(const DeltaWork* __restrict__ w, WyChunk16* __restrict__ chun
             float acc[4] = {};
 #pragma unroll
             for (int ks = 0; ks < 64; ks += 8) {
-                mma_f16_16x8x16(acc, sK[rb + g][ks + t], sK[rb + g + 8][ks + t],
-                                sK[rb + g][ks + t + 4], sK[rb + g + 8][ks + t + 4],
-                                sK[cb + g][ks + t], sK[cb + g][ks + t + 4]);
+                mma_f16_16x8x16(acc, sK[rb + g][ks + t], sK[rb + g + 8][ks + t], sK[rb + g][ks + t + 4],
+                                sK[rb + g + 8][ks + t + 4], sK[cb + g][ks + t], sK[cb + g][ks + t + 4]);
             }
             auto wrL = [&](int r, int col, float v) {
                 if (col < r && r < M_act) sT[r][col] = sBeta[r] * expf(sLogG[r / 3] - sLogG[col / 3]) * v;
@@ -580,8 +577,7 @@ wy16_stage1_kernel(const DeltaWork* __restrict__ w, WyChunk16* __restrict__ chun
             float acc[4] = {};
 #pragma unroll
             for (int ks = 0; ks < 64; ks += 8) {
-                mma_f16_16x8x16(acc, sQ[g][ks + t], sQ[g + 8][ks + t],
-                                sQ[g][ks + t + 4], sQ[g + 8][ks + t + 4],
+                mma_f16_16x8x16(acc, sQ[g][ks + t], sQ[g + 8][ks + t], sQ[g][ks + t + 4], sQ[g + 8][ks + t + 4],
                                 sK[cb + g][ks + t], sK[cb + g][ks + t + 4]);
             }
             auto scQ = [&](int tau, int a, float v) -> float {
@@ -623,14 +619,18 @@ wy16_stage1_kernel(const DeltaWork* __restrict__ w, WyChunk16* __restrict__ chun
                 s21 = fmaf(sT[32 + r][16 + k], sT[16 + k][16 + col], s21);
                 s20 = fmaf(sT[32 + r][k], sT[k][col], s20);
             }
-            m10[p] = s10; m21[p] = s21; m20a[p] = s20;
+            m10[p] = s10;
+            m21[p] = s21;
+            m20a[p] = s20;
         }
         __syncthreads();
         float* sM21 = reinterpret_cast<float*>(sQ);
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
             const int idx = p * 128 + tid, r = idx >> 4, col = idx & 15;
-            sT[16 + r][col] = m10[p]; sT[32 + r][col] = m20a[p]; sM21[idx] = m21[p];
+            sT[16 + r][col] = m10[p];
+            sT[32 + r][col] = m20a[p];
+            sM21[idx] = m21[p];
         }
         __syncthreads();
         float t10[2], t21[2];
@@ -642,13 +642,15 @@ wy16_stage1_kernel(const DeltaWork* __restrict__ w, WyChunk16* __restrict__ chun
                 s10 = fmaf(sT[16 + r][16 + k], sT[16 + k][col], s10);
                 s21 = fmaf(sT[32 + r][32 + k], sM21[k * 16 + col], s21);
             }
-            t10[p] = -s10; t21[p] = -s21;
+            t10[p] = -s10;
+            t21[p] = -s21;
         }
         __syncthreads();
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
             const int idx = p * 128 + tid, r = idx >> 4, col = idx & 15;
-            sT[16 + r][col] = t10[p]; sM21[idx] = t21[p];
+            sT[16 + r][col] = t10[p];
+            sM21[idx] = t21[p];
         }
         __syncthreads();
         float m20[2];
@@ -663,7 +665,8 @@ wy16_stage1_kernel(const DeltaWork* __restrict__ w, WyChunk16* __restrict__ chun
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
             const int idx = p * 128 + tid, r = idx >> 4, col = idx & 15;
-            sT[32 + r][col] = m20[p]; sT[32 + r][16 + col] = sM21[idx];
+            sT[32 + r][col] = m20[p];
+            sT[32 + r][16 + col] = sM21[idx];
         }
         __syncthreads();
         float t20[2];
@@ -701,7 +704,8 @@ wy16_stage1_kernel(const DeltaWork* __restrict__ w, WyChunk16* __restrict__ chun
             const auto* a0p = reinterpret_cast<const uint32_t*>(sTh[rb + g]);
             const auto* a1p = reinterpret_cast<const uint32_t*>(sTh[rb + g + 8]);
             const auto* bp = reinterpret_cast<const uint32_t*>(sB_t[cb + g]);
-            mma_f16_16x8x16(acc, a0p[ks2 + t], a1p[ks2 + t], a0p[ks2 + t + 4], a1p[ks2 + t + 4], bp[ks2 + t], bp[ks2 + t + 4]);
+            mma_f16_16x8x16(acc, a0p[ks2 + t], a1p[ks2 + t], a0p[ks2 + t + 4], a1p[ks2 + t + 4], bp[ks2 + t],
+                            bp[ks2 + t + 4]);
         }
         out->W[rb + g][ni * 4 + t] = pack_f2h2(acc[0], acc[1]);
         out->W[rb + g + 8][ni * 4 + t] = pack_f2h2(acc[2], acc[3]);
@@ -710,7 +714,9 @@ wy16_stage1_kernel(const DeltaWork* __restrict__ w, WyChunk16* __restrict__ chun
 
     if (tid < 64) {
         for (int a = 0; a < 48; ++a) {
-            sB_t[tid][a] = (a < M_act) ? __float2half_rn(w->v[((r0 + a / 3) * 72 + (a % 3) * 24 + h) * 64 + tid] * sBeta[a]) : __float2half(0.f);
+            sB_t[tid][a] = (a < M_act)
+                               ? __float2half_rn(w->v[((r0 + a / 3) * 72 + (a % 3) * 24 + h) * 64 + tid] * sBeta[a])
+                               : __float2half(0.f);
         }
     }
     __syncthreads();
@@ -722,16 +728,17 @@ wy16_stage1_kernel(const DeltaWork* __restrict__ w, WyChunk16* __restrict__ chun
             const auto* a0p = reinterpret_cast<const uint32_t*>(sTh[rb + g]);
             const auto* a1p = reinterpret_cast<const uint32_t*>(sTh[rb + g + 8]);
             const auto* bp = reinterpret_cast<const uint32_t*>(sB_t[cb + g]);
-            mma_f16_16x8x16(acc, a0p[ks2 + t], a1p[ks2 + t], a0p[ks2 + t + 4], a1p[ks2 + t + 4], bp[ks2 + t], bp[ks2 + t + 4]);
+            mma_f16_16x8x16(acc, a0p[ks2 + t], a1p[ks2 + t], a0p[ks2 + t + 4], a1p[ks2 + t + 4], bp[ks2 + t],
+                            bp[ks2 + t + 4]);
         }
         out->U[rb + g][ni * 4 + t] = pack_f2h2(acc[0], acc[1]);
         out->U[rb + g + 8][ni * 4 + t] = pack_f2h2(acc[2], acc[3]);
     }
 }
 
-__global__ void __launch_bounds__(256)
-wy16_stage2_kernel(DeltaWork* __restrict__ w, const WyChunk16* __restrict__ chunks,
-                   DeltaState* __restrict__ state, int n, int n_chunks) {
+__global__ void __launch_bounds__(256) wy16_stage2_kernel(DeltaWork* __restrict__ w,
+                                                          const WyChunk16* __restrict__ chunks,
+                                                          DeltaState* __restrict__ state, int n, int n_chunks) {
     const int v_blk = blockIdx.x;
     const int h = blockIdx.y;
     const int v0 = v_blk * 32;
@@ -749,8 +756,10 @@ wy16_stage2_kernel(DeltaWork* __restrict__ w, const WyChunk16* __restrict__ chun
         const int col = wn * 32 + ni * 8 + 2 * t;
         const float* r0p = state->s[h][v0 + wm * 16 + g] + col;
         const float* r1p = state->s[h][v0 + wm * 16 + g + 8] + col;
-        s_reg[ni][0] = r0p[0]; s_reg[ni][1] = r0p[1];
-        s_reg[ni][2] = r1p[0]; s_reg[ni][3] = r1p[1];
+        s_reg[ni][0] = r0p[0];
+        s_reg[ni][1] = r0p[1];
+        s_reg[ni][2] = r1p[0];
+        s_reg[ni][3] = r1p[1];
     }
 
     __shared__ uint32_t sS_h[32][68];
@@ -797,9 +806,8 @@ wy16_stage2_kernel(DeltaWork* __restrict__ w, const WyChunk16* __restrict__ chun
             float acc[4] = {};
 #pragma unroll
             for (int ks = 0; ks < 64; ks += 8) {
-                mma_f16_16x8x16(acc, sA.w[rb + g][ks + t], sA.w[rb + g + 8][ks + t],
-                                sA.w[rb + g][ks + t + 4], sA.w[rb + g + 8][ks + t + 4],
-                                sS_h[cb + g][ks + t], sS_h[cb + g][ks + t + 4]);
+                mma_f16_16x8x16(acc, sA.w[rb + g][ks + t], sA.w[rb + g + 8][ks + t], sA.w[rb + g][ks + t + 4],
+                                sA.w[rb + g + 8][ks + t + 4], sS_h[cb + g][ks + t], sS_h[cb + g][ks + t + 4]);
             }
             const int r_a = rb + g, r_b = r_a + 8;
             const int c0 = cb + 2 * t, c1 = c0 + 1;
@@ -824,7 +832,8 @@ wy16_stage2_kernel(DeltaWork* __restrict__ w, const WyChunk16* __restrict__ chun
                     sA.w[r][qc4 * 2 + 0] = pack_f2h2(qv.x * gt, qv.y * gt);
                     sA.w[r][qc4 * 2 + 1] = pack_f2h2(qv.z * gt, qv.w * gt);
                 } else {
-                    sA.w[r][qc4 * 2 + 0] = 0u; sA.w[r][qc4 * 2 + 1] = 0u;
+                    sA.w[r][qc4 * 2 + 0] = 0u;
+                    sA.w[r][qc4 * 2 + 1] = 0u;
                 }
             }
             for (int i = tid; i < 16 * 24; i += 256) sA.w[16 + i / 24][i % 24] = ch->MQK[i / 24][i % 24];
@@ -836,21 +845,21 @@ wy16_stage2_kernel(DeltaWork* __restrict__ w, const WyChunk16* __restrict__ chun
             float acc[4] = {};
 #pragma unroll
             for (int ks = 0; ks < 64; ks += 8) {
-                mma_f16_16x8x16(acc, sA.w[g][ks + t], sA.w[g + 8][ks + t],
-                                sA.w[g][ks + t + 4], sA.w[g + 8][ks + t + 4],
+                mma_f16_16x8x16(acc, sA.w[g][ks + t], sA.w[g + 8][ks + t], sA.w[g][ks + t + 4], sA.w[g + 8][ks + t + 4],
                                 sS_h[cb + g][ks + t], sS_h[cb + g][ks + t + 4]);
             }
 #pragma unroll
             for (int ks = 0; ks < 24; ks += 8) {
                 const auto* bp = reinterpret_cast<const uint32_t*>(sU_t[cb + g]);
-                mma_f16_16x8x16(acc, sA.w[16 + g][ks + t], sA.w[16 + g + 8][ks + t],
-                                sA.w[16 + g][ks + t + 4], sA.w[16 + g + 8][ks + t + 4],
-                                bp[ks + t], bp[ks + t + 4]);
+                mma_f16_16x8x16(acc, sA.w[16 + g][ks + t], sA.w[16 + g + 8][ks + t], sA.w[16 + g][ks + t + 4],
+                                sA.w[16 + g + 8][ks + t + 4], bp[ks + t], bp[ks + t + 4]);
             }
             const float inv = rsqrtf(128.f);
             const int c0 = cb + 2 * t, c1 = c0 + 1;
-            sY[g][c0] = acc[0] * inv; sY[g][c1] = acc[1] * inv;
-            sY[g + 8][c0] = acc[2] * inv; sY[g + 8][c1] = acc[3] * inv;
+            sY[g][c0] = acc[0] * inv;
+            sY[g][c1] = acc[1] * inv;
+            sY[g + 8][c0] = acc[2] * inv;
+            sY[g + 8][c1] = acc[3] * inv;
         }
         __syncthreads();
 
@@ -874,15 +883,18 @@ wy16_stage2_kernel(DeltaWork* __restrict__ w, const WyChunk16* __restrict__ chun
                 const int r = row + kr;
                 if (r < M_act) {
                     const float ge = ch->g_end[r];
-                    const float4 kv = reinterpret_cast<const float4*>(w->k + ((r0 + r / 3) * 72 + (r % 3) * 24 + h) * 128)[kc4];
+                    const float4 kv =
+                        reinterpret_cast<const float4*>(w->k + ((r0 + r / 3) * 72 + (r % 3) * 24 + h) * 128)[kc4];
                     sA.k_t[d0 + 0][r] = __float2half_rn(kv.x * ge);
                     sA.k_t[d0 + 1][r] = __float2half_rn(kv.y * ge);
                     sA.k_t[d0 + 2][r] = __float2half_rn(kv.z * ge);
                     sA.k_t[d0 + 3][r] = __float2half_rn(kv.w * ge);
                 } else {
                     const __half z = __float2half(0.f);
-                    sA.k_t[d0 + 0][r] = z; sA.k_t[d0 + 1][r] = z;
-                    sA.k_t[d0 + 2][r] = z; sA.k_t[d0 + 3][r] = z;
+                    sA.k_t[d0 + 0][r] = z;
+                    sA.k_t[d0 + 1][r] = z;
+                    sA.k_t[d0 + 2][r] = z;
+                    sA.k_t[d0 + 3][r] = z;
                 }
             }
         }
@@ -893,13 +905,16 @@ wy16_stage2_kernel(DeltaWork* __restrict__ w, const WyChunk16* __restrict__ chun
         const auto* u1p = reinterpret_cast<const uint32_t*>(sU_t[wm * 16 + g + 8]);
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
-            s_reg[ni][0] *= g_last; s_reg[ni][1] *= g_last;
-            s_reg[ni][2] *= g_last; s_reg[ni][3] *= g_last;
+            s_reg[ni][0] *= g_last;
+            s_reg[ni][1] *= g_last;
+            s_reg[ni][2] *= g_last;
+            s_reg[ni][3] *= g_last;
             const int col = wn * 32 + ni * 8 + g;
             const auto* kp = reinterpret_cast<const uint32_t*>(sA.k_t[col]);
 #pragma unroll
             for (int ks = 0; ks < 24; ks += 8) {
-                mma_f16_16x8x16(s_reg[ni], u0p[ks + t], u1p[ks + t], u0p[ks + t + 4], u1p[ks + t + 4], kp[ks + t], kp[ks + t + 4]);
+                mma_f16_16x8x16(s_reg[ni], u0p[ks + t], u1p[ks + t], u0p[ks + t + 4], u1p[ks + t + 4], kp[ks + t],
+                                kp[ks + t + 4]);
             }
         }
         __syncthreads();
@@ -910,8 +925,10 @@ wy16_stage2_kernel(DeltaWork* __restrict__ w, const WyChunk16* __restrict__ chun
         const int col = wn * 32 + ni * 8 + 2 * t;
         float* r0p = state->s[h][v0 + wm * 16 + g] + col;
         float* r1p = state->s[h][v0 + wm * 16 + g + 8] + col;
-        r0p[0] = s_reg[ni][0]; r0p[1] = s_reg[ni][1];
-        r1p[0] = s_reg[ni][2]; r1p[1] = s_reg[ni][3];
+        r0p[0] = s_reg[ni][0];
+        r0p[1] = s_reg[ni][1];
+        r1p[0] = s_reg[ni][2];
+        r1p[1] = s_reg[ni][3];
     }
 }
 
@@ -924,8 +941,8 @@ __global__ void gated_norm_kernel(DeltaWork* w, const float* norm, float eps) {
     w->y[i + 32] = b * inv * norm[j + 32];
 }
 
-__global__ void route_kernel(const float* logits, const float* bias, int* ids, float* weights,
-                             float scale, bool norm, bool bias_on_logits) {
+__global__ void route_kernel(const float* logits, const float* bias, int* ids, float* weights, float scale, bool norm,
+                             bool bias_on_logits) {
     const int r = blockIdx.x;
     const int lane = threadIdx.x;
     const float* lg = logits + r * kExperts;
@@ -1014,8 +1031,8 @@ __global__ void prompt_relu2_tiles_kernel(const float* x, int* packed) {
 
 // The peer event and the CPU pool join precede this launch. Load the
 // requested rows directly, then combine in the original top-k order.
-__global__ void mix_decode_kernel(const float* weights, const float* local, const float* remote,
-                                  DecodeRows rows, float* out) {
+__global__ void mix_decode_kernel(const float* weights, const float* local, const float* remote, DecodeRows rows,
+                                  float* out) {
     const int tok = blockIdx.y;
     const int ch = blockIdx.x * 128 + threadIdx.x;
     float values[kTopK];
@@ -1061,7 +1078,8 @@ __global__ void rms_norm_kernel(const float* x, const float* w, int cols, float 
     for (int j = t; j < cols; j += 256) yr[j] = xr[j] * inv * w[j];
 }
 
-__global__ void layernorm_affine_kernel(const float* x, const float* w, const float* b, int cols, float eps, float* out) {
+__global__ void layernorm_affine_kernel(const float* x, const float* w, const float* b, int cols, float eps,
+                                        float* out) {
     __shared__ float s_sum[8], s_sq[8];
     const int r = blockIdx.x;
     const int t = threadIdx.x;
@@ -1208,18 +1226,16 @@ __device__ __forceinline__ uint32_t to_tf32(float f) {
 
 __device__ __forceinline__ void mma_tf32_16x8x8(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                 uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
-        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 // 64x64x16 TF32 Tensor Core GEMM for F32 and BF16 prompt projections (n_in % 16 == 0).
 template <bool IsBf16>
-__global__ void __launch_bounds__(128)
-gemm_tf32_64x64_kernel(const float* __restrict__ X, const void* __restrict__ W, float* __restrict__ Y,
-                       int K, int M, int N) {
+__global__ void __launch_bounds__(128) gemm_tf32_64x64_kernel(const float* __restrict__ X, const void* __restrict__ W,
+                                                              float* __restrict__ Y, int K, int M, int N) {
     const int bm = blockIdx.x * 64;
     const int bn = blockIdx.y * 64;
     const int tid = threadIdx.x;
@@ -1234,8 +1250,8 @@ gemm_tf32_64x64_kernel(const float* __restrict__ X, const void* __restrict__ W, 
     __shared__ uint32_t sB[64][17];
     float acc[2][4][4] = {};
 
-    const int row0 = tid >> 1;          // 0..63
-    const int col0 = (tid & 1) * 8;     // 0 or 8
+    const int row0 = tid >> 1;        // 0..63
+    const int col0 = (tid & 1) * 8;   // 0 or 8
 
     for (int k0 = 0; k0 < K; k0 += 16) {
         const int gr = bm + row0;
@@ -1245,12 +1261,17 @@ gemm_tf32_64x64_kernel(const float* __restrict__ X, const void* __restrict__ W, 
 #pragma unroll
                 for (int i = 0; i < 8; ++i) sA[row0][col0 + i] = to_tf32(__bfloat162float(wr[i]));
             } else {
-                const float4* w4 = reinterpret_cast<const float4*>(static_cast<const float*>(W) + size_t(gr) * K + k0 + col0);
+                const float4* w4 =
+                    reinterpret_cast<const float4*>(static_cast<const float*>(W) + size_t(gr) * K + k0 + col0);
                 const float4 v0 = w4[0], v1 = w4[1];
-                sA[row0][col0 + 0] = to_tf32(v0.x); sA[row0][col0 + 1] = to_tf32(v0.y);
-                sA[row0][col0 + 2] = to_tf32(v0.z); sA[row0][col0 + 3] = to_tf32(v0.w);
-                sA[row0][col0 + 4] = to_tf32(v1.x); sA[row0][col0 + 5] = to_tf32(v1.y);
-                sA[row0][col0 + 6] = to_tf32(v1.z); sA[row0][col0 + 7] = to_tf32(v1.w);
+                sA[row0][col0 + 0] = to_tf32(v0.x);
+                sA[row0][col0 + 1] = to_tf32(v0.y);
+                sA[row0][col0 + 2] = to_tf32(v0.z);
+                sA[row0][col0 + 3] = to_tf32(v0.w);
+                sA[row0][col0 + 4] = to_tf32(v1.x);
+                sA[row0][col0 + 5] = to_tf32(v1.y);
+                sA[row0][col0 + 6] = to_tf32(v1.z);
+                sA[row0][col0 + 7] = to_tf32(v1.w);
             }
         } else {
 #pragma unroll
@@ -1260,10 +1281,14 @@ gemm_tf32_64x64_kernel(const float* __restrict__ X, const void* __restrict__ W, 
         if (gc < N) {
             const float4* x4 = reinterpret_cast<const float4*>(X + size_t(gc) * K + k0 + col0);
             const float4 v0 = x4[0], v1 = x4[1];
-            sB[row0][col0 + 0] = to_tf32(v0.x); sB[row0][col0 + 1] = to_tf32(v0.y);
-            sB[row0][col0 + 2] = to_tf32(v0.z); sB[row0][col0 + 3] = to_tf32(v0.w);
-            sB[row0][col0 + 4] = to_tf32(v1.x); sB[row0][col0 + 5] = to_tf32(v1.y);
-            sB[row0][col0 + 6] = to_tf32(v1.z); sB[row0][col0 + 7] = to_tf32(v1.w);
+            sB[row0][col0 + 0] = to_tf32(v0.x);
+            sB[row0][col0 + 1] = to_tf32(v0.y);
+            sB[row0][col0 + 2] = to_tf32(v0.z);
+            sB[row0][col0 + 3] = to_tf32(v0.w);
+            sB[row0][col0 + 4] = to_tf32(v1.x);
+            sB[row0][col0 + 5] = to_tf32(v1.y);
+            sB[row0][col0 + 6] = to_tf32(v1.z);
+            sB[row0][col0 + 7] = to_tf32(v1.w);
         } else {
 #pragma unroll
             for (int i = 0; i < 8; ++i) sB[row0][col0 + i] = 0u;
@@ -1313,18 +1338,17 @@ gemm_tf32_64x64_kernel(const float* __restrict__ X, const void* __restrict__ W, 
 
 __device__ __forceinline__ void mma_bf16_16x8x16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                                  uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 // 64x64x32 BF16 Tensor Core GEMM for BF16 or F32 prompt projections (2x throughput vs TF32, n_in % 32 == 0).
 template <bool SrcF32>
-__global__ void __launch_bounds__(128)
-gemm_bf16_64x64_kernel(const float* __restrict__ X, const void* __restrict__ W_void, float* __restrict__ Y,
-                       int K, int M, int N) {
+__global__ void __launch_bounds__(128) gemm_bf16_64x64_kernel(const float* __restrict__ X,
+                                                              const void* __restrict__ W_void, float* __restrict__ Y,
+                                                              int K, int M, int N) {
     const int bm = blockIdx.x * 64;
     const int bn = blockIdx.y * 64;
     const int tid = threadIdx.x;
@@ -1339,14 +1363,15 @@ gemm_bf16_64x64_kernel(const float* __restrict__ X, const void* __restrict__ W_v
     __shared__ uint32_t sB[64][17];
     float acc[2][4][4] = {};
 
-    const int row0 = tid >> 1;         // 0..63
-    const int col2 = (tid & 1) * 8;    // 0 or 8 u32 (= 16 bf16)
+    const int row0 = tid >> 1;        // 0..63
+    const int col2 = (tid & 1) * 8;   // 0 or 8 u32 (= 16 bf16)
 
     for (int k0 = 0; k0 < K; k0 += 32) {
         const int gr = bm + row0;
         if (gr < M) {
             if constexpr (SrcF32) {
-                const float4* w4 = reinterpret_cast<const float4*>(static_cast<const float*>(W_void) + size_t(gr) * K + k0 + col2 * 2);
+                const float4* w4 =
+                    reinterpret_cast<const float4*>(static_cast<const float*>(W_void) + size_t(gr) * K + k0 + col2 * 2);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const float4 fv = w4[i];
@@ -1356,12 +1381,17 @@ gemm_bf16_64x64_kernel(const float* __restrict__ X, const void* __restrict__ W_v
                     sA[row0][col2 + i * 2 + 1] = *reinterpret_cast<const uint32_t*>(&b1);
                 }
             } else {
-                const uint4* w4 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(W_void) + size_t(gr) * K + k0 + col2 * 2);
+                const uint4* w4 = reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(W_void) + size_t(gr) * K +
+                                                                 k0 + col2 * 2);
                 const uint4 v0 = w4[0], v1 = w4[1];
-                sA[row0][col2 + 0] = v0.x; sA[row0][col2 + 1] = v0.y;
-                sA[row0][col2 + 2] = v0.z; sA[row0][col2 + 3] = v0.w;
-                sA[row0][col2 + 4] = v1.x; sA[row0][col2 + 5] = v1.y;
-                sA[row0][col2 + 6] = v1.z; sA[row0][col2 + 7] = v1.w;
+                sA[row0][col2 + 0] = v0.x;
+                sA[row0][col2 + 1] = v0.y;
+                sA[row0][col2 + 2] = v0.z;
+                sA[row0][col2 + 3] = v0.w;
+                sA[row0][col2 + 4] = v1.x;
+                sA[row0][col2 + 5] = v1.y;
+                sA[row0][col2 + 6] = v1.z;
+                sA[row0][col2 + 7] = v1.w;
             }
         } else {
 #pragma unroll
@@ -1549,20 +1579,20 @@ void write_wide(float* streams, Write write, const float* y, const float* extra,
     check_cuda(cudaGetLastError(), "write_wide");
 }
 
-void write_read_wide(float* streams, Write write, const float* y, const float* extra,
-                     Read read, float* x, int n, float eps, cudaStream_t stream) {
+void write_read_wide(float* streams, Write write, const float* y, const float* extra, Read read, float* x, int n,
+                     float eps, cudaStream_t stream) {
     write_read_wide_kernel<false><<<n, 256, 0, stream>>>(streams, write, y, extra, read, {}, x, nullptr, eps);
     check_cuda(cudaGetLastError(), "write_read_wide");
 }
 
-void write_read_wide_pair(float* streams, Write write, const float* y, const float* extra,
-                          Read first, Read second, float* x, float* z, int n, float eps, cudaStream_t stream) {
+void write_read_wide_pair(float* streams, Write write, const float* y, const float* extra, Read first, Read second,
+                          float* x, float* z, int n, float eps, cudaStream_t stream) {
     write_read_wide_kernel<true><<<n, 256, 0, stream>>>(streams, write, y, extra, first, second, x, z, eps);
     check_cuda(cudaGetLastError(), "write_read_wide_pair");
 }
 
-void delta_product(const DeltaWeights& d, Work* work, DeltaState* state, int n,
-                   float decay_min, float rms_eps, cudaStream_t stream, Verification save, bool register_decode_history) {
+void delta_product(const DeltaWeights& d, Work* work, DeltaState* state, int n, float decay_min, float rms_eps,
+                   cudaStream_t stream, Verification save, bool register_decode_history) {
     auto* w = &work->delta;
     if (n > stripe && !save.snapshots) {
         const int chunks = (n + stripe - 1) / stripe;
@@ -1588,8 +1618,8 @@ void delta_product(const DeltaWeights& d, Work* work, DeltaState* state, int n,
     check_cuda(cudaGetLastError(), "delta_product");
 }
 
-void route_topk(const float* logits, const float* bias, int* ids, float* weights, int n,
-                float scale, bool norm, bool bias_on_logits, cudaStream_t stream) {
+void route_topk(const float* logits, const float* bias, int* ids, float* weights, int n, float scale, bool norm,
+                bool bias_on_logits, cudaStream_t stream) {
     route_kernel<<<n, 32, 0, stream>>>(logits, bias, ids, weights, scale, norm, bias_on_logits);
     check_cuda(cudaGetLastError(), "route_topk");
 }
@@ -1600,20 +1630,19 @@ void clamped_relu2(float* x, int n, cudaStream_t stream) {
 }
 
 void prompt_relu2_tiles(const float* x, uint8_t* out, int rows, cudaStream_t stream) {
-    prompt_relu2_tiles_kernel<<<dim3(kExpertHidden / 32, rows / 8), 256, 0, stream>>>(
-        x, reinterpret_cast<int*>(out));
+    prompt_relu2_tiles_kernel<<<dim3(kExpertHidden / 32, rows / 8), 256, 0, stream>>>(x, reinterpret_cast<int*>(out));
     check_cuda(cudaGetLastError(), "prompt_relu2_tiles");
 }
 
 void prompt_relu2_q8(const float* x, uint8_t* out, int rows, cudaStream_t stream) {
     static_assert(kExpertHidden % 256 == 0);
-    prompt_relu2_q8_kernel<<<rows * (kExpertHidden / 256), 256, 0, stream>>>(
+    prompt_relu2_q8_kernel<<<rows*(kExpertHidden / 256), 256, 0, stream>>>(
         x, reinterpret_cast<lamina::kernels::BlockQ8_1*>(out));
     check_cuda(cudaGetLastError(), "prompt_relu2_q8");
 }
 
-void mix_decode(const float* weights, const float* local, const float* remote, DecodeRows rows,
-                float* out, int n, cudaStream_t stream) {
+void mix_decode(const float* weights, const float* local, const float* remote, DecodeRows rows, float* out, int n,
+                cudaStream_t stream) {
     mix_decode_kernel<<<dim3(kExpertLatent / 128, n), 128, 0, stream>>>(weights, local, remote, rows, out);
     check_cuda(cudaGetLastError(), "mix_decode");
 }
@@ -1628,7 +1657,8 @@ void rms_norm_rows(const float* x, const float* w, int n, int cols, float eps, f
     check_cuda(cudaGetLastError(), "rms_norm_rows");
 }
 
-void layernorm_affine_rows(const float* x, const float* w, const float* b, int n, int cols, float eps, float* out, cudaStream_t stream) {
+void layernorm_affine_rows(const float* x, const float* w, const float* b, int n, int cols, float eps, float* out,
+                           cudaStream_t stream) {
     layernorm_affine_kernel<<<n, 256, 0, stream>>>(x, w, b, cols, eps, out);
     check_cuda(cudaGetLastError(), "layernorm_affine_rows");
 }
@@ -1638,29 +1668,29 @@ void add_inplace(float* dst, const float* src, int n, cudaStream_t stream) {
     check_cuda(cudaGetLastError(), "add_inplace");
 }
 
-void mtp_pair_norm(const float* emb_rows, const float* h_rows, const float* norm_e, const float* norm_h,
-                   float* out_2w, int n, float eps, cudaStream_t stream) {
+void mtp_pair_norm(const float* emb_rows, const float* h_rows, const float* norm_e, const float* norm_h, float* out_2w,
+                   int n, float eps, cudaStream_t stream) {
     mtp_pair_norm_kernel<<<dim3(2, n), 256, 0, stream>>>(emb_rows, h_rows, norm_e, norm_h, out_2w, eps);
     check_cuda(cudaGetLastError(), "mtp_pair_norm");
 }
 
 void f32_gemv_rows(const float* x, const float* w, float* y, int n_in, int n_out, int n_tok, cudaStream_t stream) {
     if (n_tok >= 32 && (n_in & 31) == 0 && n_out >= 16) {
-        gemm_bf16_64x64_kernel<true><<<dim3((n_out + 63) / 64, (n_tok + 63) / 64), 128, 0, stream>>>(
-            x, w, y, n_in, n_out, n_tok);
+        gemm_bf16_64x64_kernel<true>
+            <<<dim3((n_out + 63) / 64, (n_tok + 63) / 64), 128, 0, stream>>>(x, w, y, n_in, n_out, n_tok);
         check_cuda(cudaGetLastError(), "f32_gemv_rows/bf16_tc");
         return;
     }
     if (n_tok >= 32 && (n_in & 15) == 0 && n_out >= 16) {
-        gemm_tf32_64x64_kernel<false><<<dim3((n_out + 63) / 64, (n_tok + 63) / 64), 128, 0, stream>>>(
-            x, w, y, n_in, n_out, n_tok);
+        gemm_tf32_64x64_kernel<false>
+            <<<dim3((n_out + 63) / 64, (n_tok + 63) / 64), 128, 0, stream>>>(x, w, y, n_in, n_out, n_tok);
         check_cuda(cudaGetLastError(), "f32_gemv_rows/tf32");
         return;
     }
     if (n_in == kWidth && n_out == kExperts && n_tok >= 8) {
         const int rows = n_tok / 8 * 8;
-        router_prompt_kernel<<<dim3(kExperts / 4, rows / 8), 128, 0, stream>>>(
-            reinterpret_cast<const float4*>(x), reinterpret_cast<const float4*>(w), y);
+        router_prompt_kernel<<<dim3(kExperts / 4, rows / 8), 128, 0, stream>>>(reinterpret_cast<const float4*>(x),
+                                                                               reinterpret_cast<const float4*>(w), y);
         x += rows * kWidth;
         y += rows * kExperts;
         n_tok -= rows;
@@ -1675,14 +1705,14 @@ void f32_gemv_rows(const float* x, const float* w, float* y, int n_in, int n_out
 
 void bf16_gemv_rows(const float* x, const uint16_t* w, float* y, int n_in, int n_out, int n_tok, cudaStream_t stream) {
     if (n_tok >= 32 && (n_in & 31) == 0 && n_out >= 16) {
-        gemm_bf16_64x64_kernel<false><<<dim3((n_out + 63) / 64, (n_tok + 63) / 64), 128, 0, stream>>>(
-            x, w, y, n_in, n_out, n_tok);
+        gemm_bf16_64x64_kernel<false>
+            <<<dim3((n_out + 63) / 64, (n_tok + 63) / 64), 128, 0, stream>>>(x, w, y, n_in, n_out, n_tok);
         check_cuda(cudaGetLastError(), "bf16_gemv_rows/bf16_tc");
         return;
     }
     if (n_tok >= 32 && (n_in & 15) == 0 && n_out >= 16) {
-        gemm_tf32_64x64_kernel<true><<<dim3((n_out + 63) / 64, (n_tok + 63) / 64), 128, 0, stream>>>(
-            x, w, y, n_in, n_out, n_tok);
+        gemm_tf32_64x64_kernel<true>
+            <<<dim3((n_out + 63) / 64, (n_tok + 63) / 64), 128, 0, stream>>>(x, w, y, n_in, n_out, n_tok);
         check_cuda(cudaGetLastError(), "bf16_gemv_rows/tf32");
         return;
     }

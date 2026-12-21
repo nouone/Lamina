@@ -129,8 +129,7 @@ public:
     /// conversation only lends its start; the request runs in `*session`, which the engine has selected on return
     /// (session_select), and the calls below are that session's until the next begin().  -1: every session decodes.
     int64_t begin(const std::vector<int64_t>& ids, const std::vector<ImgKey>& imgs, uint64_t tag = 0, uint64_t busy = 0,
-                  int* session = nullptr, const std::string& conversation_hash = {},
-                  const std::string& chat_name = {});
+                  int* session = nullptr, const std::string& conversation_hash = {}, const std::string& chat_name = {});
     /// The cells [pos, pos + n) now hold `tokens`; pos <= live length, and anything after pos is gone.
     void set(int64_t pos, const int64_t* tokens, int64_t n);
     void set(int64_t pos, const int32_t* tokens, int64_t n);

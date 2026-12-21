@@ -1,8 +1,8 @@
 // src/nemochonk/nemo_load.cpp - GGUF loader for NemoChonk Nano (any quant: IQ3_XXS, IQ2_S/M, Q3_K, MXFP4, etc.)
 // with 3-tier expert placement across GPU 0 (main), GPU 1 (peer), and CPU RAM.
-#include "nemo_engine.hpp"
-#include "lamina/platform/memory.hpp"
 #include "lamina/kernels/cpu/expert_layout.hpp"
+#include "lamina/platform/memory.hpp"
+#include "nemo_engine.hpp"
 
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
@@ -42,8 +42,7 @@ void ck(cudaError_t e, const char* what) {
 
 // Read an expert profile: Lamina's own format (STRP), or the older headerless one:
 // version, n_layers, n_expert, slots, n_ranked, then (u16 layer, u16 expert) pairs.
-bool read_profile(const std::string& path, int n_layers, int n_expert,
-                  std::vector<std::pair<int, int>>& ranked) {
+bool read_profile(const std::string& path, int n_layers, int n_expert, std::vector<std::pair<int, int>>& ranked) {
     ranked.clear();
     if (path.empty()) return false;
     std::string why;
@@ -106,10 +105,9 @@ NemoModel::~NemoModel() {
     }
 }
 
-bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
-                double max_ctx, bool fp8_kv, bool want_mtp,
-                double expert_vram_gib, const std::string& profile_path,
-                lamina::core::LearnedPlacement::Options learn, std::string& err) {
+bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1, double max_ctx, bool fp8_kv, bool want_mtp,
+                double expert_vram_gib, const std::string& profile_path, lamina::core::LearnedPlacement::Options learn,
+                std::string& err) {
     try {
         const auto t0 = Clock::now();
         ggml_cpu_init();
@@ -147,7 +145,8 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
         const int total_blocks = int(get_u32("nemochonk.block_count", kNBlocks));
         const int nextn = int(get_u32("nemochonk.nextn_predict_layers", 0));
         const int trunk_blocks = total_blocks - nextn;
-        if (trunk_blocks != kNBlocks || m.hp.n_embd != kWidth || m.hp.n_expert != kExperts || m.hp.moe_latent != kExpertLatent) {
+        if (trunk_blocks != kNBlocks || m.hp.n_embd != kWidth || m.hp.n_expert != kExperts ||
+            m.hp.moe_latent != kExpertLatent) {
             err = "nemochonk: only NemoChonk Nano (40 blocks, embd=3072, 512 experts, latent=768) is supported";
             return false;
         }
@@ -172,9 +171,7 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
             return q;
         };
 
-        auto load_vec = [&](const std::string& name) -> const float* {
-            return ld.f32(name);
-        };
+        auto load_vec = [&](const std::string& name) -> const float* { return ld.f32(name); };
 
         m.embedding = load_mat("token_embd.weight");
         m.head = load_mat("output.weight");
@@ -269,7 +266,8 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
             mb.index.k_norm = load_vec(p + "indexer.k_norm.weight");
             mb.index.k_bias = load_vec(p + "indexer.k_norm.bias");
             mb.ffn.norm = load_vec(p + "ffn_norm.weight");
-            mb.shortcut.norm = ld.has(p + "ffn_pre_exp_norm.weight") ? load_vec(p + "ffn_pre_exp_norm.weight") : mb.ffn.norm;
+            mb.shortcut.norm =
+                ld.has(p + "ffn_pre_exp_norm.weight") ? load_vec(p + "ffn_pre_exp_norm.weight") : mb.ffn.norm;
             mb.w1 = load_mat(p + "ffn_up_shexp.weight");
             mb.w2 = load_mat(p + "ffn_down_shexp.weight");
             mb.router = load_mat(p + "ffn_gate_inp.weight");
@@ -291,15 +289,16 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
             const size_t down_off = (m.mtp.up_bytes + 255) & ~size_t(255);
             m.mtp.expert_bytes = (down_off + m.mtp.down_bytes + 255) & ~size_t(255);
 
-            // Store MTP experts interleaved [up | down] in CPU RAM so 1.67 GiB of main-GPU VRAM stays free for hot main experts
+            // Store MTP experts interleaved [up | down] in CPU RAM so 1.67 GiB of main-GPU VRAM stays free for hot main
+            // experts
             m.mtp_experts_host.resize(size_t(kExperts) * m.mtp.expert_bytes);
             m.mtp.experts_dev = nullptr;
             m.mtp.experts_host = m.mtp_experts_host.data();
             const uint8_t* hu = ld.host(p + "ffn_up_exps.weight");
             const uint8_t* hd = ld.host(p + "ffn_down_exps.weight");
             for (int e = 0; e < kExperts; ++e) {
-                std::memcpy(m.mtp_experts_host.data() + size_t(e) * m.mtp.expert_bytes,
-                            hu + size_t(e) * m.mtp.up_bytes, m.mtp.up_bytes);
+                std::memcpy(m.mtp_experts_host.data() + size_t(e) * m.mtp.expert_bytes, hu + size_t(e) * m.mtp.up_bytes,
+                            m.mtp.up_bytes);
                 std::memcpy(m.mtp_experts_host.data() + size_t(e) * m.mtp.expert_bytes + down_off,
                             hd + size_t(e) * m.mtp.down_bytes, m.mtp.down_bytes);
             }
@@ -330,35 +329,59 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
             };
             auto add_soa = [&](QMat& q) {
                 if (!q.data || q.n_in <= 0 || q.n_out <= 0) return;
-                const bool is_iq = (q.type == GgmlType::IQ3_XXS || q.type == GgmlType::IQ2_S || q.type == GgmlType::IQ3_S);
+                const bool is_iq =
+                    (q.type == GgmlType::IQ3_XXS || q.type == GgmlType::IQ2_S || q.type == GgmlType::IQ3_S);
                 const bool is_q8 = (q.type == GgmlType::Q8_0);
                 if (is_iq && (q.n_in % 256) == 0) mats.push_back(&q);
                 else if (is_q8 && (q.n_in % 32) == 0 && (q.n_out % 32) == 0) mats.push_back(&q);
             };
             for (int i = 0; i < trunk_blocks; ++i) {
                 Block& b = m.blocks[i];
-                if (b.is_gdp ? add_rows({&b.q, &b.k, &b.v, &b.o, &b.delta.gate, &b.delta.beta, &b.delta.decay,
-                                         &b.w1, &b.w2, &b.down, &b.up})
-                             : add_rows({&b.q, &b.k, &b.v, &b.o, &b.index.q, &b.index.k, &b.index.weights,
-                                         &b.w1, &b.w2, &b.down, &b.up}))
+                if (b.is_gdp ? add_rows({&b.q, &b.k, &b.v, &b.o, &b.delta.gate, &b.delta.beta, &b.delta.decay, &b.w1,
+                                         &b.w2, &b.down, &b.up})
+                             : add_rows({&b.q, &b.k, &b.v, &b.o, &b.index.q, &b.index.k, &b.index.weights, &b.w1, &b.w2,
+                                         &b.down, &b.up}))
                     continue;
-                add_soa(b.q); add_soa(b.k); add_soa(b.v); add_soa(b.o);
-                if (b.is_gdp) { add_soa(b.delta.gate); add_soa(b.delta.beta); add_soa(b.delta.decay); }
-                else { add_soa(b.index.q); add_soa(b.index.k); add_soa(b.index.weights); }
+                add_soa(b.q);
+                add_soa(b.k);
+                add_soa(b.v);
+                add_soa(b.o);
+                if (b.is_gdp) {
+                    add_soa(b.delta.gate);
+                    add_soa(b.delta.beta);
+                    add_soa(b.delta.decay);
+                } else {
+                    add_soa(b.index.q);
+                    add_soa(b.index.k);
+                    add_soa(b.index.weights);
+                }
                 if (b.has_ffn) {
-                    add_soa(b.w1); add_soa(b.w2);
-                    if (b.is_moe) { add_soa(b.router); add_soa(b.down); add_soa(b.up); }
+                    add_soa(b.w1);
+                    add_soa(b.w2);
+                    if (b.is_moe) {
+                        add_soa(b.router);
+                        add_soa(b.down);
+                        add_soa(b.up);
+                    }
                 }
             }
             if (m.mtp.present) {
                 Block& mb = m.mtp.block;
-                if (!add_rows({&m.mtp.eh_proj, &mb.q, &mb.k, &mb.v, &mb.o, &mb.index.q, &mb.index.k,
-                               &mb.index.weights, &mb.w1, &mb.w2, &mb.down, &mb.up})) {
+                if (!add_rows({&m.mtp.eh_proj, &mb.q, &mb.k, &mb.v, &mb.o, &mb.index.q, &mb.index.k, &mb.index.weights,
+                               &mb.w1, &mb.w2, &mb.down, &mb.up})) {
                     add_soa(m.mtp.eh_proj);
-                    add_soa(mb.q); add_soa(mb.k); add_soa(mb.v); add_soa(mb.o);
-                    add_soa(mb.index.q); add_soa(mb.index.k); add_soa(mb.index.weights);
-                    add_soa(mb.w1); add_soa(mb.w2);
-                    add_soa(mb.router); add_soa(mb.down); add_soa(mb.up);
+                    add_soa(mb.q);
+                    add_soa(mb.k);
+                    add_soa(mb.v);
+                    add_soa(mb.o);
+                    add_soa(mb.index.q);
+                    add_soa(mb.index.k);
+                    add_soa(mb.index.weights);
+                    add_soa(mb.w1);
+                    add_soa(mb.w2);
+                    add_soa(mb.router);
+                    add_soa(mb.down);
+                    add_soa(mb.up);
                 }
             }
             size_t max_bytes = 0;
@@ -375,11 +398,13 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
                     const size_t pad_bytes = size_t(pad_out) * q->row_bytes;
                     if (pad_out == q->n_out) {
                         lamina::kernels::nemo_repack_iq_soa(q->type, q->data, tmp, q->n_in, pad_out, nullptr, q->n_out);
-                        ck(cudaMemcpy(const_cast<void*>(q->data), tmp, pad_bytes, cudaMemcpyDeviceToDevice), "copy dense soa");
+                        ck(cudaMemcpy(const_cast<void*>(q->data), tmp, pad_bytes, cudaMemcpyDeviceToDevice),
+                           "copy dense soa");
                     } else {
                         void* pbuf = nullptr;
                         ck(cudaMalloc(&pbuf, pad_bytes), "malloc padded dense soa");
-                        lamina::kernels::nemo_repack_iq_soa(q->type, q->data, pbuf, q->n_in, pad_out, nullptr, q->n_out);
+                        lamina::kernels::nemo_repack_iq_soa(q->type, q->data, pbuf, q->n_in, pad_out, nullptr,
+                                                            q->n_out);
                         m.extra_dev_allocs.push_back(pbuf);
                         q->data = pbuf;
                     }
@@ -388,7 +413,8 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
                 for (QMat* q : row_mats) {
                     lamina::kernels::nemo_q8_rows_repack(q->data, tmp, q->n_in, q->n_out, nullptr);
                     ck(cudaMemcpy(const_cast<void*>(q->data), tmp, size_t(q->n_out) * q->row_bytes,
-                                  cudaMemcpyDeviceToDevice), "copy dense rows");
+                                  cudaMemcpyDeviceToDevice),
+                       "copy dense rows");
                     q->rows = true;
                 }
                 ck(cudaDeviceSynchronize(), "sync dense soa");
@@ -432,10 +458,9 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
         // The wider prompt buffers use part of the former 768 MiB margin. Keep
         // the same resident experts, with space for per-row staging and graphs.
         const size_t stage = size_t(kPromptChunk) * (2 * kWidth + kTopK * kExpertLatent) * sizeof(float);
-        constexpr size_t prior_reserve = (768ULL << 20) + 27076096;  // original 64-row Work and margin
+        constexpr size_t prior_reserve = (768ULL << 20) + 27076096;   // original 64-row Work and margin
         const size_t work_reserve = std::max<size_t>(sizeof(Work) + stage + (384ULL << 20), prior_reserve) +
-                                    sizeof(Recurrent) * kMaxVerify +
-                                    attention_scratch_bytes(int(max_ctx)) +
+                                    sizeof(Recurrent) * kMaxVerify + attention_scratch_bytes(int(max_ctx)) +
                                     size_t(kMaxVerify) * kVocab * 4;
         size_t avail0 = free0 > (kv_total + work_reserve) ? (free0 - kv_total - work_reserve) : 0;
         if (expert_vram_gib >= 0.0) {
@@ -514,8 +539,9 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
                 auto& other = list1[--tail];
                 const auto& a = m.moe[hot.first];
                 const auto& b = m.moe[other.first];
-                if (a.blob_bytes != b.blob_bytes || a.up_type != GgmlType::IQ3_XXS ||
-                    a.down_type != a.up_type || b.up_type != a.up_type || b.down_type != a.up_type) continue;
+                if (a.blob_bytes != b.blob_bytes || a.up_type != GgmlType::IQ3_XXS || a.down_type != a.up_type ||
+                    b.up_type != a.up_type || b.down_type != a.up_type)
+                    continue;
                 m.moe[hot.first].home[hot.second] = Tier::Gpu1;
                 m.moe[other.first].home[other.second] = Tier::Gpu0;
                 std::swap(hot, other);
@@ -525,12 +551,12 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
         m.n_gpu1_experts = int(list1.size());
         m.n_cpu_experts = int(list_cpu.size());
 
-        std::fprintf(stderr,
-                     "lamina nemochonk: experts (%.2f GiB total): %d on GPU %d (%.2f GiB), %d on GPU %d (%.2f GiB), %d on CPU RAM (%.2f GiB)\n",
-                     double(total_expert_bytes) / (1024.0 * 1024.0 * 1024.0),
-                     m.n_gpu0_experts, gpu0, double(used0) / (1024.0 * 1024.0 * 1024.0),
-                     m.n_gpu1_experts, gpu1, double(used1) / (1024.0 * 1024.0 * 1024.0),
-                     m.n_cpu_experts, double(used_cpu) / (1024.0 * 1024.0 * 1024.0));
+        std::fprintf(
+            stderr,
+            "lamina nemochonk: experts (%.2f GiB total): %d on GPU %d (%.2f GiB), %d on GPU %d (%.2f GiB), %d on CPU RAM (%.2f GiB)\n",
+            double(total_expert_bytes) / (1024.0 * 1024.0 * 1024.0), m.n_gpu0_experts, gpu0,
+            double(used0) / (1024.0 * 1024.0 * 1024.0), m.n_gpu1_experts, gpu1,
+            double(used1) / (1024.0 * 1024.0 * 1024.0), m.n_cpu_experts, double(used_cpu) / (1024.0 * 1024.0 * 1024.0));
 
         // Allocate the 3 expert pools
         if (used0 > 0) ck(cudaMalloc(&m.gpu0_experts, used0), "malloc gpu0 experts");
@@ -618,14 +644,14 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
         }
         if (all_iq3_uniform) {
             if (m.n_gpu0_experts > 0) {
-                lamina::kernels::nemo_repack_iq3_experts_inplace(
-                    m.gpu0_experts, m.n_gpu0_experts, ref_down_off, ref_blob_bytes, nullptr);
+                lamina::kernels::nemo_repack_iq3_experts_inplace(m.gpu0_experts, m.n_gpu0_experts, ref_down_off,
+                                                                 ref_blob_bytes, nullptr);
                 ck(cudaDeviceSynchronize(), "sync gpu0 expert soa");
             }
             if (m.n_gpu1_experts > 0 && gpu1 >= 0) {
                 ck(cudaSetDevice(gpu1), "set gpu1 expert soa");
-                lamina::kernels::nemo_repack_iq3_experts_inplace(
-                    m.gpu1_experts, m.n_gpu1_experts, ref_down_off, ref_blob_bytes, nullptr);
+                lamina::kernels::nemo_repack_iq3_experts_inplace(m.gpu1_experts, m.n_gpu1_experts, ref_down_off,
+                                                                 ref_blob_bytes, nullptr);
                 ck(cudaDeviceSynchronize(), "sync gpu1 expert soa");
                 ck(cudaSetDevice(gpu0), "restore gpu0 expert soa");
             }

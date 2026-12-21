@@ -216,9 +216,9 @@ protected:
     bool stream_tools_ = false, recover_ = false;
 };
 
-/// the output parser of a reply in `form`. Mistral's reads the model's own tags (ChatForm::Pieces' `native`): only a tag
-/// that came as its own token opens a call, one inside a thought or cut off by the token limit is none, and arguments
-/// that are no JSON object are refused
+/// the output parser of a reply in `form`. Mistral's reads the model's own tags (ChatForm::Pieces' `native`): only a
+/// tag that came as its own token opens a call, one inside a thought or cut off by the token limit is none, and
+/// arguments that are no JSON object are refused
 std::unique_ptr<OutputParser> make_output_parser(const ChatForm& form, bool thinking, const json& tools,
                                                  bool stream_tools, bool recover);
 /// the output parser of a reply in a block form (`blocks`) or in Qwen's (`compact`: its compact flavor, ChatForm's)

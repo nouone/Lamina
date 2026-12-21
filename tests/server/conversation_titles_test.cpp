@@ -400,8 +400,7 @@ int main(int argc, char** argv) {
         json r3 = json::object();
         ensure_conversation_id(r3, merged);
         CHECK(jstr(r3, "session_id") == real_id);
-        json r4 = json::array({json{{"role", "user"}, {"content", fenced}},
-                               json{{"role", "user"}, {"content", real}}});
+        json r4 = json::array({json{{"role", "user"}, {"content", fenced}}, json{{"role", "user"}, {"content", real}}});
         json r5 = json::object();
         ensure_conversation_id(r5, r4);
         CHECK(jstr(r5, "session_id") == real_id);
@@ -412,8 +411,8 @@ int main(int argc, char** argv) {
         // (c) fenced with the dedicated tag, if the coordinated change lands: either alone must be safe
         const std::string tagged = "<standing_prompt>\n" + standing + "</standing_prompt>";
         json r7 = json::object();
-        ensure_conversation_id(r7, json::array({json{{"role", "user"}, {"content", tagged}},
-                                                json{{"role", "user"}, {"content", real}}}));
+        ensure_conversation_id(
+            r7, json::array({json{{"role", "user"}, {"content", tagged}}, json{{"role", "user"}, {"content", real}}}));
         CHECK(jstr(r7, "session_id") == real_id);
         json r8 = json::object();
         ensure_conversation_id(r8, messages_with(tagged));

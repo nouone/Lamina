@@ -994,15 +994,15 @@ native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w, const void* __
 
 // Prompt activations are already packed in position-major order.
 // Reuse the exact interleaved Q8_0 reduction across all eight-row tiles.
-__global__ void __launch_bounds__(128) nemo_q80_kernel(const block_q8_0* w, const int* packed,
-                                                       float* y, int nb, int outputs) {
+__global__ void __launch_bounds__(128) nemo_q80_kernel(const block_q8_0* w, const int* packed, float* y, int nb,
+                                                       int outputs) {
     const int row = blockIdx.x * 4 + threadIdx.x / 32;
     if (row >= outputs) return;
     const int lane = threadIdx.x % 32;
     const int* q = packed + blockIdx.y * 72 * nb;
     const Q81Il<8, true> x{q, reinterpret_cast<const float*>(q + 64 * nb), nb};
-    il_group<IlQ80, 8, 1>(w, x, y + blockIdx.y * 8 * outputs, nb, outputs, row, lane,
-                          IlQ80::F::kqs(lane), (nb + 7) / 8);
+    il_group<IlQ80, 8, 1>(w, x, y + blockIdx.y * 8 * outputs, nb, outputs, row, lane, IlQ80::F::kqs(lane),
+                          (nb + 7) / 8);
 }
 
 // Several products a launch: a warp takes a row group of the job its index falls in.  The sums are il_group's.

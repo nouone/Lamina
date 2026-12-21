@@ -7,8 +7,8 @@
 
 namespace lamina::kernels::cpu {
 
-/// out[t][r] = w_r . act[t] for rows [r0, r1) and any number of tokens, bit for bit ggml's AVX2 ggml_vec_dot_mxfp4_q8_0.
-/// `n` is a multiple of 64, up to 4096. Call only where cpu_avx512_ok().
+/// out[t][r] = w_r . act[t] for rows [r0, r1) and any number of tokens, bit for bit ggml's AVX2
+/// ggml_vec_dot_mxfp4_q8_0. `n` is a multiple of 64, up to 4096. Call only where cpu_avx512_ok().
 void mxfp4_rows512(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0,
                    int r1);
 

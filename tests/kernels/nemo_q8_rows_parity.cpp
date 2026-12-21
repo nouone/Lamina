@@ -39,8 +39,7 @@ struct Buffer {
     float* f() const { return reinterpret_cast<float*>(p); }
 };
 
-template <class T>
-std::vector<T> host(const void* p, size_t n, cudaStream_t s) {
+template <class T> std::vector<T> host(const void* p, size_t n, cudaStream_t s) {
     std::vector<T> v(n);
     ck(cudaStreamSynchronize(s));
     ck(cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
@@ -131,7 +130,7 @@ void group(int k, const std::vector<int>& outputs, std::mt19937& rng, cudaStream
     for (int rows : {5, 64, 65, 128, most}) {
         nemo_tc_pack_act(x.f(), packed.p, k, rows, false, s);
         for (auto* m : mats) {
-            Buffer a(size_t(rows) * m->n * 4), b(size_t(rows) * m->n * 4);
+            Buffer a(size_t(rows) * m->n * 4), b(size_t(rows) * m -> n * 4);
             nemo_tc_dense(kQ8_0, m->gguf.p, packed.p, a.f(), k, m->n, rows, s);
             nemo_q8_rows_tc(m->rows.p, packed.p, b.f(), k, m->n, rows, s);
             if (host<float>(a.p, size_t(rows) * m->n, s) != host<float>(b.p, size_t(rows) * m->n, s)) {
@@ -156,7 +155,8 @@ void relu(cudaStream_t s, std::mt19937& rng) {
     const auto flat = host<uint8_t>(b.p, hx.size() / 32 * 36, s);
     int off = 0;
     for (size_t i = 0; i < hx.size() / 32; ++i)
-        for (int j = 0; j < 32; ++j) off = std::max(off, std::abs(int8_t(blocks[i * 36 + 4 + j]) - int8_t(flat[i * 32 + j])));
+        for (int j = 0; j < 32; ++j)
+            off = std::max(off, std::abs(int8_t(blocks[i * 36 + 4 + j]) - int8_t(flat[i * 32 + j])));
     if (off > 1) {   // tanhf differs in its last bit between a fast-math file and one that is not
         std::printf("FAIL clamped_relu2 activations: codes differ by %d\n", off);
         ++failures;

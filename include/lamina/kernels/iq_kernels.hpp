@@ -157,8 +157,8 @@ struct NemoExpertBatch {
 // Position-major Q8_1 for groups of eight prompt rows. Scratch is
 // rows * (width / 32) * 36 bytes, aligned to 16. Rows must be a multiple of 8.
 void nemo_pack_prompt(const float* x, void* packed, int width, int rows, void* stream);
-void nemo_dense_prompt(int type, const void* w, const void* packed, float* y, int width, int outputs,
-                       int rows, void* stream);
+void nemo_dense_prompt(int type, const void* w, const void* packed, float* y, int width, int outputs, int rows,
+                       void* stream);
 
 // Interleaved 2-column Q8_1 packing (optionally writing plain Q8_1 and/or applying clamped_relu2)
 // and bit-exact 2-column dense IQ3_XXS / IQ2_S / IQ3_S GEMV for decode verify.
@@ -192,8 +192,7 @@ struct NemoColdTile {
     const uint8_t* weights;
     int first, count;
 };
-void nemo_cold_iq3_xxs(const NemoColdTile* tiles, int ntiles, const void* q8k,
-                       bool up, float* output, void* stream);
+void nemo_cold_iq3_xxs(const NemoColdTile* tiles, int ntiles, const void* q8k, bool up, float* output, void* stream);
 
 bool nemo_grouped_supported(int up_type, int down_type) noexcept;
 void nemo_grouped_moe(int up_type, int down_type, size_t up_row, size_t down_row, int n_lat, int n_ff,

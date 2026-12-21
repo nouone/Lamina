@@ -15,7 +15,7 @@ inline constexpr int kTopK = 10;
 inline constexpr int kExpertLatent = 768;
 inline constexpr int kExpertHidden = 4096;
 inline constexpr int kPromptChunk = 1024;   // whole layers process a prompt chunk before advancing
-inline constexpr int kMaxVerify = 4;      // up to 3 MTP drafts + 1 target row
+inline constexpr int kMaxVerify = 4;        // up to 3 MTP drafts + 1 target row
 inline constexpr int kNBlocks = 40;
 inline constexpr int kMoeLayers = 28;
 inline constexpr int kKvLayers = 8;
@@ -45,12 +45,12 @@ struct Write {
 
 struct DeltaWeights {
     QMat gate, beta, decay;
-    const float* conv_q = nullptr;   // [3072 * 4]
-    const float* conv_k = nullptr;   // [9216 * 4] (update-major: 3 x 24 x 128)
-    const float* conv_v = nullptr;   // [4608 * 4] (update-major: 3 x 24 x 64)
-    const float* ssm_a = nullptr;    // [24] already -exp(A_log)
-    const float* dt_bias = nullptr;  // [24]
-    const float* o_norm = nullptr;   // [1536]
+    const float* conv_q = nullptr;    // [3072 * 4]
+    const float* conv_k = nullptr;    // [9216 * 4] (update-major: 3 x 24 x 128)
+    const float* conv_v = nullptr;    // [4608 * 4] (update-major: 3 x 24 x 64)
+    const float* ssm_a = nullptr;     // [24] already -exp(A_log)
+    const float* dt_bias = nullptr;   // [24]
+    const float* o_norm = nullptr;    // [1536]
 };
 
 struct IndexerWeights {
@@ -81,8 +81,8 @@ struct Block {
 
     Read shortcut;
     QMat router, down, up;
-    const float* bias = nullptr;         // [512] F32
-    const float* latent_norm = nullptr;  // [768] F32
+    const float* bias = nullptr;          // [512] F32
+    const float* latent_norm = nullptr;   // [768] F32
 };
 
 struct MtpWeights {
@@ -173,7 +173,7 @@ struct Work {
     float mixture[kExpertLatent * kPromptChunk];
     float normed[kExpertLatent * kPromptChunk];
     // Shared by full expert tiles and packed dense projections.
-    alignas(16) float mid[(12288 / 32) * 9 * kPromptChunk];  // largest packed Q8_1 input
+    alignas(16) float mid[(12288 / 32) * 9 * kPromptChunk];   // largest packed Q8_1 input
     float partial[kTopK * kExpertLatent * kPromptChunk];
     // Q8_1 quantization scratch: max width 12288, up to 8 cols -> (12288/32)*36*8 = 110592 B
     alignas(16) uint8_t q8_1[12288 / 32 * 36 * 8];
@@ -192,15 +192,14 @@ void read_wide(const float* streams, Read read, float* x, int n, float eps, cuda
 void read_wide_pair(const float* streams, Read first, Read second, float* x, float* y, int n, float eps,
                     cudaStream_t stream);
 void write_wide(float* streams, Write write, const float* y, const float* extra, int n, cudaStream_t stream);
-void write_read_wide(float* streams, Write write, const float* y, const float* extra,
-                     Read read, float* x, int n, float eps, cudaStream_t stream);
-void write_read_wide_pair(float* streams, Write write, const float* y, const float* extra,
-                          Read first, Read second, float* x, float* z, int n, float eps, cudaStream_t stream);
-void delta_product(const DeltaWeights& d, Work* work, DeltaState* state, int n,
-                   float decay_min, float rms_eps, cudaStream_t stream, Verification save,
-                   bool register_decode_history = true);
-void route_topk(const float* logits, const float* bias, int* ids, float* weights, int n,
-                float scale, bool norm, bool bias_on_logits, cudaStream_t stream);
+void write_read_wide(float* streams, Write write, const float* y, const float* extra, Read read, float* x, int n,
+                     float eps, cudaStream_t stream);
+void write_read_wide_pair(float* streams, Write write, const float* y, const float* extra, Read first, Read second,
+                          float* x, float* z, int n, float eps, cudaStream_t stream);
+void delta_product(const DeltaWeights& d, Work* work, DeltaState* state, int n, float decay_min, float rms_eps,
+                   cudaStream_t stream, Verification save, bool register_decode_history = true);
+void route_topk(const float* logits, const float* bias, int* ids, float* weights, int n, float scale, bool norm,
+                bool bias_on_logits, cudaStream_t stream);
 void clamped_relu2(float* x, int n, cudaStream_t stream);
 void prompt_relu2_q8(const float* x, uint8_t* out, int rows, cudaStream_t stream);
 void prompt_relu2_tiles(const float* x, uint8_t* out, int rows, cudaStream_t stream);
@@ -209,14 +208,15 @@ void prompt_relu2_tiles(const float* x, uint8_t* out, int rows, cudaStream_t str
 struct DecodeRows {
     int remote[kMaxVerify * kTopK]{};
 };
-void mix_decode(const float* weights, const float* local, const float* remote, DecodeRows rows,
-                float* out, int n, cudaStream_t stream);
+void mix_decode(const float* weights, const float* local, const float* remote, DecodeRows rows, float* out, int n,
+                cudaStream_t stream);
 void mix_partials(const float* weights, const float* partial, float* out, int n, cudaStream_t stream);
 void rms_norm_rows(const float* x, const float* w, int n, int cols, float eps, float* out, cudaStream_t stream);
-void layernorm_affine_rows(const float* x, const float* w, const float* b, int n, int cols, float eps, float* out, cudaStream_t stream);
+void layernorm_affine_rows(const float* x, const float* w, const float* b, int n, int cols, float eps, float* out,
+                           cudaStream_t stream);
 void add_inplace(float* dst, const float* src, int n, cudaStream_t stream);
-void mtp_pair_norm(const float* emb_rows, const float* h_rows, const float* norm_e, const float* norm_h,
-                   float* out_2w, int n, float eps, cudaStream_t stream);
+void mtp_pair_norm(const float* emb_rows, const float* h_rows, const float* norm_e, const float* norm_h, float* out_2w,
+                   int n, float eps, cudaStream_t stream);
 void f32_gemv_rows(const float* x, const float* w, float* y, int n_in, int n_out, int n_tok, cudaStream_t stream);
 void bf16_gemv_rows(const float* x, const uint16_t* w, float* y, int n_in, int n_out, int n_tok, cudaStream_t stream);
 void f16_gemv_rows(const float* x, const uint16_t* w, float* y, int n_in, int n_out, int n_tok, cudaStream_t stream);
@@ -230,8 +230,8 @@ void embed_f16_rows(const uint16_t* table, const int* tokens, float* out, int n,
 
 // --- Attention wrappers (nemo_attn.cu) ---
 size_t attention_scratch_bytes(int capacity);
-void attention_store(const int* pos, const float* k, const float* v, const float* ik,
-                     uint16_t* cache, int n, cudaStream_t stream, bool fp8 = false);
+void attention_store(const int* pos, const float* k, const float* v, const float* ik, uint16_t* cache, int n,
+                     cudaStream_t stream, bool fp8 = false);
 void attention(const int* pos, int capacity, int bucket, const float* q, const float* k, const float* v,
                const float* iq, const float* ik, const float* iw, uint16_t* cache, void* scratch, float* out,
                cudaStream_t stream, int n = 1, bool fp8 = false, Work* workspace = nullptr);

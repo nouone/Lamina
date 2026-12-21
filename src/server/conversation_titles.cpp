@@ -154,10 +154,8 @@ std::vector<std::string> cached_hashes(const json& cache) {
 /// on its own, so the wrapper's body goes and the request is what is left.
 void strip_volatile(std::string& text) {
     static const std::pair<const char*, const char*> kPaired[] = {
-        {"<current_datetime>", "</current_datetime>"},
-        {"<system_reminder>", "</system_reminder>"},
-        {"<system-reminder>", "</system-reminder>"},
-        {"<environment_limitations>", "</environment_limitations>"},
+        {"<current_datetime>", "</current_datetime>"}, {"<system_reminder>", "</system_reminder>"},
+        {"<system-reminder>", "</system-reminder>"},   {"<environment_limitations>", "</environment_limitations>"},
         {"<standing_prompt>", "</standing_prompt>"},
     };
     for (const auto& open_close : kPaired) {
@@ -167,9 +165,8 @@ void strip_volatile(std::string& text) {
             text.erase(at, close + std::string_view(open_close.second).size() - at);
         }
     }
-    for (const char* tag :
-         {"<current_datetime>", "<system_reminder>", "<system-reminder>", "<environment_limitations>",
-          "<standing_prompt>"}) {
+    for (const char* tag : {"<current_datetime>", "<system_reminder>", "<system-reminder>", "<environment_limitations>",
+                            "<standing_prompt>"}) {
         const size_t at = text.find(tag);
         if (at != std::string::npos) text.resize(at);
     }

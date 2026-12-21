@@ -55,9 +55,10 @@ struct NemoModel {
     ExpertLayer moe[kMoeLayers];
     uint8_t* gpu0_experts = nullptr;
     uint8_t* gpu1_experts = nullptr;
-    lamina::core::HostAlloc pinned_experts; // direct DMA source when host memory permits
-    std::vector<uint8_t> cpu_experts;       // host RAM for cold experts
-    std::vector<uint8_t> mtp_experts_host;  // host RAM for blk.40 MTP experts (keeps GPU 0 VRAM free for hot main experts)
+    lamina::core::HostAlloc pinned_experts;   // direct DMA source when host memory permits
+    std::vector<uint8_t> cpu_experts;         // host RAM for cold experts
+    std::vector<uint8_t> mtp_experts_host;    // host RAM for blk.40 MTP experts (keeps GPU 0 VRAM free for hot main
+                                              // experts)
     int n_gpu0_experts = 0;
     int n_gpu1_experts = 0;
     int n_cpu_experts = 0;
@@ -69,10 +70,9 @@ struct NemoModel {
     ~NemoModel();
 };
 
-bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
-                double max_ctx, bool fp8_kv, bool want_mtp,
-                double expert_vram_gib, const std::string& profile_path,
-                lamina::core::LearnedPlacement::Options learn, std::string& err);
+bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1, double max_ctx, bool fp8_kv, bool want_mtp,
+                double expert_vram_gib, const std::string& profile_path, lamina::core::LearnedPlacement::Options learn,
+                std::string& err);
 
 // Persistent low-latency thread pool for CPU AVX2/ggml-cpu cold expert evaluation.
 class CpuPool {
@@ -113,19 +113,19 @@ struct PeerBuffers {
     int dev = -1;
     cudaStream_t stream = nullptr;
     lamina::core::Event done;
-    float* d1_latent = nullptr;    // [kPromptChunk * kExpertLatent]
-    float* d1_x_gather = nullptr;  // [8 * kExpertLatent]
-    int* d1_gather_idx = nullptr;  // [8]
-    uint8_t* d1_q8_1 = nullptr;    // [max(768,4096)/32 * 36 * 8]
-    uint8_t* d1_lat_q8 = nullptr;  // [768/32 * 36 * kPromptChunk] pre-quantized latent
-    uint8_t* d1_lat_tc = nullptr;  // [768/32 * 36 * kPromptChunk] TC-packed latent
-    uint8_t* d1_moe_hq8 = nullptr; // [kNemoPromptRows * (4096/32) * 36] grouped hidden Q8_1
-    uint8_t* d1_tc_hid = nullptr;  // [tc_max_hid_rows * (4096/32) * 36] TC-packed hidden
+    float* d1_latent = nullptr;      // [kPromptChunk * kExpertLatent]
+    float* d1_x_gather = nullptr;    // [8 * kExpertLatent]
+    int* d1_gather_idx = nullptr;    // [8]
+    uint8_t* d1_q8_1 = nullptr;      // [max(768,4096)/32 * 36 * 8]
+    uint8_t* d1_lat_q8 = nullptr;    // [768/32 * 36 * kPromptChunk] pre-quantized latent
+    uint8_t* d1_lat_tc = nullptr;    // [768/32 * 36 * kPromptChunk] TC-packed latent
+    uint8_t* d1_moe_hq8 = nullptr;   // [kNemoPromptRows * (4096/32) * 36] grouped hidden Q8_1
+    uint8_t* d1_tc_hid = nullptr;    // [tc_max_hid_rows * (4096/32) * 36] TC-packed hidden
     TcMoeMeta* d1_tc_meta = nullptr;
     TcMoeMeta* h1_tc_meta = nullptr;
-    float* d1_mid = nullptr;       // [kNemoPromptRows * kExpertHidden]
-    float* d1_out = nullptr;       // [kPromptChunk * kTopK * kExpertLatent]
-    uint16_t* d1_out_f16 = nullptr; // [kPromptChunk * kTopK * kExpertLatent] FP16 D2H buffer for prefill
+    float* d1_mid = nullptr;          // [kNemoPromptRows * kExpertHidden]
+    float* d1_out = nullptr;          // [kPromptChunk * kTopK * kExpertLatent]
+    uint16_t* d1_out_f16 = nullptr;   // [kPromptChunk * kTopK * kExpertLatent] FP16 D2H buffer for prefill
     void init(int device);
     void release();
     ~PeerBuffers() { release(); }
@@ -159,8 +159,7 @@ public:
 
     // Run 1 MTP draft step from (token, hidden_row) and update MTP KV cache at `mtp_pos`.
     // Returns greedy drafted token id. If out_margin != nullptr, also writes top-2 logit margin.
-    int32_t mtp_draft_one(int32_t token, const float* d_h_in, int mtp_pos, float* d_h_out,
-                          float* out_margin = nullptr);
+    int32_t mtp_draft_one(int32_t token, const float* d_h_in, int mtp_pos, float* d_h_out, float* out_margin = nullptr);
     float mtp_gate_ = 1.25f;   // margin threshold for 2nd adaptive MTP draft (LAMINA_MTP_GATE)
 
     // Populate MTP KV cache for positions [start_pos .. start_pos + n - 1].
@@ -170,9 +169,8 @@ public:
     // `drafts_in` has `n_drafts` proposed tokens; `anchor` is the verified token at `pos`.
     // Appends accepted tokens (at least 1: the bonus/correction token) to `out_tokens`.
     // Returns count of accepted drafts (0..n_drafts).
-    int verify_drafts(int32_t anchor, const std::vector<int32_t>& drafts_in,
-                      const lamina::kernels::SamplerParams& sp, std::vector<int32_t>& hist,
-                      std::vector<int32_t>& out_tokens);
+    int verify_drafts(int32_t anchor, const std::vector<int32_t>& drafts_in, const lamina::kernels::SamplerParams& sp,
+                      std::vector<int32_t>& hist, std::vector<int32_t>& out_tokens);
 
     // Copy last computed logits row to host (for --dump-full-logits / diagnostics).
     void read_logits(std::vector<float>& out, int row = 0);
@@ -202,32 +200,32 @@ private:
     uint16_t* kv_[kKvLayers] = {};
     uint16_t* mtp_kv_ = nullptr;
     void* attn_scratch_ = nullptr;
-    float* d_emb_buf_ = nullptr;       // [kPromptChunk * kWidth]
-    float* d_logits_ = nullptr;        // [kMaxVerify * kVocab]
-    float* d_last_h_ = nullptr;        // [kPromptChunk * kWidth]
-    float* d_mtp_h_ = nullptr;         // [kWidth]
-    float* d_mtp_h_tmp_ = nullptr;     // [kWidth]
-    int* d_tokens_ = nullptr;          // [kPromptChunk]
-    int* d_pick_ = nullptr;            // [kMaxVerify]
-    float* d_margin_ = nullptr;        // [1] top-2 logit margin for adaptive MTP gating
-    int* d_hist_ = nullptr;            // [kMaxVerify * 256]
+    float* d_emb_buf_ = nullptr;     // [kPromptChunk * kWidth]
+    float* d_logits_ = nullptr;      // [kMaxVerify * kVocab]
+    float* d_last_h_ = nullptr;      // [kPromptChunk * kWidth]
+    float* d_mtp_h_ = nullptr;       // [kWidth]
+    float* d_mtp_h_tmp_ = nullptr;   // [kWidth]
+    int* d_tokens_ = nullptr;        // [kPromptChunk]
+    int* d_pick_ = nullptr;          // [kMaxVerify]
+    float* d_margin_ = nullptr;      // [1] top-2 logit margin for adaptive MTP gating
+    int* d_hist_ = nullptr;          // [kMaxVerify * 256]
     std::string dump_profile_path_;
     std::vector<uint64_t> expert_counts_;   // [kMoeLayers * kExperts] when LAMINA_DUMP_PROFILE is set
     void* sampler_scratch_ = nullptr;
     void* argmax_scratch_ = nullptr;
 
     // GPU 0 MoE staging
-    float* d0_x_gather_ = nullptr;     // [8 * kExpertLatent]
-    int* d0_gather_idx_ = nullptr;     // [8]
-    uint8_t* d0_lat_q8_ = nullptr;     // [768/32 * 36 * kPromptChunk] pre-quantized latent
-    uint8_t* d0_lat_tc_ = nullptr;     // [768/32 * 36 * kPromptChunk] TC-packed latent
-    uint8_t* d0_moe_hq8_ = nullptr;    // [kNemoPromptRows * (4096/32) * 36] grouped hidden Q8_1
+    float* d0_x_gather_ = nullptr;    // [8 * kExpertLatent]
+    int* d0_gather_idx_ = nullptr;    // [8]
+    uint8_t* d0_lat_q8_ = nullptr;    // [768/32 * 36 * kPromptChunk] pre-quantized latent
+    uint8_t* d0_lat_tc_ = nullptr;    // [768/32 * 36 * kPromptChunk] TC-packed latent
+    uint8_t* d0_moe_hq8_ = nullptr;   // [kNemoPromptRows * (4096/32) * 36] grouped hidden Q8_1
     TcMoeMeta* d0_tc_meta_ = nullptr;
     TcMoeMeta* h0_tc_meta_ = nullptr;
-    float* d0_mid_tmp_ = nullptr;      // [8 * kExpertHidden]
-    float* d0_out_tmp_ = nullptr;      // [8 * kExpertLatent]
-    float* d0_scatter_src_ = nullptr;  // [kPromptChunk * kTopK * kExpertLatent]
-    int* d0_scatter_idx_ = nullptr;    // [kPromptChunk * kTopK]
+    float* d0_mid_tmp_ = nullptr;       // [8 * kExpertHidden]
+    float* d0_out_tmp_ = nullptr;       // [8 * kExpertLatent]
+    float* d0_scatter_src_ = nullptr;   // [kPromptChunk * kTopK * kExpertLatent]
+    int* d0_scatter_idx_ = nullptr;     // [kPromptChunk * kTopK]
 
     // Preallocated CPU scratch for zero-alloc n==1 MoE decode
     static constexpr int kCpuBatch = 8;   // tokens of an expert to a job, at most
@@ -242,12 +240,12 @@ private:
     void cpu_experts(const ExpertLayer& el, int n, int dst_offset, const std::function<void()>& launch = {});
 
     // Pinned host buffers for fast D2H/H2D MoE dispatch
-    int* h_ids_ = nullptr;             // [kPromptChunk * kTopK]
-    float* h_latent_ = nullptr;        // [kPromptChunk * kExpertLatent]
-    float* mapped_scatter_ = nullptr; // main GPU view of the pinned results for decode
-    float* h_scatter_src_ = nullptr;   // [kPromptChunk * kTopK * kExpertLatent]
-    uint16_t* h_scatter_f16_ = nullptr; // [kPromptChunk * kTopK * kExpertLatent] FP16 pinned prefill scatter
-    int* h_scatter_idx_ = nullptr;     // [kPromptChunk * kTopK]
+    int* h_ids_ = nullptr;                // [kPromptChunk * kTopK]
+    float* h_latent_ = nullptr;           // [kPromptChunk * kExpertLatent]
+    float* mapped_scatter_ = nullptr;     // main GPU view of the pinned results for decode
+    float* h_scatter_src_ = nullptr;      // [kPromptChunk * kTopK * kExpertLatent]
+    uint16_t* h_scatter_f16_ = nullptr;   // [kPromptChunk * kTopK * kExpertLatent] FP16 pinned prefill scatter
+    int* h_scatter_idx_ = nullptr;        // [kPromptChunk * kTopK]
 
     struct Group {
         int expert = 0;
@@ -359,8 +357,8 @@ private:
     };
     BlockGraph graphs_[kMaxVerify][kNBlocks];
     void run_moe_layer(int moe_idx, int n);
-    void run_mixer(const Block& b, int bucket, int n, bool save_snapshots,
-                   bool skip_mixer_read = false, const Block* next_blk = nullptr, bool fuse_readout = false);
+    void run_mixer(const Block& b, int bucket, int n, bool save_snapshots, bool skip_mixer_read = false,
+                   const Block* next_blk = nullptr, bool fuse_readout = false);
     void run_mtp_moe(const Block& b);
     void run_block(int bi, int bucket, int n, bool save_snapshots);
 };

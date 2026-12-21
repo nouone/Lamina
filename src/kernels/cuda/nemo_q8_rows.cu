@@ -20,8 +20,7 @@ void require(bool ok, const char* what) {
 }
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess)
-        throw std::runtime_error(std::string("nemo_q8_rows ") + what + ": " + cudaGetErrorString(e));
+    if (e != cudaSuccess) throw std::runtime_error(std::string("nemo_q8_rows ") + what + ": " + cudaGetErrorString(e));
 }
 
 struct Group {
@@ -79,9 +78,9 @@ __global__ void pack_kernel(const float* __restrict__ x, int8_t* __restrict__ q,
 
 // `Lanes` lanes sum one output row.
 template <int Rows, int Lanes, int Threads>
-__global__ void __launch_bounds__(Threads)
-mul_kernel(const __grid_constant__ JobTable t, int count, const Group* __restrict__ xq, const float* __restrict__ xd,
-           int nb) {
+__global__ void __launch_bounds__(Threads) mul_kernel(const __grid_constant__ JobTable t, int count,
+                                                      const Group* __restrict__ xq, const float* __restrict__ xd,
+                                                      int nb) {
     int job = count - 1;
     while (int(blockIdx.x) < t.first[job]) --job;
     const int n_out = t.n_out[job];
@@ -122,8 +121,7 @@ void launch(JobTable& t, int count, const Group* xq, const float* xd, int nb, cu
     mul_kernel<Rows, Lanes, Threads><<<blocks, Threads, 0, s>>>(t, count, xq, xd, nb);
 }
 
-template <int Rows>
-void select(JobTable& t, int count, const Group* xq, const float* xd, int nb, cudaStream_t s) {
+template <int Rows> void select(JobTable& t, int count, const Group* xq, const float* xd, int nb, cudaStream_t s) {
     // Long rows (n_in 12288) keep more CTAs busy with fewer lanes to a row.
     if (nb > 192) launch<Rows, 8, 128>(t, count, xq, xd, nb, s);
     else launch<Rows, 32, 64>(t, count, xq, xd, nb, s);
@@ -138,9 +136,9 @@ __device__ __forceinline__ void mma32(int (&d)[4], int a, int b, int c, int e, i
 // The tensor-core product for prompt chunks: MT outputs by 8192 / MT tokens to a CTA. The CTAs that share weights
 // are neighbours in the grid, so they run together and find the weights in L2.
 template <int MT>
-__global__ void __launch_bounds__(256)
-tc_kernel(const uint4* __restrict__ W, const __half* __restrict__ Wd, int nb, const uint32_t* __restrict__ Xq,
-          const float* __restrict__ Xd, float* __restrict__ Y, int M, int N) {
+__global__ void __launch_bounds__(256) tc_kernel(const uint4* __restrict__ W, const __half* __restrict__ Wd, int nb,
+                                                 const uint32_t* __restrict__ Xq, const float* __restrict__ Xd,
+                                                 float* __restrict__ Y, int M, int N) {
     constexpr int NT = 8192 / MT, WX = NT / 32;
     const int bm = blockIdx.y * MT, bn = blockIdx.x * NT;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -181,15 +179,22 @@ tc_kernel(const uint4* __restrict__ W, const __half* __restrict__ Wd, int nb, co
     auto stage = [&](int s, int kb) {
         if (ra < MT) {
             uint32_t* o = sA[s][ra] + ha * 4;
-            o[0] = qa.x; o[1] = qa.y; o[2] = qa.z; o[3] = qa.w;
+            o[0] = qa.x;
+            o[1] = qa.y;
+            o[2] = qa.z;
+            o[3] = qa.w;
             if (((kb >> 2) & 1) == ha) {
                 const unsigned v = (kb & 2) ? scales.y : scales.x;
                 sAd[s][ra] = __half2float(__ushort_as_half((unsigned short) (v >> ((kb & 1) * 16))));
             }
         }
         uint32_t* o = sB[s][cb] + hb * (8 / CT);
-        o[0] = qb.x; o[1] = qb.y;
-        if constexpr (CT == 2) { o[2] = qb.z; o[3] = qb.w; }
+        o[0] = qb.x;
+        o[1] = qb.y;
+        if constexpr (CT == 2) {
+            o[2] = qb.z;
+            o[3] = qb.w;
+        }
         if (hb == 0) sBd[s][cb] = db;
     };
     fetch(0);
@@ -302,7 +307,7 @@ void nemo_q8_rows_tc(const void* weights, const void* packed, float* y, int n_in
                                                                     n_out, rows);
     else
         tc_kernel<64><<<dim3((rows + 127) / 128, (n_out + 63) / 64), 256, 0, s>>>(reinterpret_cast<const uint4*>(w), d,
-                                                                                   nb, q, qd, y, n_out, rows);
+                                                                                  nb, q, qd, y, n_out, rows);
     check("tensor-core product");
 }
 

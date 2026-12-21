@@ -46,8 +46,8 @@ struct ModelSpec {
 /// one entry of a master config's "models" (read_models): the model's name and the profile it runs
 struct ModelEntry {
     ModelSpec spec;
-    json cfg;          ///< its own profile (a referenced config's content, or the entry's own object)
-    std::string path;  ///< the referenced config's path ("" for an entry that carries its profile)
+    json cfg;           ///< its own profile (a referenced config's content, or the entry's own object)
+    std::string path;   ///< the referenced config's path ("" for an entry that carries its profile)
 };
 
 /// a master config's "models": each entry's profile read and its names settled. A config without "models" is one
@@ -98,9 +98,9 @@ enum class JoinOutcome { kGranted, kQueueFull, kTimeout, kLeft, kLoadFailed };
 
 struct JoinResult {
     JoinOutcome outcome = JoinOutcome::kLoadFailed;
-    std::string error;   ///< kLoadFailed's reason (also kLeft's)
-    ModelLease lease;    ///< valid when kGranted
-    double waited_s = 0; ///< time in the queue
+    std::string error;     ///< kLoadFailed's reason (also kLeft's)
+    ModelLease lease;      ///< valid when kGranted
+    double waited_s = 0;   ///< time in the queue
 };
 
 class ModelRouter {

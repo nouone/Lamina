@@ -876,7 +876,8 @@ std::string model_file_problem(const std::string& path, const FileCheckOptions& 
             case ModelFamily::HyV4Flash: return hy4_file_problem(GgufModel(shards), o);
             case ModelFamily::Inkling2: return inkling2_file_problem(GgufModel(shards), o);
             case ModelFamily::Gemma4: return gemma4_file_problem(GgufModel(shards));
-            case ModelFamily::NemoChonk: return {};   // (its loader checks the file; nemochonk_file_problem is upstream's engine's)
+            case ModelFamily::NemoChonk:
+                return {};   // (its loader checks the file; nemochonk_file_problem is upstream's engine's)
             default: return flash_file_problem(shards, o);
         }
     } catch (const std::exception& e) {

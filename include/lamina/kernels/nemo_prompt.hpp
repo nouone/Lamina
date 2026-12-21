@@ -1,7 +1,7 @@
 #pragma once
 
-#include <cstdint>
 #include <cstddef>
+#include <cstdint>
 
 namespace lamina::kernels {
 
@@ -20,12 +20,11 @@ static_assert(sizeof(NemoPromptBatch) + 32 < 4096);
 // IQ2_S, IQ3_XXS and IQ3_S on integer tensor cores. Rows must be a multiple
 // of 32, outputs a multiple of 16. Each scratch uses 36 bytes per
 // 32 values. Weight rows are sliced to fit wbuf without splitting K.
-void nemo_mma_prompt(int type, const void* weights, const float* x, float* y, int width, int outputs,
-                     int rows, void* wbuf, size_t wbytes, void* xbuf, size_t xbytes, void* stream);
+void nemo_mma_prompt(int type, const void* weights, const float* x, float* y, int width, int outputs, int rows,
+                     void* wbuf, size_t wbytes, void* xbuf, size_t xbytes, void* stream);
 
 // Eight-token Q8_0 projections with the native four-warp sum order.
-void nemo_q80_prompt(const void* weights, const void* packed, float* y, int width, int outputs, int rows,
-                     void* stream);
+void nemo_q80_prompt(const void* weights, const void* packed, float* y, int width, int outputs, int rows, void* stream);
 
 // Pack already quantized latent rows in tile order. Both projections
 // consume 8 interleaved Q8_1 rows per tile, with FP32 copies of the scales.
@@ -36,8 +35,8 @@ void nemo_prompt_tiles(const NemoPromptBatch& batch, bool up, const void* packed
 // Scratch holds [nb * rows * 8] uint32_t qs followed by [nb * rows] float scales
 // (exact 36 bytes per 32 values, fitting in Work::mid with zero weight scratch).
 void nemo_tc_pack_act(const float* x, void* packed, int width, int rows, bool relu2, void* stream);
-void nemo_tc_dense(int type, const void* weights, const void* packed, float* y, int width, int outputs,
-                   int rows, void* stream, bool soa = false);
+void nemo_tc_dense(int type, const void* weights, const void* packed, float* y, int width, int outputs, int rows,
+                   void* stream, bool soa = false);
 
 // Load-time zero-extra-VRAM SOA repacking into Iq3Tile32 (IQ3_XXS), Iq2sTile32 (IQ2_S),
 // Iq3sTile32 (IQ3_S), or Q80Tile32 (Q8_0). If n_out_orig < n_out_pad (multiple of 32),
@@ -47,8 +46,8 @@ void nemo_repack_iq_soa(int type, const void* src, void* dst, int n_in, int n_ou
 // In-place repack of N contiguous IQ3_XXS expert blobs (up [4096,768] at offset 0, down [768,4096] at down_off).
 void nemo_repack_iq3_experts_inplace(uint8_t* base, int n_experts, size_t down_off, size_t blob_bytes, void* stream);
 // Coalesced SOA GEMV fallback for n != 2 decode rows (IQ3_XXS / IQ2_S / IQ3_S / Q8_0).
-void nemo_iq_mmvq_soa(int type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
-                      int ncols, void* stream);
+void nemo_iq_mmvq_soa(int type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                      void* stream);
 
 // Several SOA projections of the same Q8_1 input, with separate token-major outputs.
 inline constexpr int kNemoSoaJobs = 6;
@@ -58,8 +57,7 @@ struct NemoSoaJob {
     int type;
     int outputs;
 };
-void nemo_iq_mmvq_soa_jobs(const NemoSoaJob* jobs, int count, const void* x_q8_1, int width,
-                           int rows, void* stream);
+void nemo_iq_mmvq_soa_jobs(const NemoSoaJob* jobs, int count, const void* x_q8_1, int width, int rows, void* stream);
 // Single-CTA greedy argmax with top-2 logit margin (max1 - max2) for adaptive MTP draft gating.
 void nemo_argmax_margin(const float* logits, int n_vocab, int32_t* out_idx, float* out_margin, void* stream);
 
@@ -72,20 +70,17 @@ struct NemoTcMoETile {
     int32_t row_off;
     int32_t count;
 };
-void nemo_tc_moe_up_iq3_xxs(const NemoTcMoETile* tiles, int ntiles, const int32_t* tok_ids,
-                            const void* lat_packed, int n_tok, void* hid_packed, int total_rows,
-                            void* stream, bool soa = false);
-void nemo_tc_moe_down_iq3_xxs(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids,
-                              const void* hid_packed, int total_rows, float* dst, void* stream,
-                              bool soa = false);
+void nemo_tc_moe_up_iq3_xxs(const NemoTcMoETile* tiles, int ntiles, const int32_t* tok_ids, const void* lat_packed,
+                            int n_tok, void* hid_packed, int total_rows, void* stream, bool soa = false);
+void nemo_tc_moe_down_iq3_xxs(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids, const void* hid_packed,
+                              int total_rows, float* dst, void* stream, bool soa = false);
 
 // MXFP4 experts on the same tiles: the weight rows are GGUF block_mxfp4 and are
 // read in place (no repack).  The up projection fuses clamped_relu2 and packs
 // its hidden rows as Q8_1 tensor-core activations, matching the IQ3_XXS pair.
-void nemo_tc_moe_up_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* tok_ids,
-                          const void* lat_packed, int n_tok, void* hid_packed, int total_rows,
-                          void* stream);
-void nemo_tc_moe_down_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids,
-                            const void* hid_packed, int total_rows, float* dst, void* stream);
+void nemo_tc_moe_up_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* tok_ids, const void* lat_packed,
+                          int n_tok, void* hid_packed, int total_rows, void* stream);
+void nemo_tc_moe_down_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids, const void* hid_packed,
+                            int total_rows, float* dst, void* stream);
 
 }   // namespace lamina::kernels

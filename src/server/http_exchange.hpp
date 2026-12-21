@@ -19,7 +19,7 @@
 namespace lamina {
 class HttpServer;
 class ModelLease;
-}
+}   // namespace lamina
 
 namespace lamina::http {
 

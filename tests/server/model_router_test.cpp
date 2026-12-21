@@ -18,9 +18,7 @@ using namespace lamina;
 
 namespace {
 
-std::vector<ModelSpec> two() {
-    return {{"alpha", {"a2"}}, {"beta", {}}};
-}
+std::vector<ModelSpec> two() { return {{"alpha", {"a2"}}, {"beta", {}}}; }
 
 /// the load hook: records what it built and ended, in order; may fail one model
 struct Loader {
@@ -75,7 +73,7 @@ int main() {
                 done = true;
             });
             std::this_thread::sleep_for(std::chrono::milliseconds(300));
-            CHECK(!done.load());             // not swapped while model 0's request runs
+            CHECK(!done.load());   // not swapped while model 0's request runs
             CHECK(r.current() == 0);
             CHECK(r.waiting() == 1);
             j0.lease.release();

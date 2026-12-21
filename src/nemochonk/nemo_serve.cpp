@@ -39,8 +39,7 @@ public:
         if (!enabled()) return;
         set(start, ids.data() + start, stop - start);
         const bool end = stop == ids.size();
-        if (stop == boundary || start / every_ != stop / every_ || (end && stop >= 512))
-            checkpoint(stop, nullptr, end);
+        if (stop == boundary || start / every_ != stop / every_ || (end && stop >= 512)) checkpoint(stop, nullptr, end);
     }
 
     void report() {
@@ -103,9 +102,7 @@ using Clock = std::chrono::steady_clock;
 namespace proto = lamina::program::proto;
 using lamina::program::serve_print;
 
-double ms_since(Clock::time_point t0) {
-    return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-}
+double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
 
 struct Args {
     std::string model;
@@ -221,20 +218,21 @@ int parse_args(int argc, char** argv, Args& o) {
             for (const int32_t d : lamina::program::parse_ids(v)) o.tier_devs.push_back(int(d));
         } else if (a == "--no-graph") {
             o.use_graphs = false;
-        } else if (o.cache.parse(a, [&] {
-                       const char* value = next();
-                       return std::string(value ? value : "");
-                   }, false)) {
+        } else if (o.cache.parse(
+                       a,
+                       [&] {
+                           const char* value = next();
+                           return std::string(value ? value : "");
+                       },
+                       false)) {
             if (i >= argc) return 2;
-        } else if (a == "--file-cache" || a == "--no-file-cache" ||
-                   a == "--arena-place" || a == "--no-arena-place" || a == "--kv-grow" ||
-                   a == "--no-kv-grow" || a == "--vision" || a == "--ssd-keepalive" ||
+        } else if (a == "--file-cache" || a == "--no-file-cache" || a == "--arena-place" || a == "--no-arena-place" ||
+                   a == "--kv-grow" || a == "--no-kv-grow" || a == "--vision" || a == "--ssd-keepalive" ||
                    a == "--no-ssd-keepalive" || a == "--tier-doorbell") {
             // Accepted for compatibility with lamina server defaults
-        } else if (a == "--prefill" || a == "--prefill-min" || a == "--prefill-pass" ||
-                   a == "--arena-pin" || a == "--park-mib" || a == "--prompt-cache-disk" ||
-                   a == "--prompt-cache-disk-gib" || a == "--spec-min-p" ||
-                   a == "--spec-lookup" || a == "--warm-ms" || a == "--prefill-lend" ||
+        } else if (a == "--prefill" || a == "--prefill-min" || a == "--prefill-pass" || a == "--arena-pin" ||
+                   a == "--park-mib" || a == "--prompt-cache-disk" || a == "--prompt-cache-disk-gib" ||
+                   a == "--spec-min-p" || a == "--spec-lookup" || a == "--warm-ms" || a == "--prefill-lend" ||
                    a == "--adapt-every" || a == "--drafter" || a == "--mtp" || a == "--emb") {
             if (!next()) return 2;
         } else {
@@ -249,17 +247,15 @@ int parse_args(int argc, char** argv, Args& o) {
     return 0;
 }
 
-void prefill_prompt(NemoEngine& E, const std::vector<int32_t>& ids, size_t reuse,
-                    const std::function<bool()>& stopped, const std::function<void(size_t)>& on_pp,
-                    NemoCache* cache = nullptr) {
+void prefill_prompt(NemoEngine& E, const std::vector<int32_t>& ids, size_t reuse, const std::function<bool()>& stopped,
+                    const std::function<void(size_t)>& on_pp, NemoCache* cache = nullptr) {
     const size_t total = ids.size();
     // End a chunk at the same 64-row checkpoint as small prompts. The
     // checkpoint must leave 128..191 tokens even with wider prompt buffers.
     const size_t boundary = on_pp && total >= 512 ? (total - 128) / 64 * 64 : 0;
     // A restored state does not depend on the former continuation. Replace
     // its last draft KV row with the pair from the new continuation.
-    if (reuse && reuse < total && E.use_mtp)
-        E.mtp_prefill_cache(ids.data() + reuse, E.d_mtp_h(), int(reuse - 1), 1);
+    if (reuse && reuse < total && E.use_mtp) E.mtp_prefill_cache(ids.data() + reuse, E.d_mtp_h(), int(reuse - 1), 1);
     size_t i = reuse;
     while (i < total) {
         if (stopped && stopped()) return;
@@ -427,13 +423,12 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
         if (gap_on && produced > 0) {
             const double c = double(produced);
             const double wall = decode_ms / c;
-            const double measured =
-                (gap_draft + gap_verify + gap_sample + gap_emit + gap_append) / c;
+            const double measured = (gap_draft + gap_verify + gap_sample + gap_emit + gap_append) / c;
             std::fprintf(stderr,
                          "[nemo-gap] %lld tokens: wall %.3f ms/token; draft %.3f, verify %.3f, "
                          "sample %.3f, emit %.3f, append %.3f; rest %.3f; offered %lld kept %lld\n",
-                         (long long)produced, wall, gap_draft / c, gap_verify / c, gap_sample / c,
-                         gap_emit / c, gap_append / c, wall - measured, offered_total, kept_total);
+                         (long long) produced, wall, gap_draft / c, gap_verify / c, gap_sample / c, gap_emit / c,
+                         gap_append / c, wall - measured, offered_total, kept_total);
         }
         cache.report();
         lamina::program::print_done({produced, ids.size(), prompt_ms, decode_ms, finish, kept_total, offered_total,
@@ -461,8 +456,8 @@ int run(int argc, char** argv) {
 
     auto model = std::make_unique<NemoModel>();
     std::string err;
-    if (!load_model(o.model, *model, gpu0, gpu1, double(o.max_ctx), o.fp8_kv, o.use_mtp,
-                    o.expert_vram, o.profile, o.learn, err)) {
+    if (!load_model(o.model, *model, gpu0, gpu1, double(o.max_ctx), o.fp8_kv, o.use_mtp, o.expert_vram, o.profile,
+                    o.learn, err)) {
         std::fprintf(stderr, "lamina nemochonk: %s\n", err.c_str());
         return 1;
     }
@@ -544,9 +539,9 @@ int run(int argc, char** argv) {
     std::fprintf(stderr,
                  "lamina nemochonk: pp=%zu (%.1f ms, %.1f t/s)  tg=%d (%.1f ms, %.1f t/s)  "
                  "mtp=%d/%d  hit=%.1f%% (gpu0=%.1f%% gpu1=%.1f%% cpu=%.1f%%)\n",
-                 prompt.size(), pp_ms, prompt.size() * 1000.0 / std::max(pp_ms, 0.1),
-                 produced, dec_ms, produced * 1000.0 / std::max(dec_ms, 0.1),
-                 kept_total, offered_total, gpu_hit, g0_hit, g1_hit, 100.0 - gpu_hit);
+                 prompt.size(), pp_ms, prompt.size() * 1000.0 / std::max(pp_ms, 0.1), produced, dec_ms,
+                 produced * 1000.0 / std::max(dec_ms, 0.1), kept_total, offered_total, gpu_hit, g0_hit, g1_hit,
+                 100.0 - gpu_hit);
     return 0;
 }
 

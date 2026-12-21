@@ -2,11 +2,11 @@
 // Ported directly from basalt-nemochonk-nano (MIT) with self-contained warp helpers for sm_86;120.
 #include "nemo_types.hpp"
 
+#include <cub/block/block_radix_sort.cuh>
+#include <cub/block/block_scan.cuh>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <math_constants.h>
-#include <cub/block/block_radix_sort.cuh>
-#include <cub/block/block_scan.cuh>
 
 #include <algorithm>
 #include <stdexcept>
@@ -34,10 +34,7 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
-template <class T>
-__device__ __forceinline__ void store_vec(void* dst, T val) {
-    *reinterpret_cast<T*>(dst) = val;
-}
+template <class T> __device__ __forceinline__ void store_vec(void* dst, T val) { *reinterpret_cast<T*>(dst) = val; }
 
 struct Piece {
     float peak, denominator;
@@ -50,7 +47,8 @@ void check(cudaError_t e) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("nemochonk attention: ") + cudaGetErrorString(e));
 }
 
-__device__ __forceinline__ void store_stage(int i, int pos, const float* k, const float* v, const float* ik, BF* cache) {
+__device__ __forceinline__ void store_stage(int i, int pos, const float* k, const float* v, const float* ik,
+                                            BF* cache) {
     BF* r = cache + size_t(pos) * row;
     r[i] = __float2bfloat16_rn(k[i]);
     r[dim + i] = __float2bfloat16_rn(v[i]);
@@ -80,8 +78,8 @@ __device__ __forceinline__ __nv_fp8x4_e4m3 quantize4(const float* x, float& scal
     return __nv_fp8x4_e4m3(make_float4(v.x * inv, v.y * inv, v.z * inv, v.w * inv));
 }
 
-__device__ __forceinline__ void store_fp8_stage(int lane, int group, const float* k, const float* v,
-                                                const float* ik, Fp8Row& dst) {
+__device__ __forceinline__ void store_fp8_stage(int lane, int group, const float* k, const float* v, const float* ik,
+                                                Fp8Row& dst) {
     const float* input = group < 2 ? k : group < 4 ? v : ik;
     const int first = (group & 1) * 128 + 4 * lane;
     float scale;
@@ -100,8 +98,8 @@ __global__ void store_fp8_kernel(const int* pos, const float* k, const float* v,
     store_fp8_stage(threadIdx.x % 32, threadIdx.x / 32, k + r * dim, v + r * dim, ik + r * index_dim, cache[pos[r]]);
 }
 
-__device__ __forceinline__ void index_query_stage(int lane, int head, const float* iq, const float* iw,
-                                                  float* query, float* weights) {
+__device__ __forceinline__ void index_query_stage(int lane, int head, const float* iq, const float* iw, float* query,
+                                                  float* weights) {
     const int i = head * index_dim + 4 * lane;
     float scale;
     const auto packed = quantize4(iq + i, scale);
@@ -171,10 +169,14 @@ struct Selection {
     int ids[top];
 };
 
-__device__ __forceinline__ void choose(int tid, const uint32_t* keys, int n, int* out, Selection& s, const int* remap = nullptr) {
+__device__ __forceinline__ void choose(int tid, const uint32_t* keys, int n, int* out, Selection& s,
+                                       const int* remap = nullptr) {
     if (n <= top && !remap) return;
     auto& a = s.radix;
-    if (tid == 0) { s.prefix = 0; s.need = top; }
+    if (tid == 0) {
+        s.prefix = 0;
+        s.need = top;
+    }
     const int lane = tid % 32, warp = tid / 32;
     uint32_t mask = 0;
 #pragma unroll
@@ -232,13 +234,19 @@ __device__ __forceinline__ void choose(int tid, const uint32_t* keys, int n, int
         gt += __popc(__ballot_sync(0xffffffffu, key > cut));
         eq += __popc(__ballot_sync(0xffffffffu, j + lane < end && key == cut));
     }
-    if (lane == 0) { a.gt[warp] = gt; a.eq[warp] = eq; }
+    if (lane == 0) {
+        a.gt[warp] = gt;
+        a.eq[warp] = eq;
+    }
     __syncthreads();
     gt = 0;
     eq = top - s.need;
 #pragma unroll
     for (int w = 0; w < warps; ++w) {
-        if (w < warp) { gt += a.gt[w]; eq += a.eq[w]; }
+        if (w < warp) {
+            gt += a.gt[w];
+            eq += a.eq[w];
+        }
     }
     const unsigned lower = (1u << lane) - 1;
     for (int j = begin; j < end; j += 32) {
@@ -291,8 +299,7 @@ __global__ void filter_hist(const int* pos, const uint32_t* keys, int stride, Fi
     const int n = pos[r] + 1;
     if (start >= n) return;
 #pragma unroll
-    for (int i = tid; i < filter_bins; i += select_threads)
-        bins[i] = 0;
+    for (int i = tid; i < filter_bins; i += select_threads) bins[i] = 0;
     __syncthreads();
 #pragma unroll
     for (int j = start + tid; j < start + filter_span; j += select_threads)
@@ -300,12 +307,10 @@ __global__ void filter_hist(const int* pos, const uint32_t* keys, int stride, Fi
     __syncthreads();
     int counts[4];
 #pragma unroll
-    for (int i = 0; i < 4; i++)
-        counts[i] = bins[tid * 4 + i];
+    for (int i = 0; i < 4; i++) counts[i] = bins[tid * 4 + i];
     Scan(storage).InclusiveSum(counts, counts);
 #pragma unroll
-    for (int i = 0; i < 4; i++)
-        filters[r].hist[tile_id][tid * 4 + i] = counts[i];
+    for (int i = 0; i < 4; i++) filters[r].hist[tile_id][tid * 4 + i] = counts[i];
 }
 
 __global__ void filter_cut(const int* pos, Filter* filters) {
@@ -424,8 +429,7 @@ __global__ void shared_index(const int* __restrict__ positions, int bucket, cons
                 float dot = (v.x * key.x + v.y * key.y) + (v.z * key.z + v.w * key.w);
 #pragma unroll
                 for (int i = 0; i < 6; i++) {
-                    if (((t + 1) & ((2 << i) - 1)) == 0)
-                        dot = stack[i][c][h] + dot;
+                    if (((t + 1) & ((2 << i) - 1)) == 0) dot = stack[i][c][h] + dot;
                     else {
                         stack[i][c][h] = dot;
                         break;
@@ -448,8 +452,8 @@ __global__ void shared_index(const int* __restrict__ positions, int bucket, cons
 
 // Reuse each unpacked index key across several consecutive queries.
 template <int Rows, class T>
-__global__ void index_kernel(const int* positions, int bucket, const float* iq, const float* iw,
-                             const T* cache, uint32_t* scores) {
+__global__ void index_kernel(const int* positions, int bucket, const float* iq, const float* iw, const T* cache,
+                             uint32_t* scores) {
     const int lane = threadIdx.x % 32;
     const int j = blockIdx.x * 8 + threadIdx.x / 32;
     const int first = blockIdx.y * Rows;
@@ -560,52 +564,50 @@ __global__ void tile_kernel(const int* positions, const float* queries, const in
 #pragma unroll
         for (int h = 0; h < Group; ++h) pieces[(head + h) * parts + part].numerator[tid] = sum[h];
     } else {
-    float qv[Group][8];
-#pragma unroll
-    for (int h = 0; h < Group; ++h) {
-        const float* query = queries + (head + h) * dim;
-#pragma unroll
-        for (int d = 0; d < 8; ++d) {
-            qv[h][d] = query[lane + 32 * d];
-        }
-    }
-    for (int i = warp; i < n; i += 8) {
-        const int j = pos < top ? first + i : selected[r * top + first + i];
-        if (lane == 0) s_rows[i] = j;
+        float qv[Group][8];
 #pragma unroll
         for (int h = 0; h < Group; ++h) {
-            const float dot = warp_reduce_sum(dot_key(cache, j, lane, qv[h]));
-            if (lane == 0) s_weight[h][i] = dot * (1.f / 16.f);
+            const float* query = queries + (head + h) * dim;
+#pragma unroll
+            for (int d = 0; d < 8; ++d) {
+                qv[h][d] = query[lane + 32 * d];
+            }
         }
-    }
-    __syncthreads();
-    if (warp < Group) {
-        auto& p = pieces[(head + warp) * parts + part];
-        float* w = s_weight[warp];
-        const float a = lane < n ? w[lane] : -CUDART_INF_F;
-        const float b = lane + 32 < n ? w[lane + 32] : -CUDART_INF_F;
-        const float peak = warp_max(fmaxf(a, b));
-        const float u = expf(a - peak), v = expf(b - peak);
-        const float denom = warp_reduce_sum(u + v);
-        w[lane] = u;
-        w[lane + 32] = v;
-        if (lane == 0) {
-            p.peak = peak;
-            p.denominator = denom;
+        for (int i = warp; i < n; i += 8) {
+            const int j = pos < top ? first + i : selected[r * top + first + i];
+            if (lane == 0) s_rows[i] = j;
+#pragma unroll
+            for (int h = 0; h < Group; ++h) {
+                const float dot = warp_reduce_sum(dot_key(cache, j, lane, qv[h]));
+                if (lane == 0) s_weight[h][i] = dot * (1.f / 16.f);
+            }
         }
-    }
-    __syncthreads();
-    float sum[Group]{};
+        __syncthreads();
+        if (warp < Group) {
+            auto& p = pieces[(head + warp) * parts + part];
+            float* w = s_weight[warp];
+            const float a = lane < n ? w[lane] : -CUDART_INF_F;
+            const float b = lane + 32 < n ? w[lane + 32] : -CUDART_INF_F;
+            const float peak = warp_max(fmaxf(a, b));
+            const float u = expf(a - peak), v = expf(b - peak);
+            const float denom = warp_reduce_sum(u + v);
+            w[lane] = u;
+            w[lane + 32] = v;
+            if (lane == 0) {
+                p.peak = peak;
+                p.denominator = denom;
+            }
+        }
+        __syncthreads();
+        float sum[Group]{};
 #pragma unroll 8
-    for (int i = 0; i < n; ++i) {
-        const float value = get_value(cache, s_rows[i], tid);
+        for (int i = 0; i < n; ++i) {
+            const float value = get_value(cache, s_rows[i], tid);
 #pragma unroll
-        for (int h = 0; h < Group; ++h)
-            sum[h] = fmaf(s_weight[h][i], value, sum[h]);
-    }
+            for (int h = 0; h < Group; ++h) sum[h] = fmaf(s_weight[h][i], value, sum[h]);
+        }
 #pragma unroll
-    for (int h = 0; h < Group; ++h)
-        pieces[(head + h) * parts + part].numerator[tid] = sum[h];
+        for (int h = 0; h < Group; ++h) pieces[(head + h) * parts + part].numerator[tid] = sum[h];
     }
 }
 
@@ -643,11 +645,10 @@ constexpr int max_scores = 2 << 20;
 
 __device__ __forceinline__ void attn_mma_f16(float (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                              uint32_t b0, uint32_t b1) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 #if __CUDA_ARCH__ < 890
@@ -672,10 +673,10 @@ __device__ __forceinline__ void unpack4_h2(__nv_fp8x4_e4m3 x, __half2 sc2, __hal
 
 // Prefill Flash-Online-Softmax MQA kernel for Fp8Row: 1 CTA (4 warps = 128 threads) per query,
 // computing all 16 MQA heads simultaneously on FP16 Tensor Cores (FP32 accumulation) with zero Piece traffic.
-__global__ void __launch_bounds__(128)
-flash_mqa_fp8_kernel(const int* __restrict__ positions, const float* __restrict__ queries,
-                     const int* __restrict__ selected, const Fp8Row* __restrict__ cache,
-                     float* __restrict__ out) {
+__global__ void __launch_bounds__(128) flash_mqa_fp8_kernel(const int* __restrict__ positions,
+                                                            const float* __restrict__ queries,
+                                                            const int* __restrict__ selected,
+                                                            const Fp8Row* __restrict__ cache, float* __restrict__ out) {
     const int r = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -688,8 +689,8 @@ flash_mqa_fp8_kernel(const int* __restrict__ positions, const float* __restrict_
 
     __shared__ uint32_t sQ[16][128];   // 16 x 256 FP16 (8 KB)
     union KVBuf {
-        uint32_t k[32][132];           // 32 x 256 FP16 (16.9 KB)
-        __half v[256][34];             // 256 x 32 FP16 (17.4 KB, 4-byte aligned rows)
+        uint32_t k[32][132];   // 32 x 256 FP16 (16.9 KB)
+        __half v[256][34];     // 256 x 32 FP16 (17.4 KB, 4-byte aligned rows)
     };
     __shared__ KVBuf sKV;
     union ScoreBuf {
@@ -876,8 +877,8 @@ flash_mqa_fp8_kernel(const int* __restrict__ positions, const float* __restrict_
 }
 
 template <class T>
-void attend(const int* pos, int bucket, const float* q, const float* iq, const float* iw, const T* kv,
-            void* scratch, float* out, cudaStream_t stream, int n, Work* workspace) {
+void attend(const int* pos, int bucket, const float* q, const float* iq, const float* iw, const T* kv, void* scratch,
+            float* out, cudaStream_t stream, int n, Work* workspace) {
     auto* pieces = static_cast<Piece*>(scratch);
     if (bucket <= top) {
         if constexpr (std::is_same_v<T, Fp8Row>) {
@@ -922,19 +923,21 @@ void attend(const int* pos, int bucket, const float* q, const float* iq, const f
             weights = scaled;
         }
         if (count % 16 == 0)
-            shared_index<<<dim3((bucket + 31) / 32, count / 16), 128, 0, stream>>>(pos + r, bucket, query, weights, kv, scores);
+            shared_index<<<dim3((bucket + 31) / 32, count / 16), 128, 0, stream>>>(pos + r, bucket, query, weights, kv,
+                                                                                   scores);
         else if (count % 4 == 0)
-            index_kernel<4><<<dim3((bucket + 7) / 8, count / 4), 256, 0, stream>>>(pos + r, bucket, query, weights, kv, scores);
+            index_kernel<4>
+                <<<dim3((bucket + 7) / 8, count / 4), 256, 0, stream>>>(pos + r, bucket, query, weights, kv, scores);
         else
-            index_kernel<1><<<dim3((bucket + 7) / 8, count), 256, 0, stream>>>(pos + r, bucket, query, weights, kv, scores);
+            index_kernel<1>
+                <<<dim3((bucket + 7) / 8, count), 256, 0, stream>>>(pos + r, bucket, query, weights, kv, scores);
         if (count <= filter_max_rows && bucket >= 32768 && bucket <= filter_span * filter_tiles)
             filtered_select(pos + r, scores, bucket, count, selected, scratch, stream);
-        else
-            select_kernel<<<count, select_threads, 0, stream>>>(pos + r, scores, bucket, selected);
+        else select_kernel<<<count, select_threads, 0, stream>>>(pos + r, scores, bucket, selected);
         if constexpr (std::is_same_v<T, Fp8Row>) {
             if (count >= 32) {
-                flash_mqa_fp8_kernel<<<count, 128, 0, stream>>>(
-                    pos + r, q + size_t(r) * heads * dim, selected, kv, out + size_t(r) * heads * dim);
+                flash_mqa_fp8_kernel<<<count, 128, 0, stream>>>(pos + r, q + size_t(r) * heads * dim, selected, kv,
+                                                                out + size_t(r) * heads * dim);
                 continue;
             }
         }
@@ -952,11 +955,12 @@ void attend(const int* pos, int bucket, const float* q, const float* iq, const f
 
 size_t attention_scratch_bytes(int capacity) {
     return query_tile * pieces_bytes +
-           (capacity > top ? size_t(std::min(max_scores, query_tile * capacity) + query_tile * top) * sizeof(uint32_t) : 0);
+           (capacity > top ? size_t(std::min(max_scores, query_tile * capacity) + query_tile * top) * sizeof(uint32_t)
+                           : 0);
 }
 
-void attention_store(const int* pos, const float* k, const float* v, const float* ik,
-                     uint16_t* cache, int n, cudaStream_t stream, bool fp8) {
+void attention_store(const int* pos, const float* k, const float* v, const float* ik, uint16_t* cache, int n,
+                     cudaStream_t stream, bool fp8) {
     if (fp8) {
         store_fp8_kernel<<<n, 160, 0, stream>>>(pos, k, v, ik, reinterpret_cast<Fp8Row*>(cache));
     } else {

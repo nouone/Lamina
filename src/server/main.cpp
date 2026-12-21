@@ -1380,10 +1380,11 @@ int run(int argc, char** argv) {
     // a master config (its "models" list): several models, one loaded at a time, chosen by each request's "model" (a
     // run with a model of its own - -m, a profile without "models" - stays the one-model server below)
     if (file_cfg.contains("models") && !cl.check && !cl.bench) {
-        if (jget(file_cfg, "args").is_array() || !jstr(file_cfg, "model").empty() ||
-            cl.settings.contains("model") || !cl.engine.empty())
-            usage_error("a config with \"models\" serves the models it lists: no -m, engine options or \"args\" of its own "
-                        "(each profile has its own)");
+        if (jget(file_cfg, "args").is_array() || !jstr(file_cfg, "model").empty() || cl.settings.contains("model") ||
+            !cl.engine.empty())
+            usage_error(
+                "a config with \"models\" serves the models it lists: no -m, engine options or \"args\" of its own "
+                "(each profile has its own)");
         json master = file_cfg;
         merge_settings(master, cl.settings);
         const ServerOptions so = server_options(master, cl);
@@ -1607,7 +1608,7 @@ std::shared_ptr<ModelHandle> build_model(const json& entry_cfg, const json& file
     settings_view(*svc, cfg, preset_base, cl);
     auto h = std::make_shared<ModelHandle>();
     h->svc = svc;
-    h->keep = tok;   // the Service borrows *tok: the tokenizer outlives it
+    h->keep = tok;     // the Service borrows *tok: the tokenizer outlives it
     svc->keep = tok;   // and outlives a request's reference to the Service, once the router drops this handle
     const std::shared_ptr<Engine> engine = st.engine;
     h->unload = [engine] { engine->close(); };
@@ -1666,38 +1667,39 @@ int serve_routed(json& file_cfg, const ServerOptions& so, const CommandLine& cl)
     // one monitor at a time: each model gets its own when it loads, and its Service closes it when the model is
     // swapped out (Service::~Service closes its telemetry) - so the Monitor follows the loaded model
     const auto lat = std::make_shared<prometheus::Latencies>();
-    ModelRouter router(specs, ModelRouter::Hooks{[&](int i) -> std::shared_ptr<ModelHandle> {
-        json cfg = profiles[(size_t) i];
-        // the server-level keys a profile does not set come from the master config; the profile's own win
-        json merged = file_cfg;
-        merged.erase("models");
-        merge_settings(merged, cfg);
-        json preset_base = json::object();
-        const bool mock = jstr(merged, "engine") == "mock";
-        std::shared_ptr<ModelHandle> h = build_model(merged, cfg, so, cl, mock, cl.bench, preset_base);
-        Service& s = *h->svc;
-        s.telemetry = std::make_shared<Telemetry>(
-            [&s] {
-                return json{{"tok_s", s.tok_s()},
-                            {"tok_s_mean", s.tok_s_mean()},
-                            {"prefill_tok_s_mean", s.prefill_tok_s_mean()}};
-            },
-            s.opt.gpu_index, s.opt.gpu_indices);
-        if (hub != nullptr) s.mcp = hub;
-        s.observe_latencies = [lat](std::optional<double> ttft, int64_t n, double decode_s, double total_s) {
-            lat->observe(ttft, n, decode_s, total_s);
-        };
-        return h;
-    }}, so.max_queue.is_null() ? std::nullopt : std::optional<int64_t>(so.max_queue.get<int64_t>()),
-                        so.queue_timeout.is_null() ? std::nullopt : std::optional<double>(so.queue_timeout.get<double>()));
+    ModelRouter router(
+        specs, ModelRouter::Hooks{[&](int i) -> std::shared_ptr<ModelHandle> {
+            json cfg = profiles[(size_t) i];
+            // the server-level keys a profile does not set come from the master config; the profile's own win
+            json merged = file_cfg;
+            merged.erase("models");
+            merge_settings(merged, cfg);
+            json preset_base = json::object();
+            const bool mock = jstr(merged, "engine") == "mock";
+            std::shared_ptr<ModelHandle> h = build_model(merged, cfg, so, cl, mock, cl.bench, preset_base);
+            Service& s = *h->svc;
+            s.telemetry = std::make_shared<Telemetry>(
+                [&s] {
+                    return json{{"tok_s", s.tok_s()},
+                                {"tok_s_mean", s.tok_s_mean()},
+                                {"prefill_tok_s_mean", s.prefill_tok_s_mean()}};
+                },
+                s.opt.gpu_index, s.opt.gpu_indices);
+            if (hub != nullptr) s.mcp = hub;
+            s.observe_latencies = [lat](std::optional<double> ttft, int64_t n, double decode_s, double total_s) {
+                lat->observe(ttft, n, decode_s, total_s);
+            };
+            return h;
+        }},
+        so.max_queue.is_null() ? std::nullopt : std::optional<int64_t>(so.max_queue.get<int64_t>()),
+        so.queue_timeout.is_null() ? std::nullopt : std::optional<double>(so.queue_timeout.get<double>()));
     // the first model in the list starts loaded: a request naming it runs at once, the others swap it in on demand
     // (the router says itself whether the load worked, on the console)
     if (!specs.empty()) {
         JoinResult first = router.join(0);
         if (first.outcome == JoinOutcome::kGranted)
             first.lease.release();   // loaded, nothing running: its next request is granted at once
-        else
-            log_line("the server starts without a loaded model: the first request naming one loads it");
+        else log_line("the server starts without a loaded model: the first request naming one loads it");
     }
     if (hub != nullptr) {
         log_line("starting " + std::to_string(hub->servers.size()) + " MCP server" +
@@ -1730,10 +1732,9 @@ int serve_routed(json& file_cfg, const ServerOptions& so, const CommandLine& cl)
     http.start();
     const int bound = http.port();
     const std::string here = host == "0.0.0.0" || host.empty() || host == "::" ? "127.0.0.1" : host;
-    say("ready: http://" + here + ":" + std::to_string(bound) +
-        "/v1  (routed: " + std::to_string(specs.size()) + " model" + (specs.size() == 1 ? "" : "s") +
-        ", one loaded at a time; a request's \"model\" picks it" + (truthy(site.api_key) ? ", API key required" : "") +
-        ")");
+    say("ready: http://" + here + ":" + std::to_string(bound) + "/v1  (routed: " + std::to_string(specs.size()) +
+        " model" + (specs.size() == 1 ? "" : "s") + ", one loaded at a time; a request's \"model\" picks it" +
+        (truthy(site.api_key) ? ", API key required" : "") + ")");
     say("       models: " + join(router.names(), ", ") +
         (router.current() >= 0 ? "  (loaded: " + router.id(router.current()) + ")" : "  (none loaded yet)"));
     if (!cl.bench)

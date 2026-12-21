@@ -1,9 +1,9 @@
 // src/kernels/cpu/mxfp4_avx512.cpp - MXFP4 rows against several tokens at once.
 //
-// ggml's x86 dot product for MXFP4 is AVX2 and takes one token, so each token decodes the weights again. Here 64 weights
-// (two blocks) are decoded once for up to eight tokens. The weights go into vpdpbusd's unsigned side with 16 added, and
-// each token's -16 * sum(x) is the sum it starts from, so the integer sums are ggml's. Lanes 0-7 hold what ggml's first
-// accumulator holds and lanes 8-15 its second, so the float sums round as ggml's do too.
+// ggml's x86 dot product for MXFP4 is AVX2 and takes one token, so each token decodes the weights again. Here 64
+// weights (two blocks) are decoded once for up to eight tokens. The weights go into vpdpbusd's unsigned side with 16
+// added, and each token's -16 * sum(x) is the sum it starts from, so the integer sums are ggml's. Lanes 0-7 hold what
+// ggml's first accumulator holds and lanes 8-15 its second, so the float sums round as ggml's do too.
 #include "lamina/kernels/cpu/mxfp4_avx512.hpp"
 
 #include "f16c.hpp"
@@ -17,8 +17,8 @@ namespace lamina::kernels::cpu {
 namespace {
 
 // No standard containers or algorithms here: the linker could keep this file's AVX-512 copy of them for every caller.
-constexpr int kTokens = 8;      // to a pass: their sums stay in registers
-constexpr int kMaxPairs = 64;   // n up to 4096
+constexpr int kTokens = 8;                    // to a pass: their sums stay in registers
+constexpr int kMaxPairs = 64;                 // n up to 4096
 constexpr size_t kWeights = 17, kActs = 34;   // block_mxfp4: e, 16 bytes of nibbles; block_q8_0: d (fp16), 32 int8
 
 struct ActPair {   // two Q8_0 blocks
@@ -54,7 +54,8 @@ inline float sum(__m512 acc) {
 template <int N>
 void rows(const uint8_t* w, size_t row_bytes, int pairs, const ActPair* acts, float* const* out, int r0, int r1) {
     static const Exponents exponents;
-    const __m512i table = _mm512_broadcast_i32x4(_mm_setr_epi8(16, 17, 18, 19, 20, 22, 24, 28, 16, 15, 14, 13, 12, 10, 8, 4));
+    const __m512i table =
+        _mm512_broadcast_i32x4(_mm_setr_epi8(16, 17, 18, 19, 20, 22, 24, 28, 16, 15, 14, 13, 12, 10, 8, 4));
     const __m512i nibble = _mm512_set1_epi8(0x0f);
     const __m512i shift = _mm512_setr_epi64(0, 0, 4, 4, 0, 0, 4, 4);
     for (int r = r0; r < r1; ++r) {
@@ -96,8 +97,8 @@ void mxfp4_rows512(const uint8_t* w, size_t row_bytes, int n, const void* const*
                 a.x = _mm512_inserti64x4(
                     _mm512_castsi256_si512(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + 2))),
                     _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x + kActs + 2)), 1);
-                a.start = _mm512_sub_epi32(_mm512_setzero_si512(),
-                                           _mm512_dpbusd_epi32(_mm512_setzero_si512(), sixteen, a.x));
+                a.start =
+                    _mm512_sub_epi32(_mm512_setzero_si512(), _mm512_dpbusd_epi32(_mm512_setzero_si512(), sixteen, a.x));
                 a.d = pair(half(x), half(x + kActs));
             }
         }

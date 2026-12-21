@@ -28,7 +28,10 @@ void bench(const ggml_type_traits_cpu* tr, const ggml_type_traits_cpu* q) {
     for (size_t i = 0; i < w.size(); i += 17) w[i] = 120;
     std::vector<float> f(kFf, 0.5f);
     q->from_float(f.data(), x.data(), kLat);
-    struct Shape { const char* name; std::vector<int> tokens; };
+    struct Shape {
+        const char* name;
+        std::vector<int> tokens;
+    };
     Shape shapes[] = {{"prompt, 45 experts of 15 tokens", std::vector<int>(45, 15)},
                       {"prompt, 120 experts of 4 tokens", std::vector<int>(120, 4)},
                       {"decode, 4 experts of 1 token", std::vector<int>(4, 1)}};
@@ -38,7 +41,10 @@ void bench(const ggml_type_traits_cpu* tr, const ggml_type_traits_cpu* q) {
             const bool decode = s.tokens[0] == 1;
             if (decode && mode > 1) continue;
             const int stripes = decode ? 16 : 1;
-            struct Job { size_t expert; int tokens; };
+            struct Job {
+                size_t expert;
+                int tokens;
+            };
             std::vector<std::vector<Job>> layers(kLayers);
             size_t next = 0;
             for (auto& l : layers)
