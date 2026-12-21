@@ -282,6 +282,7 @@ int ServeLoop::start() {
                     pool.workers(), rv.pcie_frac, o.spec_min_p, rv.second_gpu, (long long) o.cache.tail_role);
     }
     print_cache();
+    print_experts();
     // --ple-io ram: READY only once the table is in RAM.  While it loads, its 28.8 GB of reads compete with the
     // requests and the rows still come from the SSD: a first chat right after READY decoded at ~21 tok/s instead
     // of ~95 and a 32K prompt read 13% slower.  LAMINA_PLE_RAM_NOWAIT=1: before.
@@ -316,6 +317,25 @@ void ServeLoop::save_profile(const char* why) {
 void ServeLoop::print_cache() {
     if (!pcache->enabled()) return;
     serve_print("%s\n", pcache->cache_line().c_str());
+}
+
+void ServeLoop::print_experts() {
+    if (host_res.empty()) return;
+    drive.join_adapt();   // (its thread moves the residency; a failure is the next round's to report)
+    std::vector<int64_t> held((size_t) n_tiers + 1, 0);
+    int64_t cpu = 0;
+    for (size_t i = 0; i < host_res.size(); ++i) {
+        bool any = host_res[i] >= 0;
+        held[0] += any ? 1 : 0;
+        for (int t = 0; t < n_tiers; ++t) {
+            const std::vector<int32_t>& res = tiers[(size_t) t].res;
+            if (i >= res.size() || res[i] < 0) continue;
+            ++held[(size_t) t + 1];
+            any = true;
+        }
+        cpu += any ? 0 : 1;
+    }
+    lamina::program::print_experts((int64_t) host_res.size(), cpu, held);
 }
 
 void ServeLoop::replan() {
@@ -1176,6 +1196,7 @@ void ServeLoop::answer(Request& rq) {
     if (rq.track && rq.poison_at < 0) pcache->retire_live_ram_copies();
     pcache->shed();
     print_cache();
+    print_experts();
     // (the whole prompt is read: a stop is looked at in the decode)
     lamina::program::print_done({(long long) rq.dr.produced, (size_t) rq.n, rq.prompt_ms, decode_ms, rq.finish,
                                  (long long) rq.draft_accepted, (long long) rq.draft_offered, (size_t) rq.reuse,

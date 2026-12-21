@@ -267,6 +267,8 @@ struct DoneLine {
     long long hits = 0, lookups = 0, read = 0, offloaded = 0;
 };
 void print_done(const DoneLine& d);
+/// The EXPERTS line: the routed experts, those no GPU holds, and each GPU's count (`held`: the main GPU's first)
+void print_experts(int64_t total, int64_t cpu, const std::vector<int64_t>& held);
 /// A PP line: `read` of `of` prompt tokens read in `ms`, and their rate
 void print_progress(int64_t read, int64_t of, double ms);
 /// A prompt read's PP lines, the milliseconds since `t0`: one each kEveryMs at most, and the read's last

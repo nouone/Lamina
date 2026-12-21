@@ -343,7 +343,11 @@ function memoryFigure(used, total, decimals = 1) {
   return esc(gb(used, decimals)) + '<span class="u">' + (total > 0 ? "/ " + esc(gb(total, 0)) + " GB" : "GB") + esc(share) + '</span>';
 }
 
-function renderHardware(hw, st) {
+/// "AMD Ryzen 9 9950X3D 16-Core Processor" -> "Ryzen 9 9950X3D"
+const shortCpu = (n) => String(n || "").replace(/\((?:R|TM)\)/gi, "").replace(/^(?:AMD|Intel)\s+/i, "")
+  .replace(/\s+(?:\d+-Core\s+)?(?:Processor|CPU)\b.*$/i, "").replace(/\s+/g, " ").trim();
+
+function renderHardware(hw, st, experts) {
   $("hardware-cpu").innerHTML = figure(hw.cpu, "%");
   $("hardware-cpu").title = [st.cpu_name, st.cores && fmt(st.cores) + " cores",
     st.threads && fmt(st.threads) + " threads"].filter(Boolean).join(" · ");
@@ -352,6 +356,20 @@ function renderHardware(hw, st) {
   $("hardware-disk").title = "Read " + diskRate(hw.disk_read_mb) + " · Write " + diskRate(hw.disk_write_mb);
 
   const gpus = [...(hw.gpus || [])].sort((a, b) => a.index - b.index);
+  // where a model's experts are (live.experts; null without a loaded one whose engine says it): a column, and where
+  // the CPU computes some, its row beside the cards' - its load and RAM then stand there, not in the title too
+  const cpuRow = experts?.cpu > 0;
+  const expertsOf = (count) => !experts || !Number.isFinite(count) ? "–"
+    : figure(count, experts.total > 0 ? "· " + fmt(100 * count / experts.total) + "%" : "");
+  $("gpu-table").classList.toggle("has-experts", !!experts);
+  $("gpu-head-device").textContent = cpuRow ? "Device" : "GPU";
+  $("gpu-head-memory").textContent = cpuRow ? "Memory" : "VRAM";
+  $("hw-metric-cpu").hidden = $("hw-metric-ram").hidden = cpuRow;
+  syncHwCards();   // (the column moves the width the table needs)
+  const loadBar = (util) => Number.isFinite(util) ? '<span class="gpu-load"><span class="gpu-load__track"><span class="gpu-load__fill" style="width:' +
+    Math.min(100, Math.max(0, util)) + '%"></span></span><span class="gpu-load__pct">' + figure(util, "%") + '</span></span>' : "–";
+  const cpu = {name: esc(shortCpu(st.cpu_name) || "CPU"), title: esc($("hardware-cpu").title),
+               memory: memoryFigure(hw.ram_used, hw.ram_total, 0), load: loadBar(hw.cpu), experts: expertsOf(experts?.cpu)};
   // each GPU row names its card, so no color key: VRAM is text (bars sat at 95% all day and said nothing)
   const gpuFacts = (g) => {
     // capability, not the current link: an idle card drops to Gen1 (nvmlDeviceGetCurrPcieLinkGeneration)
@@ -363,8 +381,8 @@ function renderHardware(hw, st) {
       memory: memoryFigure(g.mem_used, g.mem_total),
       link: esc(link || "–"), rx: esc(rx || "–"), pcie: esc([link, rx].filter(Boolean).join(" · ") || "–"),
       // load moves (VRAM sits near full all day): a short bar and the figure, both in the card's color
-      load: Number.isFinite(g.util) ? '<span class="gpu-load"><span class="gpu-load__track"><span class="gpu-load__fill" style="width:' +
-        Math.min(100, Math.max(0, g.util)) + '%"></span></span><span class="gpu-load__pct">' + figure(g.util, "%") + '</span></span>' : "–",
+      load: loadBar(g.util),
+      experts: expertsOf((experts?.gpus || []).find((e) => e.index === g.index)?.count),
     };
   };
   $("gpu-body").innerHTML = gpus.map((g) => {
@@ -372,9 +390,13 @@ function renderHardware(hw, st) {
     return '<tr style="--gpu-color: var(--st-gpu-' + ((g.index % 4) + 1) + ')"><td><span class="gpu-ident"><span class="gpu-name"><span class="gpu-dot"></span><span class="gpu-model">' + f.name + '</span></span>' +
       '<span class="gpu-sub">' + f.pcie + '</span></span></td>' +
       '<td><span class="hardware-memory">' + f.memory + '</span></td>' +
+      '<td class="num gpu-experts">' + f.experts + '</td>' +
       '<td class="gpu-load-cell">' + f.load + '</td><td class="num">' + figure(g.temp, "°C") + '</td>' +
       '<td class="num">' + figure(g.power, "W") + '</td><td class="num pcie">' + f.link + '</td><td class="num pcie">' + rateFigure(g.pcie_rx_mb) + '</td></tr>';
-  }).join("") || '<tr><td colspan="7" class="muted">GPU telemetry unavailable</td></tr>';
+  }).join("") + (cpuRow ? '<tr style="--gpu-color: var(--st-warn)" title="' + cpu.title + '"><td><span class="gpu-ident"><span class="gpu-name"><span class="gpu-dot"></span><span class="gpu-model">' + cpu.name + '</span></span></span></td>' +
+      '<td><span class="hardware-memory">' + cpu.memory + '</span></td><td class="num gpu-experts">' + cpu.experts + '</td>' +
+      '<td class="gpu-load-cell">' + cpu.load + '</td><td class="num">–</td><td class="num">–</td><td class="num pcie">–</td><td class="num pcie">–</td></tr>' : "") ||
+    '<tr><td colspan="8" class="muted">GPU telemetry unavailable</td></tr>';
   $("hardware-power").innerHTML = figure(hw.gpu_power, "W");
 
   // the narrow-container mini-cards mirror the same telemetry; the container query picks which one shows
@@ -384,10 +406,16 @@ function renderHardware(hw, st) {
       '<div class="gpu-card__head"><span class="gpu-name"><span class="gpu-dot"></span><span class="gpu-model">' + f.name + '</span></span>' +
       '<span class="gpu-card__nums"><span>' + figure(g.temp, "°C") + '</span><span>' + figure(g.power, "W") + '</span></span></div>' +
       '<div class="gpu-card__row"><span class="hw-label">VRAM</span><span class="gpu-card__val">' + f.memory + '</span></div>' +
+      (experts ? '<div class="gpu-card__row"><span class="hw-label">Experts</span><span class="gpu-card__val">' + f.experts + '</span></div>' : "") +
       '<div class="gpu-card__row"><span class="gpu-card__muted">' + f.pcie + '</span>' +
       '<span class="gpu-card__nums"><span class="hw-label">Load</span> ' + f.load + '</span></div>' +
       '</div>';
-  }).join("") || '<div class="gpu-card muted">GPU telemetry unavailable</div>';
+  }).join("") + (cpuRow ? '<div class="gpu-card" style="--gpu-color: var(--st-warn)" title="' + cpu.title + '">' +
+      '<div class="gpu-card__head"><span class="gpu-name"><span class="gpu-dot"></span><span class="gpu-model">' + cpu.name + '</span></span></div>' +
+      '<div class="gpu-card__row"><span class="hw-label">RAM</span><span class="gpu-card__val">' + cpu.memory + '</span></div>' +
+      '<div class="gpu-card__row"><span class="hw-label">Experts</span><span class="gpu-card__val">' + cpu.experts + '</span>' +
+      '<span class="gpu-card__nums"><span class="hw-label">Load</span> ' + cpu.load + '</span></div></div>' : "") ||
+    '<div class="gpu-card muted">GPU telemetry unavailable</div>';
 }
 
 // Prefill's caption: the latest request that actually read something (1,024+ new tokens): a rate measured on a
@@ -517,7 +545,7 @@ function renderMonitor(live, hw, st, eng, last, requests, totals, kept, now) {
   const minTokens = live.cache?.min_tokens;   // before the counts below use it
   cacheMin = Number.isFinite(minTokens) && minTokens > 0 ? minTokens : null;
   renderModelSummary(live, eng, last, totals, now, requests.filter(cacheMiss).length, requests);
-  renderHardware(hw, st);
+  renderHardware(hw, st, live.experts);
   const ctx = eng.max_context || 0;
   function cacheGauge(id, used, total) {   // a tier bar: its fill's width
     const fraction = total > 0 ? Math.min(1, Math.max(0, used / total)) : 0;

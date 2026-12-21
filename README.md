@@ -58,6 +58,8 @@ Everything upstream had on 2026-12-21, and:
   reports them. Rename a chat there, or evict it on Flash-Next, Qwen4 and Mistral 5 Nano.
 - **Recent requests** show new and reused tokens, mark cache misses, and highlight the chat a request belongs to.
 - **A hardware card** has each GPU's memory, load, temperature, power and PCIe link beside the CPU, RAM and disk.
+  On Flash-Next, Qwen4 and Mistral 5 Nano it also counts the model's experts on each GPU and those left to the CPU,
+  which then has a row of its own.
 - **A summary on top** shows the model, its quant, context and K/V format, average speeds and how much the cache saved.
 
 **Tools**

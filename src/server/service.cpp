@@ -1246,6 +1246,16 @@ json Service::metrics(bool all_requests) {
         live["admitting"] = admitting;
         if (running && state == LiveState::kIdle) live["state"] = live_state_name(LiveState::kGenerating);
     }
+    if (const json ev = engine->experts_view(); !ev.is_null()) {
+        // the counts under nvidia-smi's numbers, as the hardware figures name the cards (the engine's card first)
+        json gpus = json::array();
+        const json& counts = ev["gpu"];
+        for (size_t i = 0; i < counts.size() && i < opt.gpu_indices.size(); ++i)
+            gpus.push_back({{"index", opt.gpu_indices[i]}, {"count", counts[i]}});
+        if (opt.gpu_indices.empty() && counts.size() == 1)
+            gpus.push_back({{"index", opt.gpu_index}, {"count", counts[0]}});
+        live["experts"] = {{"total", ev["total"]}, {"cpu", ev["cpu"]}, {"gpus", std::move(gpus)}};
+    }
     if (json cv = engine->cache_view(); !cv.is_null()) {
         {
             std::lock_guard<std::mutex> lk(cache_del_mu_);

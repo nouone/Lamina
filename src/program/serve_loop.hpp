@@ -111,8 +111,9 @@ private:
     /// --expert-profile-save: the counted routing blended with the profile the engine started from
     /// (blend_learned_profile), written through <P>.tmp
     void save_profile(const char* why);
-    void print_cache();   ///< the CACHE line (the server's Conversation cache card): at READY, then before each DONE
-    void replan();        ///< --arena-place: the swaps for the residency the tiers left, planned after a request
+    void print_cache();     ///< the CACHE line (the server's Conversation cache card): at READY, then before each DONE
+    void print_experts();   ///< the EXPERTS line (the Monitor's experts column): at READY, then before each DONE
+    void replan();          ///< --arena-place: the swaps for the residency the tiers left, planned after a request
     bool next_line(std::string& out);   ///< the next request's line, the arena's swaps and the profile's save first
     void pp_line(int64_t done);
     void tr(const char* what, long long a = -1, long long b = -1);

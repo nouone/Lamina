@@ -131,8 +131,8 @@
       <section class="st-card hardware" aria-labelledby="hardware-title">
         <h2 class="card-title" id="hardware-title"><svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-cpu"/></svg>Hardware
           <span class="hardware-metrics" role="group" aria-label="System metrics">
-            <span class="hw-metric"><span class="hw-label">CPU</span><b id="hardware-cpu">–</b></span>
-            <span class="hw-metric"><span class="hw-label">RAM</span><b id="hardware-ram">–</b></span>
+            <span class="hw-metric" id="hw-metric-cpu"><span class="hw-label">CPU</span><b id="hardware-cpu">–</b></span>
+            <span class="hw-metric" id="hw-metric-ram"><span class="hw-label">RAM</span><b id="hardware-ram">–</b></span>
             <span class="hw-metric"><span class="hw-label">Disk</span><b id="hardware-disk">–</b></span>
             <span class="hw-metric"><span class="hw-label">Power</span><b id="hardware-power">–</b></span>
           </span>
@@ -140,9 +140,9 @@
         <!-- narrow containers swap the table for these GPU mini-cards (see the container query in app.css) -->
         <div class="gpu-cards" id="gpu-cards" hidden></div>
         <div class="table-wrap gpu-table-wrap">
-          <table class="st-table gpu-table" aria-label="GPU telemetry">
-            <thead><tr><th scope="col">GPU</th><th scope="col">VRAM</th><th scope="col" class="gpu-load-cell">Load</th><th scope="col" class="num">Temp</th><th scope="col" class="num">Power</th><th scope="col" class="num pcie">PCIe link</th><th scope="col" class="num pcie">PCIe Rx</th></tr></thead>
-            <tbody id="gpu-body"><tr><td colspan="7" class="muted">GPU telemetry unavailable</td></tr></tbody>
+          <table class="st-table gpu-table" id="gpu-table" aria-label="Hardware telemetry">
+            <thead><tr><th scope="col" id="gpu-head-device">GPU</th><th scope="col" id="gpu-head-memory">VRAM</th><th scope="col" class="num gpu-experts" title="The model's experts each device computes while it writes: a GPU those in its VRAM, the CPU those no GPU holds, from RAM">Experts</th><th scope="col" class="gpu-load-cell">Load</th><th scope="col" class="num">Temp</th><th scope="col" class="num">Power</th><th scope="col" class="num pcie">PCIe link</th><th scope="col" class="num pcie">PCIe Rx</th></tr></thead>
+            <tbody id="gpu-body"><tr><td colspan="8" class="muted">GPU telemetry unavailable</td></tr></tbody>
           </table>
         </div>
       </section>

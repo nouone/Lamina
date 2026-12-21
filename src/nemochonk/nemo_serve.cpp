@@ -352,6 +352,14 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options, co
     lamina::program::ServeInput input(!lamina::program::serve_io().in_process);
     serve_print("READY %d stop eos=%d\n", E.max_ctx, E.m->hp.eos_id);
     cache.print();   // the conversations saved by an earlier run
+    {
+        // the experts' places, fixed for the run
+        const auto& m = *E.m;
+        std::vector<int64_t> held = {m.n_gpu0_experts};
+        if (m.gpu1 >= 0) held.push_back(m.n_gpu1_experts);
+        lamina::program::print_experts((int64_t) m.n_gpu0_experts + m.n_gpu1_experts + m.n_cpu_experts, m.n_cpu_experts,
+                                       held);
+    }
     std::string line;
     uint64_t draw_counter = 0;
 

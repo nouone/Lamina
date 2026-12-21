@@ -108,6 +108,7 @@ void LaminaEngine::start() {
     {
         const std::lock_guard<std::mutex> g(cache_mu_);
         cache_ = json::object();   // nor its cache's state: this one prints its own before READY
+        experts_ = nullptr;
     }
     in_ = std::make_shared<LineChannel>();
     out_ = std::make_shared<LineChannel>();
@@ -123,6 +124,7 @@ void LaminaEngine::start() {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             // Residency updates also arrive when no request is reading the reply channel.
             if (proto::has_fields(line, proto::kCache)) cache_line(line);
+            else if (proto::has_fields(line, proto::kExperts)) experts_line(line);
             else out->push(std::move(line));
             partial->erase(0, at + 1);
         }
@@ -578,6 +580,34 @@ void LaminaEngine::cache_line(const std::string& line) {
     }
     const std::lock_guard<std::mutex> g(cache_mu_);
     cache_ = std::move(out);
+}
+
+void LaminaEngine::experts_line(const std::string& line) {
+    json out = json::object();
+    for (const auto& kv : split_ws(line)) {
+        const size_t eq = kv.find('=');
+        if (eq == std::string::npos) continue;
+        const std::string key = kv.substr(0, eq), val = kv.substr(eq + 1);
+        if (key == "gpu") {
+            json counts = json::array();
+            for (const std::string& n : split(val, ",")) {
+                if (!digits(n)) return;   // a count left out would move the next GPU's to it
+                counts.push_back(std::atoll(n.c_str()));
+            }
+            out[key] = std::move(counts);
+        } else if (digits(val)) {
+            out[key] = std::atoll(val.c_str());
+        }
+    }
+    if (!out.contains("total") || !out.contains("cpu") || !out.contains("gpu")) return;
+    const std::lock_guard<std::mutex> g(cache_mu_);
+    experts_ = std::move(out);
+}
+
+json LaminaEngine::experts_view() {
+    if (!alive()) return nullptr;
+    const std::lock_guard<std::mutex> g(cache_mu_);
+    return experts_;
 }
 
 json LaminaEngine::cache_view() {

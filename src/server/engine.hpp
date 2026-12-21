@@ -190,6 +190,9 @@ public:
     /// the Monitor's Conversation cache card: the running engine's last CACHE line and `active` (null: the cache is
     /// off, or no engine runs)
     virtual json cache_view() { return nullptr; }
+    /// where the routed experts are, the running engine's last EXPERTS line: {"total", "cpu", "gpu": [the main GPU's
+    /// count, each later GPU's]} (null: the model has none, or the engine does not say)
+    virtual json experts_view() { return nullptr; }
     /// the conversation hashes of the last CACHE line's tiers (gpu_ids, ram_ids, disk_ids), in their order: what a
     /// conversation that just entered the cache is keyed under (the title generation's trigger)
     virtual std::vector<std::string> newly_cached() const { return {}; }
@@ -296,6 +299,7 @@ public:
     json slots_view() override;
     std::pair<int, int> admission() override;
     json cache_view() override;
+    json experts_view() override;
     std::vector<std::string> newly_cached() const override;
     json cache_delete(const std::string& hash) override;
     bool post_cache_delete(const std::string& hash) override;
@@ -342,6 +346,8 @@ private:
     bool progress_line(const std::string& line, int64_t* read = nullptr, double* mean = nullptr);
     /// a CACHE line: the prompt cache's state at READY and after each request (the Conversation cache card)
     void cache_line(const std::string& line);
+    /// an EXPERTS line: the experts' places at READY and after each request (the Monitor's experts column)
+    void experts_line(const std::string& line);
     void parse_done(const std::string& line);
     EngineSilent silent(const std::string& what);
     void count_done();
@@ -409,6 +415,7 @@ private:
     std::string silent_note_;
     mutable std::mutex cache_mu_;   // newly_cached() reads the last CACHE line from a const method
     json cache_ = json::object();   ///< the last CACHE line (the Monitor's Conversation cache card)
+    json experts_ = nullptr;        ///< the last EXPERTS line (under cache_mu_)
     std::mutex start_mu_;
 };
 

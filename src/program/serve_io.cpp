@@ -397,6 +397,13 @@ void print_logprobs(const std::vector<int32_t>& ids, const float* row, int64_t n
     serve_print("%s\n", line.c_str());
 }
 
+void print_experts(int64_t total, int64_t cpu, const std::vector<int64_t>& held) {
+    std::string gpus;
+    for (const int64_t n : held) gpus += (gpus.empty() ? "" : ",") + std::to_string(n);
+    serve_print("%.*s total=%lld cpu=%lld gpu=%s\n", (int) proto::kExperts.size(), proto::kExperts.data(),
+                (long long) total, (long long) cpu, gpus.c_str());
+}
+
 void print_done(const DoneLine& d) {
     serve_print("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld 0 0 0.0 %lld %lld\n", d.produced, d.prompt,
                 d.prompt_ms, d.decode_ms, d.finish, d.accepted, d.offered, d.reused, d.hits, d.lookups, d.read,

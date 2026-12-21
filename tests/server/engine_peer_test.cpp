@@ -444,6 +444,16 @@ int main() {
         const auto wtitle = wire.title_tokens({1, 2, 3});
         CHECK(wtitle == std::vector<int32_t>({9}));
 
+        // the experts' places: none before an EXPERTS line, one with a malformed count left out whole
+        CHECK(wire.experts_view().is_null());
+        script([](const std::string&) {
+            P::print_experts(100, 30, {50, 25});
+            P::serve_io().write("EXPERTS total=100 cpu=1 gpu=x,99\nT 9\n");
+            P::print_done({1, 9, 1.0, 2.0, "stop", 0, 0, 0, 9, 10, 0});
+        });
+        wire.title_tokens({1, 2, 3});
+        CHECK(wire.experts_view() == json({{"total", 100}, {"cpu", 30}, {"gpu", {50, 25}}}));
+
         auto publish_deleted = [](const std::string& line) {
             CHECK(line == "CACHE-DELETE abcd1234");
             P::serve_io().write("CACHE-DELETED abcd1234 ram=1 ram_bytes=64 disk=1 disk_bytes=128\n"

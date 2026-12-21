@@ -41,10 +41,13 @@ inline constexpr std::string_view kPrompt = "PP";         // PP <read> <of> <ms>
 inline constexpr std::string_view kResume = "RESUME";     // RESUME <tokens>: reused, the first chunk starts after them
 inline constexpr std::string_view kLogprobs = "LP";       // LP [<id>:<logprob> ...]: score='s candidates, before T
 inline constexpr std::string_view kCache = "CACHE";       // CACHE key=value ...: the prompt cache's state
-inline constexpr std::string_view kTiers = "TIERS";       // TIERS key=value ...: the expert tiers' counters
-inline constexpr std::string_view kLent = "LENT";         // LENT <address> <bytes> [<slots> <experts out>] [words]
-inline constexpr std::string_view kUnlent = "UNLENT";     // the loan is back
-inline constexpr std::string_view kErr = "ERR";           // ERR <text>: refused, or failed
+// EXPERTS total=<N> cpu=<N> gpu=<N>[,<N>...]: where the routed experts are, the main GPU's count first, then each later
+// GPU's in the engine's order; cpu: those no GPU holds.  At READY, and after a request where they can move
+inline constexpr std::string_view kExperts = "EXPERTS";
+inline constexpr std::string_view kTiers = "TIERS";        // TIERS key=value ...: the expert tiers' counters
+inline constexpr std::string_view kLent = "LENT";          // LENT <address> <bytes> [<slots> <experts out>] [words]
+inline constexpr std::string_view kUnlent = "UNLENT";      // the loan is back
+inline constexpr std::string_view kErr = "ERR";            // ERR <text>: refused, or failed
 inline constexpr std::string_view kNoLoan = "no loan: ";   // an ERR's text when a LEND is refused
 // an ERR's text for a line that is no request the engine knows
 inline constexpr std::string_view kExpectedGen =

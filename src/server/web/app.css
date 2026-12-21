@@ -239,10 +239,15 @@ main { flex: 1; min-height: 0; display: flex; }
   .gpu-table { display: grid; width: 100%;
                grid-template-columns: minmax(120px, 1.2fr) minmax(170px, 1.4fr) minmax(150px, 1fr) minmax(55px, .5fr) minmax(60px, .6fr) minmax(80px, .7fr) minmax(90px, .8fr);
                column-gap: 12px; row-gap: 2px; border-collapse: separate; }
+  .gpu-table.has-experts {
+               grid-template-columns: minmax(120px, 1.2fr) minmax(170px, 1.4fr) minmax(95px, .7fr) minmax(150px, 1fr) minmax(55px, .5fr) minmax(60px, .6fr) minmax(80px, .7fr) minmax(90px, .8fr); }
   .gpu-table thead, .gpu-table tbody, .gpu-table tfoot, .gpu-table tr { display: contents; }
   /* the UA sheet pins th to table-cell; inside the grid every cell must be a plain block */
   .gpu-table :is(td, th) { display: block; }
 }
+/* the experts column: only where the engine says where a model's experts are */
+.gpu-table:not(.has-experts) .gpu-experts { display: none; }
+.gpu-table .gpu-experts { padding-inline-end: 14px; }   /* off the load bar it stands against */
 .gpu-table :is(td, th) { padding: 2px 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .gpu-table thead th { padding-bottom: 3px; }
 .gpu-table thead :is(th, td):not(.pcie):not(.gpu-load-cell):nth-child(n+3),
@@ -288,6 +293,10 @@ main { flex: 1; min-height: 0; display: flex; }
    when the table disappears */
 @container hardware (max-width: 799px) {
   .gpu-table-wrap { display: none; }
+}
+/* the experts column's 95px and its gap more */
+@container hardware (max-width: 906px) {
+  .gpu-table-wrap:has(> .has-experts) { display: none; }
 }
 /* side-by-side mini-cards whenever the container fits two 320px columns; auto-fit stacks them only
    when they cannot fit. Container-based: the Hardware card's own width decides, not the window */
