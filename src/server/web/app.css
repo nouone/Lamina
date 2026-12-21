@@ -65,10 +65,10 @@ main { flex: 1; min-height: 0; display: flex; }
 
 /* ---------------------------------------------------------------- the header's model picker (a routed server) */
 .model-wrap { position: relative; display: flex; align-items: center; }
-/* the same box as a view tab (.st-tab: 36px, 0 14px, radius 10, no border), bold ink like the selected tab */
+/* the same box as a view tab (.st-tab: 36px, 0 14px, radius 10, no border), its name in the regular weight */
 .model-pick { display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px;
   border: 0; border-radius: 8px; background: transparent; color: var(--st-ink);
-  font: 700 var(--st-fs-md)/1 var(--st-font); cursor: pointer; }
+  font: var(--st-fw-regular) var(--st-fs-md)/1 var(--st-font); cursor: pointer; }
 .model-pick:hover { background: var(--st-surface-2); }
 .model-pick[aria-expanded="true"] { background: var(--st-surface); box-shadow: var(--st-sh-card); }
 /* a swap in flight: a yellow dot blinks in front; the text does not blink and keeps its resting colour (no border change) */
@@ -248,9 +248,11 @@ main { flex: 1; min-height: 0; display: flex; }
 /* the experts column: only where the engine says where a model's experts are */
 .gpu-table:not(.has-experts) .gpu-experts { display: none; }
 .gpu-table .gpu-experts { padding-inline-end: 14px; }   /* off the load bar it stands against */
-.expert-share { display: inline-flex; align-items: baseline; justify-content: flex-end; }
-.expert-share b { color: var(--gpu-color, var(--st-ink)); font-weight: var(--st-fw-semibold); }
-.gpu-table .expert-share .u { min-width: 3.4em; text-align: right; }   /* the shares line up */
+/* a device's share of its memory and of the experts: the percentage leads, the amount small beside it */
+.hw-share { display: inline-flex; align-items: baseline; justify-content: flex-end; }
+.gpu-table .hardware-memory .hw-share b { min-width: 2.6em; }
+.hw-share b { color: var(--gpu-color, var(--st-ink)); font-weight: var(--st-fw-semibold); }
+.gpu-table .gpu-experts .hw-share .u { min-width: 3.4em; text-align: right; }   /* the shares line up */
 .gpu-table :is(td, th) { padding: 2px 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .gpu-table thead th { padding-bottom: 3px; }
 .gpu-table thead :is(th, td):not(.pcie):not(.gpu-load-cell):nth-child(n+3),

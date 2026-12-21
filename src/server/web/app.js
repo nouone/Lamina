@@ -360,10 +360,12 @@ function renderHardware(hw, st, experts) {
   // the CPU computes some, its row beside the cards' - its load and RAM then stand there, not in the title too
   const cpuRow = experts?.cpu > 0;
   // the share leads, in the device's color; the count beside it is short ("4.5K"), whole in the tooltip
+  const memoryOf = (used, total, decimals) => !Number.isFinite(used) || !(total > 0) ? memoryFigure(used, total, decimals)
+    : '<span class="hw-share"><b>' + fmt(100 * used / total) + '%</b><span class="u">' + esc(gb(used, decimals)) + " / " + esc(gb(total, 0)) + ' GB</span></span>';
   const expertsOf = (count) => {
     if (!experts || !Number.isFinite(count) || !(experts.total > 0)) return "–";
     const share = 100 * count / experts.total;
-    return '<span class="expert-share" title="' + fmt(count) + " of " + fmt(experts.total) + ' experts"><b>' +
+    return '<span class="hw-share" title="' + fmt(count) + " of " + fmt(experts.total) + ' experts"><b>' +
       (count > 0 && share < 1 ? "&lt;1" : fmt(share)) + '%</b><span class="u">' +
       (count >= 1000 ? (count / 1000).toFixed(1) + "K" : fmt(count)) + '</span></span>';
   };
@@ -375,7 +377,7 @@ function renderHardware(hw, st, experts) {
   const loadBar = (util) => Number.isFinite(util) ? '<span class="gpu-load"><span class="gpu-load__track"><span class="gpu-load__fill" style="width:' +
     Math.min(100, Math.max(0, util)) + '%"></span></span><span class="gpu-load__pct">' + figure(util, "%") + '</span></span>' : "–";
   const cpu = {name: esc(shortCpu(st.cpu_name) || "CPU"), title: esc($("hardware-cpu").title),
-               memory: memoryFigure(hw.ram_used, hw.ram_total, 0), load: loadBar(hw.cpu), experts: expertsOf(experts?.cpu)};
+               memory: memoryOf(hw.ram_used, hw.ram_total, 0), load: loadBar(hw.cpu), experts: expertsOf(experts?.cpu)};
   // each GPU row names its card, so no color key: VRAM is text (bars sat at 95% all day and said nothing)
   const gpuFacts = (g) => {
     // capability, not the current link: an idle card drops to Gen1 (nvmlDeviceGetCurrPcieLinkGeneration)
@@ -384,7 +386,7 @@ function renderHardware(hw, st, experts) {
     const rx = g.pcie_rx_mb == null ? "" : diskRate(g.pcie_rx_mb) + " Rx";
     return {
       name: esc(shortGpu(g.name) || "–"),
-      memory: memoryFigure(g.mem_used, g.mem_total),
+      memory: memoryOf(g.mem_used, g.mem_total, 1),
       link: esc(link || "–"), rx: esc(rx || "–"), pcie: esc([link, rx].filter(Boolean).join(" · ") || "–"),
       // load moves (VRAM sits near full all day): a short bar and the figure, both in the card's color
       load: loadBar(g.util),
