@@ -1,0 +1,43 @@
+{
+  "args": [
+    "--native", "../Lamina-data/models/unsloth/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf",
+    "--expert-cache", "auto",
+    "--prefill", "16384",
+    "--spec", "3",
+    "--spec-min-p", "0.5",
+    "--spec-lookup", "16",
+    "--adapt-every", "1",
+    "--mtp", "../Lamina-data/models/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+    "--max-context", "262144",
+    "--ple-io", "ram",
+    "--head-split", "0",
+    "--kv", "int8",
+    "--kv-grow",
+    "--prompt-shift", "0.2",
+    "--pcie-mode", "kernel",
+    "--pcie-frac", "0",
+    "--main-gpu", "RTX 3090",
+    "--vram-reserve-mib", "1024",
+    "--conversation-cache-mib", "24576",
+    "--conversation-cache-min-tokens", "4096",
+    "--conversation-spill-dir", "../Lamina-data/conversation-spill/qwen4-ud4",
+    "--conversation-spill-mib", "61440"
+  ],
+  "cwd": "../..",
+  "model_name": "Qwen4-35B UD-Q4_K_M",
+  "port": 8080,
+  "reasoning_budget_tokens": 16384,
+  "sampling": {
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0
+  },
+  "log": "./lamina-qwen4-ud4.log",
+  "expert_profile_save": "./qwen4-ud4-learned.bin",
+  "expert_profile_save_every": 1,
+  "effort_position": "end",
+  "reasoning_effort": "high"
+}

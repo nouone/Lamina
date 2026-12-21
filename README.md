@@ -45,19 +45,17 @@ Everything upstream had on 2026-12-21, and:
 
 **Conversations**
 
-- **They survive a restart** on Qwen3.8-Flash-Next and Qwen4-35B-A3B, which save them to disk and read them back:
-  [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md). Mistral 5 Nano keeps its conversations in RAM while the
-  server runs, and has no disk storage yet.
+- **They survive a restart** on Qwen3.8-Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano, which save them to disk and read
+  them back: [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md).
 - **Each has an identity**, from the client's own id or its opening, on all three chat APIs.
 - **Each gets a title**, written by the loaded model where it can, and a name you set wins over it.
-- **You can delete one for good** on Flash-Next and Qwen4, from RAM and disk. Clients can name and delete conversations
+- **You can delete one for good** on the same three, from RAM and disk. Clients can name and delete conversations
   over HTTP.
 
 **The Monitor page**
 
 - **A conversation cache card** shows what VRAM, RAM and disk hold, and lists the chats by name where the model's engine
-  reports them (Mistral 5 Nano's does not yet name the ones in RAM). Rename a chat there, or evict it on Flash-Next and
-  Qwen4.
+  reports them. Rename a chat there, or evict it on Flash-Next, Qwen4 and Mistral 5 Nano.
 - **Recent requests** show new and reused tokens, mark cache misses, and highlight the chat a request belongs to.
 - **A hardware card** has each GPU's memory, load, temperature, power and PCIe link beside the CPU, RAM and disk.
 - **A summary on top** shows the model, its quant, context and K/V format, average speeds and how much the cache saved.
@@ -70,7 +68,52 @@ Everything upstream had on 2026-12-21, and:
   [docs/PARAMETERS.md](docs/PARAMETERS.md#the-commands-own-options).
 - **Notes on Qwen4-35B-A3B's updated MTP layer**, with measured speeds: [FORK.md](FORK.md).
 
+- **Tuned configs** for an RTX 3090 with an RTX 5070 Ti, for five model files:
+  [configs/3090-5070ti](configs/3090-5070ti/README.md).
+
 [FORK.md](FORK.md) has the details and what differs from upstream.
+
+### Why Mistral 5 Nano
+
+It scores above larger models in [Artificial Analysis](https://artificialanalysis.ai/articles/mistral-5-flash-and-nano)'
+tests, and this fork runs it on two consumer cards. Their scores as of 2026-12-21, higher is better, the best of each
+row in bold:
+
+| Benchmark | Mistral 5 Nano Preview (max), 95B | Inkling 2 Small, 594B | Qwen4 35B A3B (xhigh), 35B | Qwen3.8-Flash-Next, 125B |
+| --- | --- | --- | --- | --- |
+| **Intelligence Index** | **35.6** | 30.7 | 24.7 | 28.2 |
+| AA-Briefcase v1.1 | **54.6** | 51.4 | 49.4 | 53.2 |
+| AutomationBench-AA | **70.2** | 45.6 | 57.9 | 55.9 |
+| GDP.pdf | 23.6 | **25.2** | 15.6 | 15.6 |
+| FrontierCode 2.0-AA | **28.2** | 25.4 | 16.1 | 27.1 |
+| Terminal-Bench 4.1 | **32.8** | 13.6 | 21.2 | 24.2 |
+| Terminal-Bench-Science 0.1 | **18.1** | 5.7 | 5.2 | 7.1 |
+| CritPt v2 Hard | **40.0** | 35.0 | 13.5 | 24.5 |
+| AA-Omniscience v1.1, accuracy | 19.7 | **33.8** | 18.9 | 23.5 |
+| AA-Omniscience v1.1, non-hallucination | **82.4** | 73.3 | 79.6 | 53.2 |
+| HLE-Diamond | 24.6 | **28.7** | 11.1 | 16.3 |
+
+| Benchmark | Mistral 5 Nano Preview, 95B | GLM-5.3-Flash (max), 320B |
+| --- | --- | --- |
+| **Cyber Index** | **64.4** | 49.9 |
+| CWE-Bench-AA | **68.3** | 55.8 |
+| DeepsecBench-AA (F2) | **41.6** | 19.9 |
+| CyberGym-E2E-AA | **83.2** | 74.0 |
+
+Its speed here, on an RTX 3090 and an RTX 5070 Ti with 262,144 tokens of context and a third of the experts in RAM:
+
+| Engine | Drafts | Generation, tokens per second |
+| --- | --- | --- |
+| This fork | 1 a step | 123 to 129 |
+| Upstream | none, its default here | 30 to 32 |
+| Upstream | 2 a step | 31 (one run) |
+| Upstream with this fork's `pr/ram-experts-cpu` change | 1 a step | 59 (one run) |
+
+- **The scores are not this file's.** Artificial Analysis tested the official preview. The speeds are from a Heretic
+  finetune's MXFP4_MOE file, whose answers may score differently.
+- **The speeds are not one test.** The rows come from different sessions, with other prompts and K/V formats. Upstream's
+  engine is made for cards that hold the whole model, which these two do not:
+  [docs/NEMOCHONK.md](docs/NEMOCHONK.md#measured).
 
 ## Requirements
 

@@ -1,0 +1,28 @@
+{
+  "model": "../Lamina-data/models/nemochonk-heretic-mxfp4/MXFP4_MOE/NemoChonk-Nano-95B-A7B-Heretic-MXFP4_MOE-00001-of-00002.gguf",
+  "model_name": "nemochonk-nano-mxfp4",
+  "gpu": [
+    "NVIDIA GeForce RTX 3090",
+    "NVIDIA GeForce RTX 5070 Ti"
+  ],
+  "args": {
+    "max-context": 262144,
+    "kv": "fp8",
+    "drafts-per-step": 1,
+    "conversation-cache-mib": 49152,
+    "conversation-cache-min-tokens": 4096,
+    "ram-reserve-mib": 24576,
+    "conversation-spill-mib": 32768,
+    "conversation-spill-dir": "../Lamina-data/cache/nemochonk-mxfp4"
+  },
+  "cwd": "../..",
+  "port": 8080,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "min_p": 0.005
+  },
+  "log": "./lamina-nemochonk-nano-mxfp4-learned.log",
+  "expert_profile_save": "./nemochonk-mxfp4-learned.bin",
+  "expert_profile_save_every": 1
+}

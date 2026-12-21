@@ -97,8 +97,10 @@ Flash-Next's path record and place through the same two keys with code of their 
 - **Experts in RAM** are computed on the CPU. For MXFP4 on a CPU with AVX-512, one read of an expert's weights serves up
   to eight tokens, with ggml's results bit for bit. That helps prompts. A single generated token gains nothing from it.
 - **Prompt cache.** A follow-up reads only what is new, and conversations another one replaces are parked in RAM
-  (`--conversation-cache-mib`) and resumed from there ([USING.md](USING.md#the-prompt-cache)). There is no disk storage:
-  `--conversation-spill-dir` has no effect on this engine, and a restart starts with an empty cache.
+  (`--conversation-cache-mib`) and resumed from there ([USING.md](USING.md#the-prompt-cache)). With
+  `--conversation-spill-dir` they are saved to disk too, after each answer and at the end, and a restart continues them
+  ([CONVERSATION-CACHE.md](CONVERSATION-CACHE.md)). `--conversation-spill-mib` is the most they take there, by default
+  32 GiB or a quarter of the disk's free space, whichever is less.
 
 Switches for finding a fault, set in the environment before the start:
 
@@ -135,7 +137,8 @@ model, and its own numbers for that case are in [COMPARISON.md](COMPARISON.md#mi
 
 The branch `pr/ram-experts-cpu` has a change to upstream's engine that computes its RAM experts on the CPU
 (`--ram-experts cpu`). There, without drafts, generation went from 32.1 to 50.8 tokens per second after a short prompt and from
-29.9 to 46.2 after a 4.5K one. It is not part of this fork's `main`.
+29.9 to 46.2 after a 4.5K one. With drafts, in one run each after the short prompt, upstream's engine made 31.1 (two a
+step), and 59.4 with the change (one a step). It is not part of this fork's `main`.
 
 ### Tried and left out
 

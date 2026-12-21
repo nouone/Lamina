@@ -1,0 +1,51 @@
+{
+  "args": [
+    "--native", "../Lamina-data/models/unsloth/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+    "--prefill", "16384",
+    "--mtp", "../Lamina-data/models/MTP/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf",
+    "--max-context", "262144",
+    "--ple-gguf", "../Lamina-data/models/ple/Qwen3.8-Flash-Next-PLE-Q8_0.gguf",
+    "--ple-io", "ram",
+    "--head-split", "0",
+    "--kv", "int8",
+    "--prompt-shift", "0.2",
+    "--vision",
+    "--conversation-cache-mib", "24576",
+    "--conversation-cache-min-tokens", "16000",
+    "--conversation-spill-dir", "../Lamina-data/conversation-spill/qwen38-ud-q4",
+    "--conversation-spill-mib", "61440"
+  ],
+  "gpu": [
+    {
+      "id": "RTX 3090",
+      "reserve": "512M"
+    },
+    "auto"
+  ],
+  "cwd": "../..",
+  "model_name": "Qwen-FN UD-Q4_K_XL",
+  "port": 8080,
+  "reasoning_budget_tokens": 16384,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.0,
+    "presence_penalty": 0.0
+  },
+  "log": "./lamina-ud-q4.log",
+  "vision": {
+    "cache_dir": "./data/vision-embeddings",
+    "exe": "./build-vision/bin/lamina-vision.exe",
+    "mmproj": "../Lamina-data/models/mmproj-F16.gguf",
+    "model": "../Lamina-data/models/unsloth/UD-Q4_K_XL/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+    "gpu": true,
+    "threads": 16,
+    "max_tokens": 1024
+  },
+  "expert_profile_save": "./ud-q4-learned.bin",
+  "expert_profile_save_every": 1,
+  "chat_template_file": "./data/chat-template-froggeric-v22.5.jinja",
+  "effort_position": "end",
+  "reasoning_effort": "high"
+}

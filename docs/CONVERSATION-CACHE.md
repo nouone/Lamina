@@ -17,9 +17,9 @@ stable identity per conversation, titles, and the Monitor's controls to see, ren
 - **The Monitor shows where each conversation lives:** in VRAM (the active one), in RAM, or on disk, with its title,
   and can rename it or delete it from RAM and disk for good.
 
-The persistent tier runs on the Flash-Next engine path: Qwen3.8-Flash-Next and Qwen4-35B-A3B. The other engines keep
-the upstream behaviour: their disk tier holds parked conversations only while the server runs. This fork's Mistral 5 Nano
-engine has no disk tier: its conversations are parked in RAM alone.
+The persistent tier runs on the Flash-Next engine path (Qwen3.8-Flash-Next and Qwen4-35B-A3B) and on this fork's Mistral
+5 Nano engine. The other engines keep the upstream behaviour: their disk tier holds parked conversations only while the
+server runs.
 
 ## Turning it on
 
@@ -36,7 +36,8 @@ or in the config: `"conversation_spill_dir": "...", "conversation_spill_mib": 13
 **Use one folder per model file.** A folder's snapshots carry a fingerprint of the model's shape, the KV format
 (`--kv`), the context (`--max-context`), the rope scaling and the checkpoint layout; a start with any of these changed
 drops every snapshot. The model file itself is not part of it: two files of the same shape (two quants of one model,
-or an abliterated copy) would accept each other's snapshots and continue from state the other file computed.
+or an abliterated copy) would accept each other's snapshots and continue from state the other file computed. Mistral 5
+Nano's snapshots do carry the model file: another file drops them.
 
 At start the log says what it found:
 
