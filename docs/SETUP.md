@@ -656,6 +656,8 @@ Ti alone runs the MXFP4_MOE with 38 GiB of them there, at 37 tok/s. The cards wa
 without clock locks they drop to slower clocks: Q4_K_M thinks at 31 tok/s with the cards' clocks free and at 79 with
 `clocks=` ([COMPARISON.md](COMPARISON.md#mistral-5-nano)). With experts in RAM the model drafts only where asked
 (`--drafts-per-step`, `--drafter`): a window's drafts route to more experts, read across the links, than they save.
+`--ram-experts cpu` has the CPU compute those layers' experts where they are while the model generates, in place of the
+copies: for a PC whose RAM and CPU outrun the cards' links ([PARAMETERS.md](PARAMETERS.md#the-tiers-and-the-cpu)).
 
 Drafts come from the model's MTP block: the model file's own (lmstudio-community's), else a head file beside the model
 (`mtp-*.gguf`: unsloth's and ggml-org's repositories hold one; `--drafter FILE` names another). The block reads every

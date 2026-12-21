@@ -8,9 +8,11 @@
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/row_buffers.hpp"
 #include "lamina/core/state_copy.hpp"
+#include "lamina/kernels/cpu/native_expert.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
+#include "lamina/platform/cpu_arch.hpp"
 #include "lamina/platform/units.hpp"
 
 #include <algorithm>
@@ -259,6 +261,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         ram_stage = dzero<uint8_t>((size_t) bytes);
         staged = dzero<unsigned long long>((size_t) std::min<int64_t>((int64_t) kMaxT * g.top_k, g.n_expert));
     });
+    if (ram_on_cpu) init_cpu_experts();
     if (mtp()) {   // the MTP block's buffers (split.hpp's mtp_buffer_bytes) with the last card
         use_card(S - 1);
         const size_t N = (size_t) g.n_embd, R = (size_t) kMaxT;
@@ -285,6 +288,59 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
                      use_mmq ? "MMQ (int8)" : "the MMVQ");
     std::fprintf(stderr, "lamina: %lld cells of context\n", (long long) ctx);
     if (mtp()) std::fprintf(stderr, "lamina: up to %d drafts a step\n", drafts);
+}
+
+void Engine::init_cpu_experts() {
+    const Geometry& g = m->g;
+    cpu_fmt.resize(m->layers.size());
+    bool any = false;
+    for (size_t li = 0; li < m->layers.size(); ++li) {
+        const Layer& L = m->layers[li];
+        if (!L.in_ram) continue;
+        K::cpu::NativeFmt& f = cpu_fmt[li];
+        std::string why;
+        if (K::cpu::native_fmt(L.gl.gu_type, L.gl.d_type, L.gl.n_embd, L.gl.n_ff, f, why)) {
+            f = K::cpu::ungated_fmt(f);
+            f.act = L.gl.act;
+            f.act_beta = L.gl.act_beta;
+            if (f.down_off != L.gl.down_off || f.bytes != L.gl.bytes) why = "its rows on the CPU are of another size";
+        }
+        if (!why.empty()) {
+            std::fprintf(stderr, "lamina: --ram-experts cpu: layer %zu: %s\n", li, why.c_str());
+            throw lamina::core::Fatal{2};
+        }
+        any = true;
+    }
+    if (!any) return;   // (the cards hold every layer's)
+    pool = std::make_unique<K::cpu::ExpertPool>(cpu_threads);
+    host_pin = std::make_unique<K::cpu::HostPin>(K::cpu::CorePlacement(false).host());
+    cpu_acts.resize((size_t) kMaxT * K::cpu::kNativeActBytes);
+    each_card([&](int s) {
+        if (ram_blob(s) == 0) return;
+        const size_t R = (size_t) kMaxT, LT = (size_t) g.n_latent, ne = R * (size_t) g.top_k;
+        CK(lamina::core::hmalloc(&h_ids, ne * sizeof(int32_t), cudaHostAllocDefault));
+        CK(lamina::core::hmalloc(&h_lat, R * LT * sizeof(float), cudaHostAllocDefault));
+        CK(lamina::core::hmalloc(&h_rows, ne * LT * sizeof(float), cudaHostAllocDefault));
+        CK(cudaEventCreateWithFlags(&routed, cudaEventDisableTiming));
+    });
+    std::fprintf(
+        stderr,
+        "lamina: the experts in RAM on the CPU, %d threads, for windows of up to %d rows (longer prompt chunks "
+        "read them across the links)\n",
+        pool->threads(), kMaxT);
+}
+
+void Engine::cpu_rows(const Layer& L, int T) {
+    const Geometry& g = m->g;
+    const int Kp = (int) g.top_k, LT = (int) g.n_latent;
+    const K::cpu::NativeFmt& f = cpu_fmt[(size_t) (&L - m->layers.data())];
+    cudaError_t q = cudaErrorNotReady;
+    while ((q = cudaEventQuery(routed)) == cudaErrorNotReady) lamina::platform::cpu_relax();
+    CK(q);
+    cpu_jobs.begin(T, (int) g.n_expert, f, h_lat, (size_t) LT, cpu_acts.data());
+    for (int e = 0; e < T * Kp; ++e)
+        cpu_jobs.add(e / Kp, h_ids[e], L.experts_h + (size_t) h_ids[e] * L.stride, h_rows + (size_t) e * LT);
+    pool->run_native(f, cpu_jobs.jobs.data(), (int) cpu_jobs.jobs.size());
 }
 
 uint64_t Engine::ram_blob(int s) const {

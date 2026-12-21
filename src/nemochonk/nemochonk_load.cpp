@@ -149,6 +149,7 @@ bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, lamina::core::Ma
         }
         for (size_t e = 0; e < (size_t) g.n_expert; ++e) fill(e, ram->h + e * y.stride);
         y.experts = ram->d;
+        y.experts_h = ram->h;
         y.in_ram = true;
         return true;
     }

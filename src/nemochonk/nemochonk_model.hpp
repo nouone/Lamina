@@ -54,7 +54,8 @@ struct Layer {
     K::NativeExpertLayout gl;
     uint8_t* experts = nullptr;   // n_expert blobs, `stride` bytes apart
     size_t stride = 0;
-    bool in_ram = false;   // the blobs in pinned RAM mapped for the cards, read across the bus
+    bool in_ram = false;   // the blobs in pinned RAM mapped for the cards, read across the bus or by the CPU ...
+    const uint8_t* experts_h = nullptr;   // ... there, as the host addresses them
     /// its dense matrices (the experts aside); a missing one's d null
     std::array<const Mat*, 14> mats() const {
         return {&wq, &wk, &wv, &wo, &iq, &ik, &iw, &wg, &alpha, &beta, &up, &down, &latent_down, &latent_up};

@@ -30,6 +30,8 @@ struct Args {
     int prefill = kPrefillRows;
     bool serve = false, graphs = true;   // (--no-graph: windows launched eagerly)
     bool vision = false;                 // (--vision: GENI requests' pictures)
+    bool ram_on_cpu = false;             // (--ram-experts cpu)
+    int cpu_threads = 0;                 // (--pool-workers: a worker a core)
     lamina::core::CacheOptions copt;
 };
 
@@ -54,7 +56,15 @@ int parse_args(int argc, char** argv, Args& o) {
         } else if (a == "--serve") o.serve = true;
         else if (a == "--vision") o.vision = true;
         else if (a == "--no-graph") o.graphs = false;
-        else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
+        else if (a == "--pool-workers") o.cpu_threads = std::max(0, std::atoi(next()));
+        else if (a == "--ram-experts") {
+            const std::string v = next();
+            if (v != "cpu" && v != "gpu") {
+                std::fprintf(stderr, "lamina: --ram-experts is gpu or cpu, not %s\n", v.c_str());
+                return 2;
+            }
+            o.ram_on_cpu = v == "cpu";
+        } else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
         } else {
             std::fprintf(stderr, "lamina: Mistral 5 Nano's path does not take %s\n", a.c_str());
             return 2;
@@ -151,6 +161,8 @@ int run_engine(int argc, char** argv, bool check_only) {
     for (size_t s = 0; s < m.stages.dev.size(); ++s) reserve.push_back(where.reserve[s]);
     Engine E;
     E.drafts = m.mtp.on() ? o.drafts : 0;
+    E.ram_on_cpu = o.ram_on_cpu;
+    E.cpu_threads = o.cpu_threads;
     E.vision = o.vision || !o.gen.emb.empty();
     if (E.vision && m.image_pad < 0) {
         std::fprintf(stderr, "lamina: the model's vocabulary has no %.*s token, so --vision has no cells to fill\n",

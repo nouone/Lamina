@@ -2,6 +2,7 @@
 //
 //     build/native_expert_parity <shard1.gguf> [layer ...]      real rows (a split model's shards are found by name)
 //     build/native_expert_parity --synthetic GU/DOWN ...        random weights quantized by ggml, e.g. iq1_s/iq4_nl
+//     build/native_expert_parity --ungated GU/DOWN ...          the same without gate rows (NemoChonk's relu2 experts)
 //
 // (a) float reference: ggml's own dequantizer (`to_float`) and a float SwiGLU expert, (b) the CPU path
 // (ggml-cpu vec_dot with its quantized activations), (c) the GPU path (`native_expert_grouped`, q8_1
@@ -182,7 +183,10 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 g += (double) G[r * H + i] * xr[k * H + i];
                 u += (double) U[r * H + i] * xr[k * H + i];
             }
-            h[r] = (float) (g / (1.0 + std::exp(-g)) * u);
+            if (f.act == lamina::kernels::ExpertAct::relu2) {
+                const double c = f.act_beta, v = std::max(0.0, c * std::tanh(u / c));
+                h[r] = (float) (v * v);
+            } else h[r] = (float) (g / (1.0 + std::exp(-g)) * u);
         }
         if (f.had_d) cpu::hadamard_rotate(h.data(), (int) FF, f.had_block, f.d_signs);
         for (int64_t r = 0; r < H; ++r) {
@@ -366,6 +370,11 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             auto L = contract ? lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF, f.gu_act, f.d_act)
                               : lamina::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF);
             L.q5k_fma = f.q5k_fma;
+            if (f.act == lamina::kernels::ExpertAct::relu2) {
+                L = lamina::kernels::ungated_layout(L);
+                L.act = f.act;
+                L.act_beta = f.act_beta;
+            }
             if (f.had_d) {
                 L.had_block = f.had_block;
                 L.d_signs = d_signs;
@@ -532,9 +541,9 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        std::fprintf(stderr,
-                     "usage: native_expert_parity <shard1.gguf> [layer ...]\n"
-                     "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q6_K/q8_0)\n");
+        std::fprintf(stderr, "usage: native_expert_parity <shard1.gguf> [layer ...]\n"
+                             "       native_expert_parity --synthetic|--ungated GU/DOWN ...   (ggml type names, e.g. "
+                             "q6_K/q8_0)\n");
         return 2;
     }
     int failures = 0;
@@ -545,7 +554,8 @@ int main(int argc, char** argv) {
     if (q5k < 0) ++failures;
     failures += q8_0_tie_fixture(s);
     failures += nvfp4_mt_fixture();
-    if (std::string(argv[1]) == "--synthetic") {
+    const bool ungated = std::string(argv[1]) == "--ungated";
+    if (ungated || std::string(argv[1]) == "--synthetic") {
         for (int i = 2; i < argc; ++i) {
             const std::string arg = argv[i];
             const size_t slash = arg.find('/');
@@ -563,7 +573,12 @@ int main(int argc, char** argv) {
                 f.had_block = 128;
                 f.had_gu = f.had_d = true;
             }
-            failures += check_blob(f, synthetic_blob(f, i), i, "synthetic", s);
+            if (ungated) {
+                f = cpu::ungated_fmt(f);
+                f.act = lamina::kernels::ExpertAct::relu2;
+                f.act_beta = 2.0f;   // (its clamp within these rows' values)
+            }
+            failures += check_blob(f, synthetic_blob(f, i), i, ungated ? "ungated" : "synthetic", s);
         }
     } else {
         const lamina::GgufModel model(lamina::gguf_split_paths(argv[1]));

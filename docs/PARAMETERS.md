@@ -265,7 +265,8 @@ A card's settings, each optional:
 | `--head-split F` | Flash-Next | `auto` | Share of the output head run on the first tier. `auto` balances memory bandwidth; 0 keeps the full head on the main GPU. |
 | `--pcie-frac F` | Flash-Next | `auto` | Share of uncached experts read by the main GPU over PCIe instead of computed on the CPU. `auto` uses link speed; slow links stay on the CPU. |
 | `--pcie-mode kernel\|dma\|direct` | Flash-Next | `kernel`; `direct` on a GPU that shares the system's memory | How that share reaches the main GPU: a copy kernel in the window's graph, the copy engine, or the expert kernels reading the mapped RAM. |
-| `--pool-workers N` | every model but Gemma 4 and Mistral 5 Nano (`--cpu-threads` too on Flash-Next) | 0: one per physical core, except Flash-Next's GPU-driving core | Threads that compute experts not on a GPU. More than the physical core count did not help. |
+| `--ram-experts gpu\|cpu` | Mistral 5 Nano | `gpu` | Who computes the experts of the layers kept in RAM while it generates: their card, which first copies each token's across its link, or the CPU, where they are. `cpu` pays where the RAM and the CPU outrun the card's link (a card on x8 or x4 lanes, many layers in RAM). The CPU's rows are ggml's CPU arithmetic, which rounds apart from the cards', so greedy text can differ from `gpu`'s. Prompt chunks of over 8 tokens stay on the cards. No effect where the cards hold every expert. |
+| `--pool-workers N` | every model but Gemma 4 (`--cpu-threads` too on Flash-Next; Mistral 5 Nano: with `--ram-experts cpu`) | 0: one per physical core, except Flash-Next's GPU-driving core | Threads that compute experts not on a GPU. More than the physical core count did not help. |
 
 ### The context
 

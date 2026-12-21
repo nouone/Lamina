@@ -15,7 +15,7 @@
 //      mode the park protocol exists to prevent, so a layer is run many times in a row.
 //   4. LAYERS SMALLER AND BIGGER THAN THE WORKER COUNT, because the tasks are cut by the threads and the experts
 //      (one expert, the threads give or take one), and past `kMaxSplitMulti`, which runs in batches of it.
-//   Q2_0 KERNELS' ROWS.  A Q2_0 layer as wide as native_fmt takes, its jobs carrying the Q2_0 kernels' activations
+//   Q2_0 KERNELS' ROWS.  A Q2_0 layer as wide as its kernels take, its jobs carrying the Q2_0 kernels' activations
 //      (expert_source's, for a Q2_0 pack): each token's output the same in an eight-token job as in a job of its
 //      own, every value written - a token's rows never land in another's.
 //   5. (--stress) SLEEPING AND LATE WORKERS.  Idle workers sleep after `kIdleSpin`; a phase opened while they
@@ -79,10 +79,15 @@ struct Layer {
 };
 
 /// `n_blobs` experts `n_ff` wide of ggml's quantizers on random weights (valid blocks), one thread each: the i-quant
-/// ones are slow.
+/// ones are slow.  `relu2`: NemoChonk's, without gate rows.
 bool make_layer(ggml_type gu, ggml_type dn, int n_blobs, std::mt19937& rng, Layer& L, std::string& err,
-                int n_ff = cpu::FF) {
+                int n_ff = cpu::FF, bool relu2 = false) {
     if (!cpu::native_fmt((int) gu, (int) dn, cpu::H, n_ff, L.f, err)) return false;
+    if (relu2) {
+        L.f = cpu::ungated_fmt(L.f);
+        L.f.act = lamina::kernels::ExpertAct::relu2;
+        L.f.act_beta = 16.0f;
+    }
     L.blobs.assign((size_t) n_blobs, std::vector<uint8_t>(L.f.bytes));
     std::vector<std::thread> th;
     for (int b = 0; b < n_blobs; ++b)
@@ -190,10 +195,15 @@ const char* run_name(bool fused) { return fused ? "run_fused_native" : "run_spli
 
 /// The selftest's layers, a token's ten routed experts each: an i-quant gate/up with Q2_0 down rows, a pair of the
 /// IQ model files (the pool's Q2_0 down branch where the CPU runs the Q2_0 kernels, ggml-cpu's dot elsewhere); and a
-/// Q2_0 gate/up, which the pool takes to ggml-cpu's dot here: the jobs carry no Q2_0 activations.
+/// Q2_0 gate/up, which the pool takes to ggml-cpu's dot here: the jobs carry no Q2_0 activations; and experts
+/// without gate rows as wide as native_fmt takes (NemoChonk's MXFP4 ones).
 const struct {
     ggml_type gu, dn;
-} kSelfLayers[] = {{GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_0}, {GGML_TYPE_Q2_0, GGML_TYPE_Q2_0}};
+    int n_ff;
+    bool relu2;
+} kSelfLayers[] = {{GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_0, cpu::FF, false},
+                   {GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, cpu::FF, false},
+                   {GGML_TYPE_MXFP4, GGML_TYPE_MXFP4, cpu::kNativeFF, true}};
 constexpr int kLayerExperts = 10;
 constexpr int kRepeats = 200, kTimed = 20;
 /// A median this many times the best: the machine was busy with something else.
@@ -267,17 +277,17 @@ int selftest_layer(cpu::ExpertPool& pool, const Layer& L, std::mt19937& rng, boo
     return bad;
 }
 
-/// The Q2_0 kernels' gate/up rows (see the top): a layer as wide as native_fmt takes, its one expert for every token
+/// The Q2_0 kernels' gate/up rows (see the top): a layer as wide as they take, its one expert for every token
 /// in one job, then for each token in a job of its own, through both runs.
 int q2_kernel_rows(cpu::ExpertPool& pool, std::mt19937& rng) {
-    std::printf("\n  Q2_0 / Q2_0 %d wide, the jobs carrying the Q2_0 kernels' activations\n", cpu::kNativeFF);
+    std::printf("\n  Q2_0 / Q2_0 %d wide, the jobs carrying the Q2_0 kernels' activations\n", cpu::H);
     if (!cpu::q2_native_kernels(GGML_TYPE_Q2_0, cpu::H)) {
         std::printf("  %-44s skipped: this CPU runs ggml-cpu's Q2_0 dot\n", "each token as alone");
         return 0;
     }
     Layer L;
     std::string err;
-    if (!make_layer(GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, 1, rng, L, err, cpu::kNativeFF)) {
+    if (!make_layer(GGML_TYPE_Q2_0, GGML_TYPE_Q2_0, 1, rng, L, err, cpu::H)) {
         std::printf("  the layer: %s\n", err.c_str());
         return 1;
     }
@@ -331,7 +341,7 @@ int selftest() {
         std::string err;
         std::printf("\n  %s / %s, %d experts, 1-%d tokens each\n", ggml_type_name(sl.gu), ggml_type_name(sl.dn),
                     kLayerExperts, kMaxTokens);
-        if (!make_layer(sl.gu, sl.dn, kLayerExperts, rng, layers[i], err)) {
+        if (!make_layer(sl.gu, sl.dn, kLayerExperts, rng, layers[i], err, sl.n_ff, sl.relu2)) {
             std::printf("  the layer: %s\n", err.c_str());
             ++bad;
             continue;

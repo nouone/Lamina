@@ -1171,8 +1171,10 @@ void ModelReport::nemochonk() {
         std::vector<int64_t> held;
         for (size_t l = 0; l < p.ram.size(); ++l)
             if (p.ram[l]) held.push_back((int64_t) l);
-        p.host_what = "the embedding and the experts of layers " + platform::ranges_text(held) + " (" +
-                      gib((double) ram) + ", read across their cards' links: slower)";
+        const bool on_cpu = EngineArgs(engine_args(c)).value("--ram-experts").value_or("gpu") == "cpu";
+        p.host_what =
+            "the embedding and the experts of layers " + platform::ranges_text(held) + " (" + gib((double) ram) +
+            (on_cpu ? ", on the CPU while it generates: slower)" : ", read across their cards' links: slower)");
     }
     p.host_extra = (double) ram;
     split_model(p);

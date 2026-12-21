@@ -1051,6 +1051,9 @@ int main() {
         CHECK(out.find("the embedding and the experts of layers") != std::string::npos &&
               out.find("read across their cards' links") != std::string::npos && st.empty());
         CHECK(out.find("the experts of layers 0-") == std::string::npos);   // (the last layers first, not every one)
+        out = report(big, {"--ram-experts", "cpu"}, st);
+        CHECK(out.find("on the CPU while it generates") != std::string::npos &&
+              out.find("read across their cards' links") == std::string::npos && st.empty());
         big.unread_bytes = 1ull << 30;
         big.bytes += big.unread_bytes;
         out = report(big, json::array(), st);

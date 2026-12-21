@@ -19,10 +19,10 @@ namespace lamina::kernels::cpu {
 
 /// Bytes of the largest quantized activation any native layer uses (2,560 values as Q8_K, 10 x 292 - or as BF16).
 inline constexpr size_t kNativeActBytes = 5120;
-/// The widest native expert's hidden (n_ff): the pool's per-token rows (Hy4-flash's 1,536; Flash-Next's 640).
-inline constexpr int kNativeFF = 2048;
-/// Bytes of the largest quantized down activation (2,048 values as Q8_K: 8 x 292).
-inline constexpr size_t kNativeHBytes = 2560;
+/// The widest native expert's hidden (n_ff): the pool's per-token rows (NemoChonk's 4,096; Hy4-flash's 1,536).
+inline constexpr int kNativeFF = 4096;
+/// Bytes of the largest quantized down activation (4,096 values as Q8_K: 16 x 292).
+inline constexpr size_t kNativeHBytes = 4672;
 
 /// The CPU kernels of a layer's rows (NativeFmt::gu_kernel, d_kernel)
 enum class NativeKernel : uint8_t {
@@ -49,7 +49,8 @@ struct NativeFmt {
     const float *gu_signs = nullptr, *d_signs = nullptr;   ///< their sign vectors (null: identity)
     /// SwiGLU's clamp (Hy4-flash's routed experts: silu(min(g, L)) * clamp(u, -L, L), ggml_swiglu_clamp); 0: none
     float swiglu_limit = 0.f;
-    /// SwiGLU, or Inkling 2's activation in its place (GELU's experts are the GPU's alone)
+    /// SwiGLU, or Inkling 2's activation (its betas below) or NemoChonk's relu2 (its clamp in act_beta) in its place
+    /// (GELU's experts are the GPU's alone)
     ExpertAct act = ExpertAct::swiglu;
     float act_beta = 0.f, act_lbeta = 0.f;
     /// > 0: two floats there in the blob, the scales of its gate/up and of its down rows' products (NVFP4's
@@ -97,6 +98,15 @@ inline ExpertSlice expert_slice(const NativeFmt& f, int role) {
 /// Fills `f` for a layer; false (with a reason) when ggml-cpu has no dot product for a type.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err);
 
+/// `f` for an expert without gate rows, its blob [up rows | down rows] (ExpertAct::relu2), as iq_kernels.hpp's
+/// ungated_layout for the GPU
+inline NativeFmt ungated_fmt(NativeFmt f) {
+    f.up_off = 0;
+    f.down_off = (size_t) f.n_ff * f.gu_row;
+    f.bytes = f.down_off + (size_t) f.n_embd * f.d_row;
+    return f;
+}
+
 /// x (n_embd floats) -> the gate/up activation (act_bytes), rotated first where the layer is Hadamard-folded.
 void native_quant_act(const NativeFmt& f, const float* x, void* dst);
 /// h (n_ff floats) -> the down activation (h_bytes), rotated first where the layer is Hadamard-folded.
@@ -109,8 +119,8 @@ float native_swiglu_exact(float g, float u) noexcept;
 /// dots follow it (NativeFmt::q5k_fma, which native_fmt sets from it).
 int ggml_q5_K_mins_rounding();
 /// ff[t][r] = act(gate_r . a[t], up_r . a[t]) for rows r in [r0, r1), `nt` tokens (1 .. MAXT, check_group): the
-/// layer's activation (SwiGLU as f.exact says, its clamp, Inkling 2's), on f.gu_kernel from f.gu_mt_min tokens (1: a
-/// token's rows the same alone and in any group).
+/// layer's activation (SwiGLU as f.exact says, its clamp, Inkling 2's; relu2 of the up rows alone), on f.gu_kernel from
+/// f.gu_mt_min tokens (1: a token's rows the same alone and in any group).
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
                     int r1);
 /// out[t][r] = down_r . hq[t] for rows r in [r0, r1), `nt` tokens (1 .. MAXT), on f.d_kernel from f.d_mt_min tokens.

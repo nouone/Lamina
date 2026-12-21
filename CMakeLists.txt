@@ -1063,6 +1063,7 @@ if(LAMINA_ENABLE_CUDA)
   add_test(NAME native_expert_parity_q5_0 COMMAND native_expert_parity --synthetic iq4_xs/q5_0 iq3_xxs/q5_0 iq2_s/q5_0)
   add_test(NAME native_expert_parity_trellis COMMAND native_expert_parity --synthetic tqp5/tqp5 tqp6/tqp6 tqp7/tqp7)
   add_test(NAME native_expert_parity_fp_rows COMMAND native_expert_parity --synthetic nvfp4/nvfp4 mxfp4/mxfp4 bf16/bf16)
+  add_test(NAME native_expert_parity_ungated COMMAND native_expert_parity --ungated mxfp4/mxfp4 q8_0/q8_0)
   # --expert-math exact's expf: the CPU pool's (lamina_kernels_cpu) against the GPU's, over every float
   add_executable(swiglu_expf_parity tests/kernels/swiglu_expf_parity.cu)
   target_link_libraries(swiglu_expf_parity PRIVATE lamina_kernels_cpu CUDA::cudart_static)
@@ -1143,7 +1144,8 @@ if(LAMINA_ENABLE_CUDA)
   lamina_engine_path(NEMOCHONK lamina_nemochonk lamina-nemochonk src/nemochonk/nemochonk_main.cpp FAST_MATH
                      SOURCES src/nemochonk/nemochonk_engine.cu src/nemochonk/nemochonk_engine.cpp
                              src/nemochonk/nemochonk_serve.cpp src/nemochonk/nemochonk_load.cpp
-                     LIBS lamina_core lamina_engine lamina_kernels lamina_serve_io lamina_mmq lamina_cards)
+                     LIBS lamina_core lamina_engine lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_mmq
+                          lamina_cards)
 endif()
 
 if(LAMINA_BUILD_TESTS)

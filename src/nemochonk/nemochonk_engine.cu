@@ -182,7 +182,7 @@ void Engine::moe(const Layer& L, int T) {
     // the routed input: its latent and the router's picks
     quant(xr, N, T);
     mm(L.latent_down, lat, T);
-    const bool chunk = T > kMaxT;
+    const bool chunk = T > kMaxT, on_cpu = pool != nullptr && L.in_ram && !chunk;
     if (chunk) {
         K::Gemm32 r;
         r.x = xr;
@@ -200,7 +200,16 @@ void Engine::moe(const Layer& L, int T) {
     K::k_route_w<<<(unsigned) ((T + K::kRouteBlock / 32 - 1) / (K::kRouteBlock / 32)), K::kRouteBlock, 0, st>>>(
         lg_r, L.probs_b, E, Kp, g.w_norm, g.w_scale, T, ids, ewts, g.bias_on_logits);
     check("router");
-    if (chunk && use_mmq) experts_mmq(L, T);
+    if (on_cpu) {   // (the shared expert below meanwhile; its hidden rows take the latents' and the entries' place)
+        const size_t n_ent = (size_t) T * Kp;
+        CK(cudaMemcpyAsync(h_ids, ids, n_ent * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(h_lat, lat, (size_t) T * LT * sizeof(float), cudaMemcpyDeviceToHost, st));
+        part_end(WindowPart::Then::Routed, nullptr, T);
+        mlp(L.up, L.down, x, o, T);
+        check("shared expert");
+        part_end(WindowPart::Then::Rows, &L, T);
+        CK(cudaMemcpyAsync(erows, h_rows, n_ent * LT * sizeof(float), cudaMemcpyHostToDevice, st));
+    } else if (chunk && use_mmq) experts_mmq(L, T);
     else
         for (int r0 = 0; r0 < T; r0 += kMaxT) experts_rows(L, r0, std::min(kMaxT, T - r0));
     K::k_moe_sum<<<dim3(nck::blocks(LT), T), nck::kThreads, 0, st>>>(erows, ewts, lsum, Kp, LT,
@@ -208,7 +217,7 @@ void Engine::moe(const Layer& L, int T) {
     nck::k_rms<<<T, nck::kThreads, 0, st>>>(lsum, L.routed_norm, lsum, LT, g.eps);
     check("experts");
     // the shared expert on the streams after the mixer, the latent's projection added
-    mlp(L.up, L.down, x, o, T);
+    if (!on_cpu) mlp(L.up, L.down, x, o, T);
     quant(lsum, LT, T);
     mm(L.latent_up, o2, T);
     const int64_t n = (int64_t) T * N;
@@ -338,10 +347,50 @@ void Engine::forward_part(int T, int heads) {
     // a window's every row's logits through a graph (a graph each: the rows, whether the indexer picks), else eagerly
     // (a chunk with a picture's rows too)
     if (use_graphs && T <= kMaxT && heads == T && !map_on) {
+        if (pool != nullptr && ram_blob(cur) > 0) {
+            launch_parts(wparts[verifying ? 1 : 0][picks(T) ? 1 : 0][T], T, heads);
+            return;
+        }
         lamina::core::graph_launch(st, gx[verifying ? 1 : 0][picks(T) ? 1 : 0][T], [&] { part_body(T, heads); });
         return;
     }
     part_body(T, heads);
+}
+
+void Engine::launch_parts(std::vector<WindowPart>& w, int T, int heads) {
+    if (!w.empty()) {
+        for (const WindowPart& p : w) {
+            CK(cudaGraphLaunch(p.graph, st));
+            host_work(p.then, p.layer, T);
+        }
+        return;
+    }
+    recording = &w;
+    try {
+        lamina::core::capture_begin(st);
+        part_body(T, heads);
+        part_end(WindowPart::Then::Go, nullptr, T);
+    } catch (...) {
+        recording = nullptr;
+        w.clear();
+        lamina::core::capture_abandon(st);
+        throw;
+    }
+    recording = nullptr;
+}
+
+void Engine::part_end(WindowPart::Then then, const Layer* L, int T) {
+    if (recording != nullptr) {
+        recording->push_back({lamina::core::graph_end(st), then, L});
+        CK(cudaGraphLaunch(recording->back().graph, st));
+    }
+    host_work(then, L, T);
+    if (recording != nullptr && then != WindowPart::Then::Go) lamina::core::capture_begin(st);
+}
+
+void Engine::host_work(WindowPart::Then then, const Layer* L, int T) {
+    if (then == WindowPart::Then::Routed) CK(cudaEventRecord(routed, st));
+    if (then == WindowPart::Then::Rows) cpu_rows(*L, T);
 }
 
 void Engine::forward(int T, int heads, bool verify) {

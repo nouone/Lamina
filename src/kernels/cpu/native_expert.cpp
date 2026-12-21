@@ -45,11 +45,17 @@ inline float inkling_act(float g, float u, float beta, float lbeta) {
     return beta * std::tanh(g / beta) / (1.f + std::exp(-g)) * (lbeta * std::tanh(u / lbeta));
 }
 
-/// Gemma 4's GELU experts and NemoChonk's relu^2 ones: the GPU's kernels alone run them
-[[noreturn]] void refuse_act(const char* who, ExpertAct act) {
-    std::fprintf(stderr, "lamina: %s given %s experts, which the GPU's kernels alone run\n", who,
-                 act == ExpertAct::gelu ? "GELU" : "relu^2");
+/// Gemma 4's GELU experts: the GPU's kernels alone run them
+[[noreturn]] void refuse_gelu(const char* who) {
+    std::fprintf(stderr, "lamina: %s given GELU experts, which the GPU's kernels alone run\n", who);
     std::abort();
+}
+
+// NemoChonk's activation of the up rows (ExpertAct::relu2), activation.cuh's relu2_soft; rc = 1 / c
+inline float relu2_act(float u, float rc, float c) {
+    if (!(u > 0.f)) return 0.f;   // (the tanh keeps the sign; a NaN is 0, as under fmaxf)
+    const float r = std::tanh(u * rc) * c;
+    return r * r;
 }
 
 // The kernels this CPU runs and the switches leave on, read once: what native_fmt picks from and the quantizers call.
@@ -227,6 +233,10 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     if (n_embd % ggml_blck_size((ggml_type) gu_type) || n_ff % ggml_blck_size((ggml_type) d_type) ||
         n_embd % ggml_blck_size(tg->vec_dot_type) || n_ff % ggml_blck_size(td->vec_dot_type)) {
         err = "native experts: expert geometry is not whole blocks";
+        return false;
+    }
+    if (n_ff > H && d_type == GgmlType::Q2_0) {   // (the pool's Q2_0 kernels' activation: ActQ)
+        err = "native experts: Q2_0 down rows wider than the pool's Q2_0 kernels take (" + std::to_string(H) + ")";
         return false;
     }
     f.gu_type = gu_type;
@@ -413,12 +423,56 @@ void dot_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* x, 
     }
     ggml_gu_rows(f, blob, x, nt, ff, r0, r1, act);
 }
+
+// One matrix's rows and what runs them: a layer's down rows, or the up rows of its experts without gate rows
+struct MatrixRows {
+    NativeKernel kernel;
+    int mt_min, type;
+    size_t row;   // bytes a row
+    int n;        // values a row
+};
+
+// out[t][r] = w_r . x[t] for rows [r0, r1) of `w`: from mt_min tokens on the matrix's kernel, else ggml-cpu's dot a
+// token
+void matrix_rows(const MatrixRows& m, const uint8_t* w, const void* const* x, int nt, float* const* out, int r0,
+                 int r1) {
+    if (nt >= m.mt_min) {
+        switch (m.kernel) {
+            case NativeKernel::Trellis: tq_rows(m.type, w, m.row, m.n, x, nt, out, r0, r1); return;
+#if LAMINA_X86
+            case NativeKernel::Nvfp4: nvfp4_rows(w, m.row, m.n, x, nt, out, r0, r1); return;
+            case NativeKernel::Iq512: iq512_rows(m.type, w, m.row, m.n, x, nt, out, r0, r1); return;
+            case NativeKernel::Iq256:
+                if (m.type == GgmlType::IQ4_NL) iq4nl256_down_rows(w, m.row, m.n, x, nt, out, r0, r1);
+                else iq256_rows(m.type, w, m.row, m.n, x, nt, out, r0, r1);
+                return;
+#endif
+            default: break;
+        }
+    }
+    const ggml_vec_dot_t dot = traits(m.type)->vec_dot;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* wr = w + (size_t) r * m.row;
+        for (int t = 0; t < nt; ++t) {
+            float s = 0.f;
+            dot(m.n, &s, 0, wr, 0, x[t], 0, 1);
+            out[t][r] = s;
+        }
+    }
+}
 }   // namespace
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
                     int r1) {
     check_group(nt, "native_gu_rows");
-    if (f.act == ExpertAct::gelu || f.act == ExpertAct::relu2) refuse_act("native_gu_rows", f.act);
+    if (f.act == ExpertAct::gelu) refuse_gelu("native_gu_rows");
+    if (f.act == ExpertAct::relu2) {   // NemoChonk: the up rows alone, first in the blob (ungated_fmt)
+        matrix_rows({f.gu_kernel, f.gu_mt_min, f.gu_type, f.gu_row, (int) f.n_embd}, blob, act, nt, ff, r0, r1);
+        const float c = f.act_beta, rc = 1.f / c;
+        for (int t = 0; t < nt; ++t)
+            for (int r = r0; r < r1; ++r) ff[t][r] = relu2_act(ff[t][r], rc, c);
+        return;
+    }
     if (f.act == ExpertAct::inkling) {   // Inkling 2: the products times the blob's gate/up scale, then its activation
         float sc = 1.f;
         if (f.scale_off) std::memcpy(&sc, blob + f.scale_off, 4);
@@ -456,31 +510,7 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out, int r0,
                       int r1) {
     check_group(nt, "native_down_rows");
-    const uint8_t* w = blob + f.down_off;
-    const int n = (int) f.n_ff;
-    if (nt >= f.d_mt_min) {
-        switch (f.d_kernel) {
-            case NativeKernel::Trellis: tq_rows(f.d_type, w, f.d_row, n, hq, nt, out, r0, r1); return;
-#if LAMINA_X86
-            case NativeKernel::Nvfp4: nvfp4_rows(w, f.d_row, n, hq, nt, out, r0, r1); return;
-            case NativeKernel::Iq512: iq512_rows(f.d_type, w, f.d_row, n, hq, nt, out, r0, r1); return;
-            case NativeKernel::Iq256:
-                if (f.d_type == GgmlType::IQ4_NL) iq4nl256_down_rows(w, f.d_row, n, hq, nt, out, r0, r1);
-                else iq256_rows(f.d_type, w, f.d_row, n, hq, nt, out, r0, r1);
-                return;
-#endif
-            default: break;
-        }
-    }
-    const ggml_vec_dot_t dot = traits(f.d_type)->vec_dot;
-    for (int r = r0; r < r1; ++r) {
-        const uint8_t* dr = w + (size_t) r * f.d_row;
-        for (int t = 0; t < nt; ++t) {
-            float s = 0.f;
-            dot(n, &s, 0, dr, 0, hq[t], 0, 1);
-            out[t][r] = s;
-        }
-    }
+    matrix_rows({f.d_kernel, f.d_mt_min, f.d_type, f.d_row, (int) f.n_ff}, blob + f.down_off, hq, nt, out, r0, r1);
 }
 
 }   // namespace lamina::kernels::cpu

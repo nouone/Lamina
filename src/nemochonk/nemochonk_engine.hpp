@@ -31,6 +31,8 @@
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/split_cards.hpp"
 #include "lamina/core/token_stage.hpp"
+#include "lamina/kernels/cpu/miss_jobs.hpp"
+#include "lamina/kernels/cpu/pool.hpp"
 #include "lamina/kernels/gemm.hpp"
 #include "lamina/nemochonk/chat_tags.hpp"
 #include "lamina/nemochonk/engine.hpp"
@@ -48,6 +50,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -65,6 +68,19 @@ struct AttnCells {
 /// [ssm_conv - 1][channels]
 struct GdpState {
     float *s = nullptr, *conv = nullptr;
+};
+
+/// A window's part on a card whose RAM experts the CPU computes: a graph up to the point where the host acts, then
+/// what it does there
+struct WindowPart {
+    enum class Then {
+        Go,       ///< nothing: the window's last
+        Routed,   ///< mark the stream: the layer's picks and latents are on their way to the host
+        Rows,     ///< wait for that mark, then the CPU computes `layer`'s routed rows
+    };
+    cudaGraphExec_t graph = nullptr;
+    Then then = Then::Go;
+    const Layer* layer = nullptr;
 };
 
 constexpr int kAttnPer = 256;   // a decode block's cells of a row's (k_attn's split)
@@ -96,6 +112,12 @@ struct Card {
     // such layer), and their addresses
     uint8_t* ram_stage = nullptr;
     unsigned long long* staged = nullptr;
+    // --ram-experts cpu: a window's picks and latents on their way to the host, the CPU's rows on theirs back (pinned),
+    // the mark after the first two, the windows' parts: [verify][the indexer picks][rows]
+    int32_t* h_ids = nullptr;
+    float *h_lat = nullptr, *h_rows = nullptr;
+    cudaEvent_t routed = nullptr;
+    std::vector<WindowPart> wparts[2][2][kMaxT + 1];
     // the indexer's scores [Engine::score_rows][ctx] and picks [tmax][top_k]; the decode attention's partials
     float* scores = nullptr;
     int32_t* sel = nullptr;
@@ -160,6 +182,15 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     std::vector<int32_t> unread;    // the rows the MTP block has yet to read: positions pos - size .. pos - 1
     lamina::spec::DraftVocab vocab;   // the draft head's tokens (--draft-vocab) ...
     lamina::core::DraftTail dtail;    // ... and the special tokens' rows past them (the last card's)
+    // --ram-experts cpu: the windows' experts of the layers in RAM on the CPU's pool (else staged to their card)
+    bool ram_on_cpu = false;
+    int cpu_threads = 0;   // --pool-workers (0: a worker a core)
+    std::unique_ptr<K::cpu::ExpertPool> pool;
+    std::unique_ptr<K::cpu::HostPin> host_pin;   // the host loop on the core the pool's workers leave
+    std::vector<K::cpu::NativeFmt> cpu_fmt;      // [layer]
+    K::cpu::MissJobs cpu_jobs;
+    std::vector<uint8_t> cpu_acts;                  // a window's quantized latents
+    std::vector<WindowPart>* recording = nullptr;   // the parts a window's first forward captures
 
     // ---- a layer split (SplitCards): the current card's streams' T rows to card `to`'s
     void hand(int to, int T) {
@@ -176,6 +207,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// Layer indices below this limit can keep their verification inputs in the prompt's MMQ buffer.
     static size_t window_slots(const Geometry& g, int rows);
     bool mtp() const { return m->mtp.on(); }
+    /// The CPU's pool, formats and pinned rows for the layers in RAM (--ram-experts cpu)
+    void init_cpu_experts();
     /// The widest expert blob of card s's layers in RAM (0: none), its window stage's
     uint64_t ram_blob(int s) const;
     /// The card of cells[li] (the MTP block's: the last)
@@ -197,6 +230,13 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// The current card's part of it: its layers (forward_part: through a graph where it takes one)
     void forward_part(int T, int heads);
     void part_body(int T, int heads);
+    /// part_body on a card whose RAM experts the CPU computes: its graphs in turn, the host's work after each
+    void launch_parts(std::vector<WindowPart>& w, int T, int heads);
+    /// A part's end in part_body, `then` the host's: the capture closed and launched where one records
+    void part_end(WindowPart::Then then, const Layer* L, int T);
+    void host_work(WindowPart::Then then, const Layer* L, int T);
+    /// The CPU's rows of layer L's routed experts for the window's T rows, from h_ids and h_lat into h_rows
+    void cpu_rows(const Layer& L, int T);
     /// A forward of T rows at the position (at `at`) picks cells by the indexer: a row sees more than its top-k
     bool picks(int T) const { return picks_at(pos, T); }
     bool picks_at(int64_t at, int T) const { return at + T > m->g.idx_top_k; }
