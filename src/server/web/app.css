@@ -8,9 +8,9 @@ main { flex: 1; min-height: 0; display: flex; }
 .view[hidden] { display: none; }
 .muted { color: var(--st-ink-muted); }
 .small { font-size: var(--st-fs-xs); }
-/* one heading for every card: 16px semibold, its icon 18px and muted beside it */
+/* one heading for every card: 16px semibold, its icon 16px and muted beside it (the header's and the lists' are 16px too) */
 .card-title { font-weight: var(--st-fw-semibold); font-size: var(--st-fs-base); color: var(--st-ink); }
-.card-title > .st-icon, .model-summary__identity > .st-icon { width: 18px; height: 18px; flex: none; color: var(--st-ink-muted); }
+.card-title > .st-icon, .model-summary__identity > .st-icon, #theme-btn .st-icon { width: 16px; height: 16px; flex: none; color: var(--st-ink-muted); }
 .app-header {
   --glass-inset: var(--st-s-6);
   position: relative;
@@ -622,7 +622,7 @@ main { flex: 1; min-height: 0; display: flex; }
 .cache-group .cache-dot--disk { background: var(--st-ink-muted) !important; opacity: .7; animation: none !important; }
 /* tier icons in the cache list (replacing the dots): chip violet, RAM stick orange, disk grey */
 .cache-dots { width: 34px; margin-inline-start: -6px; gap: 4px; }
-.cache-icon { width: 14px; height: 14px; flex: none; fill: none; color: var(--st-ink-muted); stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+.cache-icon { width: 16px; height: 16px; flex: none; fill: none; color: var(--st-ink-muted); stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .cache-icon--gpu { color: var(--st-nvidia); }
 .cache-icon--ram { color: var(--st-warn); }
 .cache-group li.cache-empty .cache-icon { color: var(--st-ink-muted); opacity: .5; }
