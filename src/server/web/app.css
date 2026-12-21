@@ -64,13 +64,16 @@ main { flex: 1; min-height: 0; display: flex; }
 #drawer-close .st-icon { transform: rotate(-90deg); }
 
 /* ---------------------------------------------------------------- the header's model picker (a routed server) */
-.model-wrap { position: relative; display: flex; align-items: center; }
-/* the same box as a view tab (.st-tab: 36px, 0 14px, radius 10, no border), its name in the regular weight */
-.model-pick { display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px;
-  border: 0; border-radius: 8px; background: transparent; color: var(--st-ink);
+.model-wrap { position: relative; display: flex; align-items: center; margin-inline-end: 8px; }
+/* a dropdown, unlike the view tabs beside it: a border and a chevron, its name in the regular weight */
+.model-pick { display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 10px 0 12px;
+  border: 1px solid var(--st-line); border-radius: 8px; background: var(--st-surface); color: var(--st-ink);
   font: var(--st-fw-regular) var(--st-fs-md)/1 var(--st-font); cursor: pointer; }
-.model-pick:hover { background: var(--st-surface-2); }
-.model-pick[aria-expanded="true"] { background: var(--st-surface); box-shadow: var(--st-sh-card); }
+.model-pick:hover { background: var(--st-surface-2); border-color: var(--st-ink-muted); }
+.model-pick[aria-expanded="true"] { border-color: var(--st-ink-muted); box-shadow: var(--st-sh-card); }
+.model-pick__chev { color: var(--st-ink-muted); transition: transform var(--st-dur) var(--st-ease); }
+.model-pick:hover .model-pick__chev { color: var(--st-ink); }
+.model-pick[aria-expanded="true"] .model-pick__chev { transform: rotate(180deg); }
 /* a swap in flight: a yellow dot blinks in front; the text does not blink and keeps its resting colour (no border change) */
 .model-pick[data-loading]::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%;
   background: var(--st-warn); animation: blink 1s steps(2) infinite; }
@@ -85,7 +88,7 @@ main { flex: 1; min-height: 0; display: flex; }
 .model-row + .model-row { border-top: 1px solid var(--st-line-soft); }
 .model-row[data-state="loaded"] { background: var(--st-accent-tint); }
 .model-row__name { font: 700 var(--st-fs-md)/1.2 var(--st-font); color: var(--st-ink); }
-.model-row__quant { padding: 2px 8px; border: 1px solid var(--st-line); border-radius: var(--st-r-pill);
+.model-row__quant { white-space: nowrap; padding: 2px 8px; border: 1px solid var(--st-line); border-radius: var(--st-r-pill);
   background: var(--st-surface-2); color: var(--st-ink-muted); font-size: var(--st-fs-xs); font-weight: 500; }   /* the card's quant pill (.model-summary__quant), moved into the row */
 .model-row__facts { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px;
   font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
