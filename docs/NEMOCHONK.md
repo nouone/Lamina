@@ -96,8 +96,9 @@ Flash-Next's path record and place through the same two keys with code of their 
 - **Experts on the GPUs** run where they are, on the first or the second card.
 - **Experts in RAM** are computed on the CPU. For MXFP4 on a CPU with AVX-512, one read of an expert's weights serves up
   to eight tokens, with ggml's results bit for bit. That helps prompts. A single generated token gains nothing from it.
-- **Prompt cache.** Conversations are kept and resumed as on the other engines
-  ([USING.md](USING.md#the-prompt-cache)).
+- **Prompt cache.** A follow-up reads only what is new, and conversations another one replaces are parked in RAM
+  (`--conversation-cache-mib`) and resumed from there ([USING.md](USING.md#the-prompt-cache)). There is no disk storage:
+  `--conversation-spill-dir` has no effect on this engine, and a restart starts with an empty cache.
 
 Switches for finding a fault, set in the environment before the start:
 

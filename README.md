@@ -45,17 +45,19 @@ Everything upstream had on 2026-12-21, and:
 
 **Conversations**
 
-- **They survive a restart.** On Qwen3.8-Flash-Next and Qwen4-35B-A3B they are saved to disk and read back, with a choice
-  of RAM, disk or both: [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md).
+- **They survive a restart** on Qwen3.8-Flash-Next and Qwen4-35B-A3B, which save them to disk and read them back:
+  [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md). Mistral 5 Nano keeps its conversations in RAM while the
+  server runs, and has no disk storage yet.
 - **Each has an identity**, from the client's own id or its opening, on all three chat APIs.
 - **Each gets a title**, written by the loaded model where it can, and a name you set wins over it.
-- **You can delete one for good**, from RAM and disk. Clients can do all of this over HTTP and look up in `GET /props`
-  what the server supports.
+- **You can delete one for good** on Flash-Next and Qwen4, from RAM and disk. Clients can name and delete conversations
+  over HTTP.
 
 **The Monitor page**
 
-- **A conversation cache card** lists every chat under VRAM, RAM or disk, with sizes and when it was last used. Rename or
-  evict one there.
+- **A conversation cache card** shows what VRAM, RAM and disk hold, and lists the chats by name where the model's engine
+  reports them (Mistral 5 Nano's does not yet name the ones in RAM). Rename a chat there, or evict it on Flash-Next and
+  Qwen4.
 - **Recent requests** show new and reused tokens, mark cache misses, and highlight the chat a request belongs to.
 - **A hardware card** has each GPU's memory, load, temperature, power and PCIe link beside the CPU, RAM and disk.
 - **A summary on top** shows the model, its quant, context and K/V format, average speeds and how much the cache saved.

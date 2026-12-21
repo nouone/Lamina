@@ -18,7 +18,8 @@ stable identity per conversation, titles, and the Monitor's controls to see, ren
   and can rename it or delete it from RAM and disk for good.
 
 The persistent tier runs on the Flash-Next engine path: Qwen3.8-Flash-Next and Qwen4-35B-A3B. The other engines keep
-the upstream behaviour: their disk tier holds parked conversations only while the server runs.
+the upstream behaviour: their disk tier holds parked conversations only while the server runs. This fork's Mistral 5 Nano
+engine has no disk tier: its conversations are parked in RAM alone.
 
 ## Turning it on
 
