@@ -467,6 +467,8 @@ private:
     /// The request's conversation identity (set_identity's) onto the session's conversation, once the start has
     /// parked the outgoing one; nothing for a conversationless request.
     void land_identity();
+    /// The session's stream is another conversation's from here: the name it had and what the disk holds of it go.
+    static void forget_identity(Seq& seq);
     /// The live conversation of `L` cells at `best` for a prompt of `n_ids`: the whole prompt's end restores its end's
     /// checkpoint (the engine's output with it, also where the state stands there); a start free_rewind cells or
     /// fewer before the live end has the engine cut its state back; another before the end restores its checkpoint;

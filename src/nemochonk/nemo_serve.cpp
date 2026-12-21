@@ -2,6 +2,8 @@
 #include "lamina/nemochonk/engine.hpp"
 #include "nemo_engine.hpp"
 
+#include "lamina/artifact/gguf_split.hpp"
+#include "lamina/core/expert_placement.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/program/serve_io.hpp"
@@ -14,9 +16,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#include <filesystem>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace lamina::nemochonk {
@@ -27,13 +32,21 @@ namespace lamina::nemochonk {
 // copies it to RAM only when a different conversation needs the device.
 class NemoCache final : public lamina::core::SequenceCache {
 public:
-    NemoCache(NemoEngine& e, const lamina::core::CacheOptions& options)
+    /// `model_identity`: the model's files (model_files_identity), which the saved conversations belong to.
+    NemoCache(NemoEngine& e, const lamina::core::CacheOptions& options, const std::string& model_identity)
         : SequenceCache(options, sizeof(Recurrent) + (kWidth + kVocab) * sizeof(float)), e_(e),
           row_bytes_(e.fp8_kv ? kFp8RowBytes : (2 * 256 + 128) * sizeof(uint16_t)), every_(options.every) {
         whole_prompt = true;
         keep_ends = true;
-        open(options);
+        // The conversations on disk are the persistent tier's (open_saved). The base's own disk tier, whose files
+        // end with the process, stays off: this engine has no range copies for it.
+        lamina::core::CacheOptions ram = options;
+        ram.spill_dir.clear();
+        open(ram);
+        open_saved(options, model_identity);
     }
+    /// Saves the parked and live conversations, here where the state hooks still reach this class.
+    ~NemoCache() override { spill_stop(); }
 
     void record(const std::vector<int32_t>& ids, size_t start, size_t stop, size_t boundary) {
         if (!enabled()) return;
@@ -45,12 +58,60 @@ public:
     void report() {
         if (!enabled()) return;
         shed();
-        lamina::program::serve_print("%s\n", cache_line().c_str());
+        print();
+    }
+
+    /// The cache's state for the server (the Monitor's conversation cache card).
+    void print() {
+        if (enabled()) lamina::program::serve_print("%s\n", cache_line().c_str());
+    }
+
+    /// "CACHE-DELETE <conversation>": the conversation leaves the GPU, the RAM and the disk.
+    void remove(const std::string& id) {
+        if (!lamina::program::proto::valid_conversation_id(id)) {
+            lamina::program::serve_print("ERR invalid hash: %s\n", id.c_str());
+            return;
+        }
+        const CacheDelete d = enabled() ? delete_chat(id) : CacheDelete{};
+        lamina::program::serve_print("CACHE-DELETED %s ram=%d ram_bytes=%llu disk=%d disk_bytes=%llu\n", id.c_str(),
+                                     d.ram, (unsigned long long) d.ram_bytes, d.disk,
+                                     (unsigned long long) d.disk_bytes);
+        print();
     }
 
 private:
     NemoEngine& e_;
     size_t row_bytes_, every_;
+
+    /// --conversation-spill-dir: the conversations saved there by an earlier run are listed, and this run's are
+    /// written there after each answer, when the RAM gives them up and at the end.
+    void open_saved(const lamina::core::CacheOptions& options, const std::string& model_identity) {
+        if (!enabled() || options.spill_dir.empty() || options.spill_mib == 0) return;
+        if (model_identity.empty()) {
+            std::fprintf(stderr, "lamina nemochonk: conversations are not saved to disk: the model's files could not "
+                                 "be identified\n");
+            return;
+        }
+        constexpr uint64_t kGiB = 1ull << 30;
+        spill_dir = options.spill_dir;
+        spill_min_free = 4 * kGiB;
+        spill_cap = uint64_t(std::max<int64_t>(0, options.spill_mib)) << 20;
+        if (options.spill_mib < 0) {   // not given: 32 GiB, or a quarter of the disk's free space where that is less
+            std::error_code ec;
+            std::filesystem::create_directories(spill_dir, ec);
+            const auto room = std::filesystem::space(spill_dir, ec);
+            spill_cap = ec ? 32 * kGiB : std::min<uint64_t>(32 * kGiB, room.available / 4);
+        }
+        // What changes the bytes of a checkpoint or of a K/V cell.
+        const std::string fp = "lamina-nemochonk-1;model=" + model_identity + ";layers=" + std::to_string(kKvLayers) +
+                               ";row=" + std::to_string(row_bytes_) + ";mtp=" + std::to_string(int(e_.use_mtp)) +
+                               ";ctx=" + std::to_string(e_.max_ctx) + ";ckpt=" + std::to_string(ckpt_bytes());
+        spill_fp = lamina::core::SpillFingerprint{fp, lamina::core::SpillFingerprint::hash_text(fp)};
+        if (const auto resolve = lamina::program::spill_title_resolver()) spill_title_resolver = resolve;
+        if (const auto echo = lamina::program::shutdown_notice())
+            shutdown_notice = [echo](const char* line) { echo(line); };
+        spill_open();
+    }
 
     void transfer(void* device, uint8_t* host, size_t bytes, bool save) {
         if (!bytes) return;
@@ -278,10 +339,19 @@ void prefill_prompt(NemoEngine& E, const std::vector<int32_t>& ids, size_t reuse
     }
 }
 
-void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
-    NemoCache cache(E, options);
+void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options, const std::string& model_identity) {
+    NemoCache cache(E, options, model_identity);
+    // A request that throws leaves the state between two positions: its conversation is not saved.
+    struct DropOnThrow {
+        NemoCache& cache;
+        int entered = std::uncaught_exceptions();
+        ~DropOnThrow() {
+            if (std::uncaught_exceptions() > entered) cache.drop(0);
+        }
+    } drop_on_throw{cache};
     lamina::program::ServeInput input(!lamina::program::serve_io().in_process);
     serve_print("READY %d stop eos=%d\n", E.max_ctx, E.m->hp.eos_id);
+    cache.print();   // the conversations saved by an earlier run
     std::string line;
     uint64_t draw_counter = 0;
 
@@ -290,12 +360,20 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
             input.quit();
             break;
         }
+        if (line.rfind("CACHE-DELETE ", 0) == 0) {
+            cache.remove(line.substr(std::strlen("CACHE-DELETE ")));
+            continue;
+        }
         if (line.rfind("GEN ", 0) != 0) {
             serve_print("ERR expected GEN <max_new> [key=value ...] <ids>\n");
             continue;
         }
         lamina::program::GenRequest rq;
-        std::string bad = lamina::program::parse_gen(line.c_str() + 4, false, rq);
+        std::string label;   // the client's own conversation id, for the saved files' names
+        std::string bad =
+            lamina::program::parse_gen(line.c_str() + 4, false, rq, [&](const std::string& key, const char* value) {
+                if (key == "lamina_conversation_id") label = value;
+            });
         if (bad.empty()) bad = lamina::program::gen_fits(rq, E.m->hp.n_vocab, E.max_ctx - kMaxVerify);
         if (!bad.empty()) {
             serve_print("ERR %s\n", bad.c_str());
@@ -308,15 +386,31 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
         const int64_t lookups0 = E.lookups;
 
         const auto t_pp0 = Clock::now();
-        const size_t reuse = cache.begin(std::vector<int64_t>(ids.begin(), ids.end()), {});
+        // utility=1 (a title's request) is no conversation: it starts from an empty state, the one before it is
+        // parked whole, and nothing of it is recorded, kept or saved.
+        const bool track = cache.enabled() && !rq.utility;
+        // Before begin(), which stamps the conversation with it.
+        if (track)
+            cache.set_identity(rq.conversation_hash, label.empty() ? rq.conversation_hash : label, int64_t(ids.size()));
+        else cache.set_identity("", "", 0);
+        const std::vector<int64_t> prompt =
+            rq.utility ? std::vector<int64_t>() : std::vector<int64_t>(ids.begin(), ids.end());
+        const size_t reuse = cache.begin(prompt, {}, 0, 0, nullptr, track ? rq.conversation_hash : std::string());
+        if (track) cache.print();   // the Monitor shows the conversation in VRAM from here
+        // Between requests the cache must say what the engine holds; else (a title's request, or no cache) the
+        // next request does not continue from it.
+        const auto settle = [&] {
+            if (!track || cache.live_cells() != E.pos) cache.drop(0);
+        };
         if (reuse > 0) serve_print("RESUME %zu\n", reuse);
 
         prefill_prompt(
             E, ids, reuse, [&] { return input.stop.load(); },
-            [&](size_t done) { serve_print("PP %zu %zu\n", done, ids.size() - reuse); }, &cache);
+            [&](size_t done) { serve_print("PP %zu %zu\n", done, ids.size() - reuse); }, track ? &cache : nullptr);
         const double prompt_ms = ms_since(t_pp0);
 
         if (input.stop.load()) {
+            settle();
             cache.report();
             lamina::program::print_done({0, ids.size(), prompt_ms, 0.0, proto::kFinishCancel, 0, 0, reuse,
                                          (E.hits_gpu0 + E.hits_gpu1) - hits0, E.lookups - lookups0,
@@ -395,8 +489,10 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
                 kept_total += acc;
                 sp.counter += uint64_t(out_toks.size());
                 const auto ga0 = Clock::now();
-                cache.append(0, nx);
-                for (int k = 0; k < acc; ++k) cache.append(0, prop[k]);
+                if (track) {
+                    cache.append(0, nx);
+                    for (int k = 0; k < acc; ++k) cache.append(0, prop[k]);
+                }
                 if (gap_on) gap_append += ms_since(ga0);
                 bool cont = true;
                 for (size_t k = 0; k + 1 < out_toks.size(); ++k) {
@@ -410,7 +506,7 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
             } else {
                 E.forward(&nx, 1, 1, false);
                 const auto ga0 = Clock::now();
-                cache.append(0, nx);
+                if (track) cache.append(0, nx);
                 if (gap_on) gap_append += ms_since(ga0);
                 const auto gs0 = Clock::now();
                 nx = E.sample(sp, 0, hist);
@@ -430,10 +526,13 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
                          (long long) produced, wall, gap_draft / c, gap_verify / c, gap_sample / c, gap_emit / c,
                          gap_append / c, wall - measured, offered_total, kept_total);
         }
+        settle();
+        if (track) cache.retire_live_ram_copies();
         cache.report();
         lamina::program::print_done({produced, ids.size(), prompt_ms, decode_ms, finish, kept_total, offered_total,
                                      reuse, (E.hits_gpu0 + E.hits_gpu1) - hits0, E.lookups - lookups0,
                                      (long long) (ids.size() - reuse), 0});
+        if (track && cache.spill_enabled()) cache.recapture_grown();   // the answer is out: its conversation to disk
         E.m->placement.tick();
     }
     E.m->placement.save();
@@ -467,7 +566,10 @@ int run(int argc, char** argv) {
     E.init(std::move(model), int(o.max_ctx), o.fp8_kv, o.use_mtp, o.drafts, o.threads);
 
     if (o.serve) {
-        run_serve_loop(E, o.cache);
+        const std::string identity = o.cache.spill_dir.empty()
+                                         ? std::string()
+                                         : lamina::core::model_files_identity(lamina::gguf_split_paths(o.model));
+        run_serve_loop(E, o.cache, identity);
         return 0;
     }
 

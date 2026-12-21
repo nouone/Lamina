@@ -798,7 +798,7 @@ void SequenceCache::stash_live(int64_t keep_upto, bool named) {
     // an unnamed stream is never parked: its identity would be the moving content fingerprint (the 2026-12-05
     // orphan pills - a conversationless request's copy, parked under a hash no conversation owns and no
     // deletion could name).  The session still serves it; it simply leaves no cache entry behind.
-    if (!named && live().chat_name.empty()) return;
+    if (!named && live_.chat_name.empty() && live_.conversation_hash.empty()) return;
     const bool ram = parked_.wants(L), disk = disk_ != nullptr && L >= parked_.min_tokens();
     if (!ram && !disk) return;
     if (ensure_kv && !ensure_kv(L)) return;
@@ -1005,12 +1005,21 @@ int64_t SequenceCache::begin_from(const std::vector<int64_t>& ids, const std::ve
 void SequenceCache::land_identity() {
     if (identity_chat_.empty()) return;
     Seq& seq = live();
+    if (seq.chat != identity_chat_) forget_identity(seq);   // (another's: what the disk holds of it is not this one's)
     seq.chat = identity_chat_;
     seq.chat_name = identity_name_;
     seq.revision = (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                        std::chrono::system_clock::now().time_since_epoch())
                        .count();
     seq.expected_cells = identity_expected_;
+}
+
+void SequenceCache::forget_identity(Seq& seq) {
+    seq.chat.clear();
+    seq.chat_name.clear();
+    seq.disk_serial = 0;
+    seq.spill_saved = 0;
+    seq.expected_cells = 0;
 }
 
 int64_t SequenceCache::restart(uint64_t tag) {
@@ -1020,6 +1029,9 @@ int64_t SequenceCache::restart(uint64_t tag) {
     c.tokens.clear();
     c.imgs.clear();
     c.tag = tag;
+    // a new stream: the name of the conversation before it must not save this one over it
+    forget_identity(c);
+    land_identity();
     state_zero();
     return 0;
 }
@@ -1036,6 +1048,7 @@ int64_t SequenceCache::started(const Seq& lender, int64_t cells, const std::vect
     c.tokens.assign(lender.tokens.begin(), lender.tokens.begin() + cells);
     c.imgs = imgs;
     c.tag = tag;
+    forget_identity(c);   // (as restart())
     return cells;
 }
 
@@ -1059,6 +1072,7 @@ int64_t SequenceCache::start_continue(const Start& st, int64_t n_ids, const std:
     if (best > 0) restore_src_ = 1;   // continued from the session's own state: RAM
     if (st.park_rest) stash_live(best, named_request);
     if (!resume(c, L, best, n_ids)) return restart(tag);
+    if (st.park_rest && identity_chat_.empty()) forget_identity(c);   // another stream, without a name
     release(c, best);
     cut(c, best);
     c.tokens.resize((size_t) best);
@@ -1192,6 +1206,8 @@ int64_t SequenceCache::start_take(const Start& st, const std::vector<ImgKey>& im
         restore_src_ = 2;
     }
     started(chosen, best, imgs, tag);
+    live().chat = chosen.chat;
+    live().chat_name = chosen.chat_name;
     live().ckpts = std::move(chosen.ckpts);
     live().file = std::move(chosen.file);
     live().ahead = from_ram;
