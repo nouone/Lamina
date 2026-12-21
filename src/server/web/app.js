@@ -355,12 +355,18 @@ function renderHardware(hw, st, experts) {
   $("hardware-disk").innerHTML = rateFigure(hw.disk_read_mb);
   $("hardware-disk").title = "Read " + diskRate(hw.disk_read_mb) + " · Write " + diskRate(hw.disk_write_mb);
 
-  const gpus = [...(hw.gpus || [])].sort((a, b) => a.index - b.index);
+  const gpus = hw.gpus || [];   // in the engine's order: the main GPU first
   // where a model's experts are (live.experts; null without a loaded one whose engine says it): a column, and where
   // the CPU computes some, its row beside the cards' - its load and RAM then stand there, not in the title too
   const cpuRow = experts?.cpu > 0;
-  const expertsOf = (count) => !experts || !Number.isFinite(count) ? "–"
-    : figure(count, experts.total > 0 ? "· " + fmt(100 * count / experts.total) + "%" : "");
+  // the share leads, in the device's color; the count beside it is short ("4.5K"), whole in the tooltip
+  const expertsOf = (count) => {
+    if (!experts || !Number.isFinite(count) || !(experts.total > 0)) return "–";
+    const share = 100 * count / experts.total;
+    return '<span class="expert-share" title="' + fmt(count) + " of " + fmt(experts.total) + ' experts"><b>' +
+      (count > 0 && share < 1 ? "&lt;1" : fmt(share)) + '%</b><span class="u">' +
+      (count >= 1000 ? (count / 1000).toFixed(1) + "K" : fmt(count)) + '</span></span>';
+  };
   $("gpu-table").classList.toggle("has-experts", !!experts);
   $("gpu-head-device").textContent = cpuRow ? "Device" : "GPU";
   $("gpu-head-memory").textContent = cpuRow ? "Memory" : "VRAM";

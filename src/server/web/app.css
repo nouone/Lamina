@@ -248,6 +248,9 @@ main { flex: 1; min-height: 0; display: flex; }
 /* the experts column: only where the engine says where a model's experts are */
 .gpu-table:not(.has-experts) .gpu-experts { display: none; }
 .gpu-table .gpu-experts { padding-inline-end: 14px; }   /* off the load bar it stands against */
+.expert-share { display: inline-flex; align-items: baseline; justify-content: flex-end; }
+.expert-share b { color: var(--gpu-color, var(--st-ink)); font-weight: var(--st-fw-semibold); }
+.gpu-table .expert-share .u { min-width: 3.4em; text-align: right; }   /* the shares line up */
 .gpu-table :is(td, th) { padding: 2px 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .gpu-table thead th { padding-bottom: 3px; }
 .gpu-table thead :is(th, td):not(.pcie):not(.gpu-load-cell):nth-child(n+3),
