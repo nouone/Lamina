@@ -69,10 +69,10 @@ main { flex: 1; min-height: 0; display: flex; }
 .model-wrap { position: relative; display: flex; align-items: center; margin-inline-end: 8px; }
 /* a dropdown, unlike the view tabs beside it: a border and a chevron, its name in the regular weight */
 .model-pick { display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 10px 0 12px;
-  border: 1px solid var(--st-line); border-radius: 8px; background: var(--st-surface); color: var(--st-ink);
+  border: 0; border-radius: 8px; background: transparent; color: var(--st-ink);
   font: var(--st-fw-regular) var(--st-fs-md)/1 var(--st-font); cursor: pointer; }
-.model-pick:hover { background: var(--st-surface-2); border-color: var(--st-ink-muted); }
-.model-pick[aria-expanded="true"] { border-color: var(--st-ink-muted); box-shadow: var(--st-sh-card); }
+.model-pick:hover { background: var(--st-surface-2); }
+.model-pick[aria-expanded="true"] { background: var(--st-surface-2); }
 .model-pick__chev { color: var(--st-ink-muted); transition: transform var(--st-dur) var(--st-ease); }
 .model-pick:hover .model-pick__chev { color: var(--st-ink); }
 .model-pick[aria-expanded="true"] .model-pick__chev { transform: rotate(180deg); }
