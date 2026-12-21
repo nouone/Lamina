@@ -16,7 +16,6 @@
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/nemo_prompt.hpp"
-#include "lamina/kernels/nemo_q8_rows.hpp"
 #include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_1_il16.hpp"
@@ -2543,8 +2542,7 @@ nemo_tc_dense_128x64_kernel(const uint8_t* __restrict__ W, size_t w_row_bytes,
     }
 }
 
-// RowMajor: Q8_0 weights in nemo_q8_rows.hpp's layout instead of Q80Tile32.
-template <int TYPE, bool RowMajor = false>
+template <int TYPE>
 __global__ void __launch_bounds__(256)
 nemo_tc_dense_128x64_soa_kernel(const void* __restrict__ W_void, int n_blk,
                                 const uint32_t* __restrict__ Xq, const float* __restrict__ Xd,
@@ -2552,7 +2550,6 @@ nemo_tc_dense_128x64_soa_kernel(const void* __restrict__ W_void, int n_blk,
     constexpr bool IsIq2s = (TYPE == GgmlType::IQ2_S);
     constexpr bool IsIq3s = (TYPE == GgmlType::IQ3_S);
     constexpr bool IsQ80 = (TYPE == GgmlType::Q8_0);
-    static_assert(IsQ80 || !RowMajor);
     const int tm0 = blockIdx.x * 4;
     const int bm = tm0 * 32;
     const int bn = blockIdx.y * 64;
@@ -2681,18 +2678,6 @@ nemo_tc_dense_128x64_soa_kernel(const void* __restrict__ W_void, int n_blk,
                 if (a_ah == 0) {
                     const int sc = 1 + 2 * ((tp->scales[sub >> 1][lane] >> ((sub & 1) * 4)) & 0x0F);
                     sAd[stage][a_row] = dw_reg * float(sc);
-                }
-            } else if constexpr (RowMajor) {
-                const size_t at = size_t(gr) * n_blk + kbx;
-                const uint4 q = static_cast<const uint4*>(W_void)[at * 2 + a_ah];
-                sA[stage][a_row][a_ah * 4 + 0] = q.x;
-                sA[stage][a_row][a_ah * 4 + 1] = q.y;
-                sA[stage][a_row][a_ah * 4 + 2] = q.z;
-                sA[stage][a_row][a_ah * 4 + 3] = q.w;
-                if (a_ah == 0) {
-                    const auto* d = reinterpret_cast<const __half*>(static_cast<const uint8_t*>(W_void) +
-                                                                    size_t(M) * n_blk * 32);
-                    sAd[stage][a_row] = __half2float(d[at]);
                 }
             } else if constexpr (IsQ80) {
                 const Q80Tile32* tp = static_cast<const Q80Tile32*>(W_void) + size_t(tm0 + a_tile) * n_blk + kbx;
@@ -2949,17 +2934,6 @@ void nemo_tc_dense(int type, const void* weights, const void* packed, float* y, 
             refuse("nemo_tc_dense: unsupported type %d", type);
     }
     check("nemo_tc_dense");
-}
-
-void nemo_q8_rows_tc(const void* weights, const void* packed, float* y, int n_in, int n_out, int rows, void* stream) {
-    if (n_in <= 0 || n_in % 32 != 0 || n_out <= 0 || rows <= 0) refuse("nemo_q8_rows_tc: invalid dimensions");
-    const int nb = n_in / 32;
-    const auto* qs = static_cast<const uint32_t*>(packed);
-    const auto* ds = reinterpret_cast<const float*>(qs + size_t(nb) * rows * 8);
-    const dim3 grid((n_out + 127) / 128, (rows + 63) / 64);
-    nemo_tc_dense_128x64_soa_kernel<GgmlType::Q8_0, true><<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        weights, nb, qs, ds, y, n_out, rows);
-    check("nemo_q8_rows_tc");
 }
 
 namespace {

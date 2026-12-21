@@ -129,6 +129,119 @@ void select(JobTable& t, int count, const Group* xq, const float* xd, int nb, cu
     else launch<Rows, 32, 64>(t, count, xq, xd, nb, s);
 }
 
+__device__ __forceinline__ void mma32(int (&d)[4], int a, int b, int c, int e, int f, int g) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{0,0,0,0};"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a), "r"(b), "r"(c), "r"(e), "r"(f), "r"(g));
+}
+
+// The tensor-core product for prompt chunks: MT outputs by 8192 / MT tokens to a CTA. The CTAs that share weights
+// are neighbours in the grid, so they run together and find the weights in L2.
+template <int MT>
+__global__ void __launch_bounds__(256)
+tc_kernel(const uint4* __restrict__ W, const __half* __restrict__ Wd, int nb, const uint32_t* __restrict__ Xq,
+          const float* __restrict__ Xd, float* __restrict__ Y, int M, int N) {
+    constexpr int NT = 8192 / MT, WX = NT / 32;
+    const int bm = blockIdx.y * MT, bn = blockIdx.x * NT;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int wy = (warp / WX) * 32, wx = (warp % WX) * 32;
+    const int g = lane >> 2, t = lane & 3;
+    __shared__ uint32_t sA[2][MT][9];
+    __shared__ float sAd[2][MT];
+    __shared__ uint32_t sB[2][NT][9];
+    __shared__ float sBd[2][NT];
+    float acc[2][4][4] = {};
+    uint2 scales = make_uint2(0, 0);
+
+    // A group's reads start before the current group's products and are stored after them.
+    constexpr int CT = NT == 64 ? 4 : 2;   // threads to a token
+    const int ra = tid >> 1, ha = tid & 1;
+    const int cb = tid / CT, hb = tid % CT;
+    const bool ok_a = ra < MT && bm + ra < M, ok_b = bn + cb < N;
+    uint4 qa = make_uint4(0, 0, 0, 0), qb = make_uint4(0, 0, 0, 0);
+    float db = 0.0f;
+    auto fetch = [&](int kb) {
+        if (ok_a) {
+            qa = W[(size_t(bm + ra) * nb + kb) * 2 + ha];
+            if ((kb & 7) == 0 && kb + ha * 4 < nb)
+                scales = *reinterpret_cast<const uint2*>(Wd + size_t(bm + ra) * nb + kb + ha * 4);
+        }
+        if (ok_b) {
+            const uint32_t* p = Xq + (size_t(kb) * N + bn + cb) * 8 + hb * (8 / CT);
+            if constexpr (CT == 4) {
+                const uint2 v = *reinterpret_cast<const uint2*>(p);
+                qb.x = v.x;
+                qb.y = v.y;
+            } else {
+                qb = *reinterpret_cast<const uint4*>(p);
+            }
+            if (hb == 0) db = Xd[size_t(kb) * N + bn + cb];
+        }
+    };
+    auto stage = [&](int s, int kb) {
+        if (ra < MT) {
+            uint32_t* o = sA[s][ra] + ha * 4;
+            o[0] = qa.x; o[1] = qa.y; o[2] = qa.z; o[3] = qa.w;
+            if (((kb >> 2) & 1) == ha) {
+                const unsigned v = (kb & 2) ? scales.y : scales.x;
+                sAd[s][ra] = __half2float(__ushort_as_half((unsigned short) (v >> ((kb & 1) * 16))));
+            }
+        }
+        uint32_t* o = sB[s][cb] + hb * (8 / CT);
+        o[0] = qb.x; o[1] = qb.y;
+        if constexpr (CT == 2) { o[2] = qb.z; o[3] = qb.w; }
+        if (hb == 0) sBd[s][cb] = db;
+    };
+    fetch(0);
+    stage(0, 0);
+    __syncthreads();
+    for (int kb = 0; kb < nb; ++kb) {
+        const int cur = kb & 1;
+        if (kb + 1 < nb) fetch(kb + 1);
+        uint32_t a[2][4];
+        float ad0[2], ad1[2];
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi) {
+            const int r0 = wy + mi * 16 + g, r1 = r0 + 8;
+            a[mi][0] = sA[cur][r0][t];
+            a[mi][1] = sA[cur][r1][t];
+            a[mi][2] = sA[cur][r0][t + 4];
+            a[mi][3] = sA[cur][r1][t + 4];
+            ad0[mi] = sAd[cur][r0];
+            ad1[mi] = sAd[cur][r1];
+        }
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int bc = wx + ni * 8 + g;
+            const uint32_t b0 = sB[cur][bc][t], b1 = sB[cur][bc][t + 4];
+            const float bd0 = sBd[cur][wx + ni * 8 + 2 * t], bd1 = sBd[cur][wx + ni * 8 + 2 * t + 1];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                int d[4];
+                mma32(d, int(a[mi][0]), int(a[mi][1]), int(a[mi][2]), int(a[mi][3]), int(b0), int(b1));
+                acc[mi][ni][0] = fmaf(float(d[0]), ad0[mi] * bd0, acc[mi][ni][0]);
+                acc[mi][ni][1] = fmaf(float(d[1]), ad0[mi] * bd1, acc[mi][ni][1]);
+                acc[mi][ni][2] = fmaf(float(d[2]), ad1[mi] * bd0, acc[mi][ni][2]);
+                acc[mi][ni][3] = fmaf(float(d[3]), ad1[mi] * bd1, acc[mi][ni][3]);
+            }
+        }
+        if (kb + 1 < nb) stage(cur ^ 1, kb + 1);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = bm + wy + mi * 16 + g, r1 = r0 + 8;
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int c0 = bn + wx + ni * 8 + 2 * t, c1 = c0 + 1;
+            if (r0 < M && c0 < N) Y[size_t(c0) * M + r0] = acc[mi][ni][0];
+            if (r0 < M && c1 < N) Y[size_t(c1) * M + r0] = acc[mi][ni][1];
+            if (r1 < M && c0 < N) Y[size_t(c0) * M + r1] = acc[mi][ni][2];
+            if (r1 < M && c1 < N) Y[size_t(c1) * M + r1] = acc[mi][ni][3];
+        }
+    }
+}
+
 }   // namespace
 
 void nemo_q8_rows_repack(const void* src, void* dst, int n_in, int n_out, void* stream) {
@@ -173,6 +286,24 @@ void nemo_q8_rows_mul(const NemoQ8Job* jobs, int count, const void* act, int n_i
         default: require(false, "1 to 4 rows");
     }
     check("product");
+}
+
+void nemo_q8_rows_tc(const void* weights, const void* packed, float* y, int n_in, int n_out, int rows, void* stream) {
+    // The kernel reads four scales at a time.
+    require(n_in > 0 && n_in % 128 == 0 && n_out > 0 && rows > 0, "invalid tensor-core shape");
+    const int nb = n_in / 32;
+    const auto* w = static_cast<const uint8_t*>(weights);
+    const auto* d = reinterpret_cast<const __half*>(w + size_t(n_in) * n_out);
+    const auto* q = static_cast<const uint32_t*>(packed);
+    const auto* qd = reinterpret_cast<const float*>(q + size_t(nb) * rows * 8);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (rows <= 64)
+        tc_kernel<128><<<dim3(1, (n_out + 127) / 128), 256, 0, s>>>(reinterpret_cast<const uint4*>(w), d, nb, q, qd, y,
+                                                                    n_out, rows);
+    else
+        tc_kernel<64><<<dim3((rows + 127) / 128, (n_out + 63) / 64), 256, 0, s>>>(reinterpret_cast<const uint4*>(w), d,
+                                                                                   nb, q, qd, y, n_out, rows);
+    check("tensor-core product");
 }
 
 }   // namespace lamina::kernels

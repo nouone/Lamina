@@ -26,7 +26,7 @@ void nemo_q8_rows_repack(const void* src, void* dst, int n_in, int n_out, void* 
 void nemo_q8_rows_pack(const float* x, void* act, int n_in, int rows, bool relu2, void* stream);
 /// 1..kNemoQ8Jobs projections of the same activations in one launch.
 void nemo_q8_rows_mul(const NemoQ8Job* jobs, int count, const void* act, int n_in, int rows, void* stream);
-/// The INT8 tensor-core product for prompt chunks. `packed` is nemo_tc_pack_act's.
+/// The INT8 tensor-core product for prompt chunks (n_in a multiple of 128). `packed` is nemo_tc_pack_act's.
 void nemo_q8_rows_tc(const void* weights, const void* packed, float* y, int n_in, int n_out, int rows, void* stream);
 
 }   // namespace lamina::kernels

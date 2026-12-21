@@ -316,7 +316,7 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
             auto add_rows = [&](std::initializer_list<QMat*> qs) {
                 if (!rows_on) return false;
                 for (const QMat* q : qs)
-                    if (q->data && (q->type != GgmlType::Q8_0 || q->n_in % 32 != 0 || q->n_out <= 0)) return false;
+                    if (q->data && (q->type != GgmlType::Q8_0 || q->n_in % 128 != 0 || q->n_out <= 0)) return false;
                 for (QMat* q : qs)
                     if (q->data) row_mats.push_back(q);
                 return true;

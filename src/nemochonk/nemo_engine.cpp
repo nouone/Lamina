@@ -81,7 +81,7 @@ void cpu_dot_rows(int w_type, const uint8_t* w, size_t row_bytes, int n_in,
 // Weight unpacking pays off for large token batches only. Smaller
 // verify and decode products retain the existing vector kernels.
 constexpr int mma_min_rows = 48;
-constexpr int rows_mma_min = 32;   // where the tensor cores pass batches of four rows (nemo_q8_rows_parity --bench)
+constexpr int rows_mma_min = 16;   // where the tensor cores pass batches of four rows (nemo_q8_rows_parity --bench)
 
 bool packed_iq(const QMat& mat) {
     return mat.type == GgmlType::IQ3_XXS || mat.type == GgmlType::IQ2_S || mat.type == GgmlType::IQ3_S;

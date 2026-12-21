@@ -82,7 +82,7 @@ struct Matrix {
 void group(int k, const std::vector<int>& outputs, std::mt19937& rng, cudaStream_t s) {
     std::vector<Matrix*> mats;
     for (int n : outputs) mats.push_back(new Matrix(k, n, rng, s));
-    const int most = 70;
+    const int most = 200;
     std::vector<float> hx(size_t(most) * k);
     std::normal_distribution<float> nd;
     for (auto& v : hx) v = nd(rng);
@@ -128,7 +128,7 @@ void group(int k, const std::vector<int>& outputs, std::mt19937& rng, cudaStream
         }
         for (auto* b : out) delete b;
     }
-    for (int rows : {5, 64, most}) {
+    for (int rows : {5, 64, 65, 128, most}) {
         nemo_tc_pack_act(x.f(), packed.p, k, rows, false, s);
         for (auto* m : mats) {
             Buffer a(size_t(rows) * m->n * 4), b(size_t(rows) * m->n * 4);
