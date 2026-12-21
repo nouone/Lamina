@@ -403,7 +403,7 @@ function renderHardware(hw, st, experts) {
       '<td class="num">' + figure(g.power, "W") + '</td><td class="num pcie">' + f.link + '</td><td class="num pcie">' + rateFigure(g.pcie_rx_mb) + '</td></tr>';
   }).join("") + (cpuRow ? '<tr style="--gpu-color: var(--st-warn)" title="' + cpu.title + '"><td><span class="gpu-ident"><span class="gpu-name"><span class="gpu-dot"></span><span class="gpu-model">' + cpu.name + '</span></span></span></td>' +
       '<td><span class="hardware-memory">' + cpu.memory + '</span></td><td class="num gpu-experts">' + cpu.experts + '</td>' +
-      '<td class="gpu-load-cell">' + cpu.load + '</td><td class="num">–</td><td class="num">–</td><td class="num pcie">–</td><td class="num pcie">–</td></tr>' : "") ||
+      '<td class="gpu-load-cell">' + cpu.load + '</td><td></td><td></td><td class="pcie"></td><td class="pcie"></td></tr>' : "") ||
     '<tr><td colspan="8" class="muted">GPU telemetry unavailable</td></tr>';
   $("hardware-power").innerHTML = figure(hw.gpu_power, "W");
 
