@@ -151,7 +151,7 @@
       <div class="monitor-row">
         <div class="monitor-left">
           <div class="st-card ctx-card" id="cache-card" hidden>
-            <div class="monitor-heading"><svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-layers"/></svg><span>Conversation cache</span><span class="muted" id="cache-mode"></span></div>
+            <div class="card-title monitor-heading"><svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-layers"/></svg><span>Conversation cache</span><span class="muted" id="cache-mode"></span></div>
             <!-- one block per tier: its usage on one line, then the chats it holds (primary tier only);
                  the whole block is #cache-hashes so hover, rename and evict work across the three lists -->
             <div class="cache-tiers" id="cache-hashes" aria-label="Cached conversations">
@@ -173,7 +173,7 @@
         </div>
         <div class="st-card req-card">
           <div class="req-head">
-            <span class="card-title">Recent requests</span>
+            <span class="card-title monitor-heading"><svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-clock"/></svg>Recent requests</span>
             <button class="st-btn st-btn--secondary" id="req-all" hidden>Show all</button></div>
           <div class="table-wrap" id="req-wrap">
             <table class="st-table">

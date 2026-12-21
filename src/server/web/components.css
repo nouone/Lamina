@@ -46,7 +46,7 @@ a{color:var(--st-accent-text);text-decoration:none} a:hover{text-decoration:unde
 
 /* table */
 .st-table{width:100%;border-collapse:collapse;font-size:var(--st-fs-md);font-variant-numeric:tabular-nums}
-.st-table th{text-align:left;font-weight:500;font-size:var(--st-fs-xs);letter-spacing:.04em;text-transform:uppercase;color:var(--st-ink-muted);padding:10px 12px;border-bottom:1px solid var(--st-line)}
+.st-table th{text-align:left;font-weight:500;font-size:var(--st-fs-xs);color:var(--st-ink-muted);padding:10px 12px;border-bottom:1px solid var(--st-line)}
 .st-table td{padding:12px;border-bottom:1px solid var(--st-line-soft);color:var(--st-ink-soft)}
 .st-table tr:hover td{background:var(--st-surface-2)}
 .st-table .num{text-align:right}

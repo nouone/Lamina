@@ -8,7 +8,9 @@ main { flex: 1; min-height: 0; display: flex; }
 .view[hidden] { display: none; }
 .muted { color: var(--st-ink-muted); }
 .small { font-size: var(--st-fs-xs); }
-.card-title { font-weight: var(--st-fw-bold); font-size: var(--st-fs-base); color: var(--st-ink); }
+/* one heading for every card: 16px semibold, its icon 18px and muted beside it */
+.card-title { font-weight: var(--st-fw-semibold); font-size: var(--st-fs-base); color: var(--st-ink); }
+.card-title > .st-icon, .model-summary__identity > .st-icon { width: 18px; height: 18px; flex: none; color: var(--st-ink-muted); }
 .app-header {
   --glass-inset: var(--st-s-6);
   position: relative;
@@ -181,7 +183,7 @@ main { flex: 1; min-height: 0; display: flex; }
   background: color-mix(in srgb, var(--st-surface) 35%, transparent);
 }
 .model-summary__identity { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
-.model-summary__identity > .st-icon { width: 24px; height: 24px; flex: none; color: var(--st-ink-soft); }
+.model-summary__identity > .st-icon { margin-top: 4px; }
 #monitor-model-info { flex-basis: 100%; }
 #state-live { grid-column: 1 / -1; border-top: 1px solid var(--st-line); padding: 5px 16px 0; }   /* inset both ends from the divider */
 
@@ -214,12 +216,11 @@ main { flex: 1; min-height: 0; display: flex; }
 }
 .hardware { display: grid; gap: 6px; padding: 8px 12px 10px; }
 .hardware h2 { margin: 0; display: flex; align-items: center; gap: 10px; padding-inline: 5px; }
-.hardware h2 .st-icon { width: 23px; height: 23px; }
 /* system metrics sit in the title row right after the Hardware title: miniature of the model-summary
    statistics — muted 10px label over a semibold 12px value, thin dividers between, compact spacing */
 .hardware-metrics { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; font-weight: var(--st-fw-regular); }
 .hw-metric { display: flex; flex-direction: column; gap: 1px; padding-inline-start: 12px; border-inline-start: 1px solid var(--st-line); white-space: nowrap; }
-.hw-label { color: var(--st-ink-muted); font-size: 10px; line-height: 1.2; text-transform: uppercase; letter-spacing: .04em; }
+.hw-label { color: var(--st-ink-muted); font-size: var(--st-fs-xs); line-height: 1.2; }   /* a label as the tables' headings */
 .hardware-metrics b { font-size: 12px; line-height: 1.2; font-variant-numeric: tabular-nums; font-weight: var(--st-fw-semibold); }
 .hw-sep { color: var(--st-ink-muted); }
 .hardware-memory { display: inline-flex; align-items: center; gap: 8px; }
@@ -330,8 +331,8 @@ main { flex: 1; min-height: 0; display: flex; }
 .cache-hashes li.pill-hot code { color: var(--st-cache-gpu); }
 .cache-hashes [data-location="ram"] .st-icon:not(.cache-pill-badge) { color: var(--st-warn); }
 .cache-hashes [data-location="gpu"] .st-icon:not(.cache-pill-badge) { color: var(--st-cache-gpu); }
-.monitor-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .45rem; font-size: var(--st-fs-sm); }
-.monitor-heading .st-icon { flex: none; color: var(--st-ink-muted); }
+.monitor-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.monitor-heading .muted { font-size: var(--st-fs-sm); font-weight: var(--st-fw-regular); }
 .cache-metric { display: flex; align-items: center; gap: 10px; margin-top: var(--st-s-2); }
 .cache-metric .small { margin-top: .25rem; }
 .cache-gauge { position: relative; flex: 0 0 56px; width: 56px; height: 56px; display: grid; place-items: center; font-size: var(--st-fs-xs); font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -541,10 +542,9 @@ main { flex: 1; min-height: 0; display: flex; }
 [data-theme="dark"] .cache-group li[data-location="gpu"] code { color: var(--st-cache-gpu); }
 .cache-group li.pill-hot { background: rgba(139,124,246,.14); }
 .cache-group li:hover .cache-pill-evict, .cache-group .cache-pill-evict:focus-visible { opacity: 1; }
-/* the Monitor's figures in JetBrains Mono (bundled in fonts/, OFL): fixed-width digits that line up */
+/* the Monitor's figures in the text face, with digits of one width that line up */
 .req-total dd, #req-wrap td.num, #gpu-body td.num, .hw-metric b, .hardware-memory, .gpu-card__val, .gpu-card__nums,
-.cache-tier__used, #monitor-model-info b { font-family: var(--st-font-mono); font-variant-numeric: tabular-nums; }
-.req-total small { font-family: var(--st-font); }
+.cache-tier__used, #monitor-model-info b { font-variant-numeric: tabular-nums; }
 /* hardware figures: unit muted and smaller in the text face; Load reads left to right like its bar */
 .u { margin-left: .25em; font: var(--st-fw-regular, 400) .82em var(--st-font); color: var(--st-ink-muted); }
 .gpu-table th.gpu-load-cell, .gpu-table td.gpu-load-cell { text-align: left; }
@@ -599,7 +599,7 @@ main { flex: 1; min-height: 0; display: flex; }
 [data-theme="dark"] .req-total:nth-child(2) dd { color: var(--st-accent); }
 .req-total dd .req-unit { color: var(--st-ink-muted); }
 /* last used, at the row's end: muted and small; it gives way to Rename and Evict on hover or focus */
-.cache-age { flex: none; min-width: 2.4em; margin-inline-start: auto; text-align: right; font: 11px/1 var(--st-font-mono); color: var(--st-ink-muted); opacity: .8; }
+.cache-age { flex: none; min-width: 2.4em; margin-inline-start: auto; text-align: right; font: 11px/1 var(--st-font); font-variant-numeric: tabular-nums; color: var(--st-ink-muted); opacity: .8; }
 .cache-group li:is(:hover, :focus-within) .cache-age { display: none; }
 @media (hover: none) { .cache-group .cache-age { display: none; } }
 /* the VRAM tier holds one chat: its name wraps (up to two lines) instead of being cut off */
@@ -609,7 +609,7 @@ main { flex: 1; min-height: 0; display: flex; }
 #cache-group-gpu li { min-height: 46px; }
 /* an empty VRAM row: a grey dot where the live chat's violet one would be, "–" where its name would be */
 .cache-group li.cache-empty .cache-dot { background: var(--st-ink-muted); opacity: .5; }
-.cache-group li.cache-empty .cache-pill-title { color: var(--st-ink-muted); font-weight: 400; }
+.cache-group li.cache-empty .cache-pill-title { color: var(--st-ink-muted); font-weight: 400; font-size: var(--st-fs-sm); }
 .cache-group li.cache-empty:hover { background: transparent; }
 /* Evict armed: stays shown, in the danger color, until confirmed or 4 s pass */
 .cache-group li.is-armed .cache-pill-rename-btn { max-width: 24px; margin-inline-start: auto; border-width: 1px; opacity: 1; }

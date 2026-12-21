@@ -651,7 +651,7 @@ function renderMonitor(live, hw, st, eng, last, requests, totals, kept, now) {
       }
       if (omitted > 0) groups.Disk.push(`<li class="muted">${fmt(omitted)} more snapshots</li>`);
       // an empty tier: its icon greyed and "–", the UI's empty value (VRAM keeps its room, so nothing below moves)
-      const none = (what, tier) => `<li class="cache-empty" aria-label="${what}"><span class="cache-dots" aria-hidden="true">${TIER_ICON[tier]}</span><span class="cache-pill-title" aria-hidden="true">–</span></li>`;
+      const none = (what, tier) => `<li class="cache-empty" data-tier="${tier}"><span class="cache-pill-title">${what}</span></li>`;
       $("cache-group-gpu").innerHTML = groups.GPU.join("") || none("No chat loaded", "gpu");
       $("cache-group-ram").innerHTML = groups.RAM.join("") || none("No chats in RAM", "ram");
       $("cache-group-disk").innerHTML = groups.Disk.join("") || none("No chats on disk", "disk");
