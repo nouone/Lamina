@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check that no code reachable on an AVX2-only CPU can contain wider-ISA instructions (#795).
 
-Lamina compiles a few translation units for AVX-512 (expert.cpp, iq_avx512.cpp, tq_avx512.cpp) and some for AVX2 +
+Lamina compiles a few translation units for AVX-512 (expert.cpp, iq_avx512.cpp, tq_avx512.cpp, mxfp4_avx512.cpp) and some for AVX2 +
 AVX-VNNI (q2_avx2.cpp, iq_avx2.cpp, nvfp4_avx2.cpp, tq_avx2.cpp); the engine picks them at run time.  Two things go wrong when that is done carelessly,
 and both end in an illegal instruction on the CPU that lacks the feature:
 
@@ -32,14 +32,14 @@ import sys
 WIDE_PUBLIC = {
     "act_quant", "q2_0_gguf_rows_multi", "iq512_gu_rows", "iq512_rows", "iq256_gu_rows", "iq256_rows",
     "iq256_gu_rows_v", "iq256_rows_v", "iq4nl256_down_rows", "iq4nl256_down_rows_v", "q2_0_gguf_rows_multi_avx2",
-    "act_quant_avx2", "q8k_quant_avx2",
+    "act_quant_avx2", "q8k_quant_avx2", "mxfp4_rows512",
 }
 # Compiled above the baseline and reached only behind a CPU check.  STATIC INITIALISERS in any of these run on EVERY
 # CPU at program start (#2324: nvfp4_avx2.cpp / nvfp4_avx512.cpp built a table in a constructor, the compiler used
 # AVX/FMA for it, and a Westmere / Sandy Bridge Xeon died with an illegal instruction before main, with nothing in the
 # log).  The initialisers must not exist: constexpr tables, or function-local statics read behind the CPU check.
 WIDE_OBJECTS = ("expert.cpp", "iq_avx512.cpp", "iq_avx2.cpp", "q2_avx2.cpp", "nvfp4_avx2.cpp", "tq_avx512.cpp",
-                "tq_avx2.cpp")
+                "tq_avx2.cpp", "mxfp4_avx512.cpp")
 
 # An instruction is "wide" if it is EVEX encoded (first byte 0x62 in 64-bit mode), or one of these VEX / legacy
 # extensions that an AVX2 CPU may lack.  AVX-VNNI is VEX encoded (vpdpbusd, vpdpwssd ...).
