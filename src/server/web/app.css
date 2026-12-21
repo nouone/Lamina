@@ -188,7 +188,7 @@ main { flex: 1; min-height: 0; display: flex; }
 #state-live { grid-column: 1 / -1; border-top: 1px solid var(--st-line); padding: 5px 0 0; }   /* starts where the card's other content does */
 
 .model-summary__head { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; }
-#monitor-model { margin: 0; font-size: var(--st-fs-lg); font-weight: var(--st-fw-medium, 500); line-height: 1.18; color: #7146b2; overflow-wrap: anywhere; }
+#monitor-model { margin: 0; font-size: var(--st-fs-lg); font-weight: var(--st-fw-bold); line-height: 1.18; color: #7146b2; overflow-wrap: anywhere; }
 [data-theme="dark"] #monitor-model { color: var(--st-cache-gpu); }
 /* nothing loaded: the heading is the bare word "Model", in the muted ink (the violet belongs to a real model) */
 #monitor-model.is-generic { color: var(--st-ink-soft); }
