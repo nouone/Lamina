@@ -526,7 +526,7 @@ function renderMonitor(live, hw, st, eng, last, requests, totals, kept, now) {
   const c = live.cache || {};
   $("cache-card").hidden = !live.cache && !ctx;
   if (live.cache || ctx) {
-    const ram = c.parked_budget > 0, disk = c.disk_budget > 0;
+    const ram = c.parked_budget > 0, disk = c.disk_budget > 0 || c.spill_cap > 0;   // either disk tier
     const mode = ram && disk ? "Hybrid" : disk ? "NVMe-only" : ram ? "RAM only" : "Live only";
     $("cache-mode").textContent = `· ${mode}${ram && disk ? " mode" : ""}`;
     // while a request runs the engine's CACHE line (sent only between requests) lags: the live figures lead
