@@ -39,7 +39,8 @@ RULE = re.compile(r'\{"([a-z_]+)",\s*(?:true|false),')
 # encoder's keys main.cpp sets in its copy of the vision section from the server's media_path and
 # media_allow_private_urls (media_local_files: false where it listens beyond this computer without a media_path)
 NOT_SETTINGS = {"args", "mcpServers", "sampling.repeat_penalty", "sampling.repeat_last_n", "replicas",
-                "vision.media_path", "vision.media_allow_private_urls", "vision.media_local_files"}
+                "vision.media_path", "vision.media_allow_private_urls", "vision.media_local_files",
+                "models"}   # (a master config's list of profiles: src/server/model_router.cpp)
 # options taken and not read: a config or a command line of an earlier version may hold them
 NOT_READ = {"vision.model", "lib_dirs"}
 

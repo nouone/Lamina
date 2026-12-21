@@ -666,7 +666,7 @@ private:
     void flash();
     void inkling();
     void gemma4();
-    void nemochonk();
+    [[maybe_unused]] void nemochonk();
     /// A layer split's plan (Gemma 4's, NemoChonk's engines): its cards, their rooms, the layers' costs and the stages
     /// over them at the plan's cells: --max-context's, else `default_cells`, or with `longest` the longest context
     /// the split holds in steps of `grain` (the engine's plan)

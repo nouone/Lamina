@@ -1,4 +1,3 @@
-#include <immintrin.h>
 // src/nemochonk/nemo_engine.cpp - Forward pass, 3-way concurrent MoE (GPU0 + Peer GPU1 + CPU AVX2),
 // and 3-token MTP speculative decoding for NemoChonk Nano in Lamina.
 #include "nemo_engine.hpp"
@@ -30,6 +29,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace lamina::nemochonk {
 namespace {
@@ -73,14 +76,13 @@ bool mxfp4_rows(int w_type) {
 
 void cpu_dot_rows(int w_type, const uint8_t* w, size_t row_bytes, int n_in,
                   const void* const* acts, int nt, float* const* outs, int r0, int r1) {
+#if defined(__x86_64__) || defined(_M_X64)
     static const bool has_avx512 = lamina::kernels::cpu::cpu_avx512_ok();
     static const bool has_avx2 = lamina::kernels::cpu::cpu_avx2_ok();
-#if defined(__x86_64__) || defined(_M_X64)
     if (mxfp4_rows(w_type)) {
         lamina::kernels::cpu::mxfp4_rows512(w, row_bytes, n_in, acts, nt, outs, r0, r1);
         return;
     }
-#endif
     if (has_avx512 && lamina::kernels::cpu::iq512_supported(w_type)) {
         lamina::kernels::cpu::iq512_rows(w_type, w, row_bytes, n_in, acts, nt, outs, r0, r1);
         return;
@@ -89,6 +91,7 @@ void cpu_dot_rows(int w_type, const uint8_t* w, size_t row_bytes, int n_in,
         lamina::kernels::cpu::iq256_rows(w_type, w, row_bytes, n_in, acts, nt, outs, r0, r1);
         return;
     }
+#endif
     const auto* tr = ggml_get_type_traits_cpu((ggml_type) w_type);
     for (int t = 0; t < nt; ++t) {
         for (int r = r0; r < r1; ++r) {

@@ -482,17 +482,6 @@ __device__ __forceinline__ float dot_key(const BF* cache, int j, int lane, const
     return dot;
 }
 
-__device__ __forceinline__ float dot_key(const Fp8Row* cache, int j, int lane, const float (&q)[8]) {
-    float dot = 0.f;
-#pragma unroll
-    for (int g = 0; g < 2; ++g) {
-        const float4 k = unpack4(cache[j].k[g * 32 + lane]);
-        const float d = (q[4 * g] * k.x + q[4 * g + 1] * k.y) + (q[4 * g + 2] * k.z + q[4 * g + 3] * k.w);
-        dot = fmaf(d, cache[j].scales[g], dot);
-    }
-    return dot;
-}
-
 __device__ __forceinline__ float get_value(const BF* cache, int j, int i) {
     return __bfloat162float(cache[size_t(j) * row + dim + i]);
 }
@@ -570,17 +559,14 @@ __global__ void tile_kernel(const int* positions, const float* queries, const in
         }
 #pragma unroll
         for (int h = 0; h < Group; ++h) pieces[(head + h) * parts + part].numerator[tid] = sum[h];
-        return;
-    }
-
+    } else {
     float qv[Group][8];
 #pragma unroll
     for (int h = 0; h < Group; ++h) {
         const float* query = queries + (head + h) * dim;
 #pragma unroll
         for (int d = 0; d < 8; ++d) {
-            if constexpr (std::is_same_v<T, Fp8Row>) qv[h][d] = query[4 * lane + (d / 4) * 128 + d % 4];
-            else qv[h][d] = query[lane + 32 * d];
+            qv[h][d] = query[lane + 32 * d];
         }
     }
     for (int i = warp; i < n; i += 8) {
@@ -620,6 +606,7 @@ __global__ void tile_kernel(const int* positions, const float* queries, const in
 #pragma unroll
     for (int h = 0; h < Group; ++h)
         pieces[(head + h) * parts + part].numerator[tid] = sum[h];
+    }
 }
 
 template <class T>

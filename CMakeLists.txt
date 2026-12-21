@@ -1143,9 +1143,11 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(nemo_mxfp4_tc_parity PRIVATE lamina_kernels CUDA::cudart_static)
   add_test(NAME nemo_mxfp4_tc_parity COMMAND nemo_mxfp4_tc_parity)
   # MXFP4 expert rows on the CPU, several tokens at once, against ggml's one-token product
-  add_executable(mxfp4_rows_parity tests/kernels/cpu/mxfp4_rows_parity.cpp)
-  target_link_libraries(mxfp4_rows_parity PRIVATE lamina_kernels_cpu ggml-cpu ggml-base)
-  add_test(NAME mxfp4_rows_parity COMMAND mxfp4_rows_parity)
+  if(LAMINA_CPU_X86)
+    add_executable(mxfp4_rows_parity tests/kernels/cpu/mxfp4_rows_parity.cpp)
+    target_link_libraries(mxfp4_rows_parity PRIVATE lamina_kernels_cpu ggml-cpu ggml-base)
+    add_test(NAME mxfp4_rows_parity COMMAND mxfp4_rows_parity)
+  endif()
   # NVFP4 matrices against halves on the FP16 tensor cores (a prompt chunk's experts), against the host's sums.
   add_executable(nvfp4_gemm_parity tests/kernels/nvfp4_gemm_parity.cu)
   target_link_libraries(nvfp4_gemm_parity PRIVATE lamina_kernels CUDA::cudart_static)
@@ -1225,6 +1227,9 @@ if(LAMINA_ENABLE_CUDA)
                      SOURCES src/nemochonk/nemo_kernels.cu src/nemochonk/nemo_attn.cu src/nemochonk/nemo_load.cpp
                              src/nemochonk/nemo_engine.cpp src/nemochonk/nemo_serve.cpp
                      LIBS lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_engine)
+  if(MSVC)   # nemo_attn.cu includes cub, whose headers need cl's standard preprocessor
+    set_property(SOURCE src/nemochonk/nemo_attn.cu APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=/Zc:preprocessor")
+  endif()
 endif()
 
 if(LAMINA_BUILD_TESTS)

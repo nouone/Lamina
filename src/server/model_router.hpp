@@ -34,13 +34,13 @@ namespace lamina {
 /// one configured model ("models": [...] in the config): its id, and every name a request may ask for - the id,
 /// its "aliases", the keys of its "lora_models"
 struct ModelSpec {
-    std::string id;
-    std::vector<std::string> names;
+    std::string id{};
+    std::vector<std::string> names{};
     int64_t context = 0;   ///< its --max-context from the profile (0: not stated)
     int gpus = 0;          ///< the cards its profile names (0: not stated)
     bool vision = false;   ///< its profile has a "vision" section (an image encoder)
-    std::string name;      ///< the profile's "model_name": what the model list shows (empty: the id)
-    std::string file;      ///< its model file's base name ("Qwen4-35B-A3B-UD-Q4_K_M": the quant the list shows)
+    std::string name{};    ///< the profile's "model_name": what the model list shows (empty: the id)
+    std::string file{};    ///< its model file's base name ("Qwen4-35B-A3B-UD-Q4_K_M": the quant the list shows)
 };
 
 /// one entry of a master config's "models" (read_models): the model's name and the profile it runs

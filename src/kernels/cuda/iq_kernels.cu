@@ -2925,7 +2925,7 @@ nemo_tc_moe_up_iq3_xxs_kernel(const NemoTcMoETile* __restrict__ tiles, const int
                               const uint32_t* __restrict__ Xq, const float* __restrict__ Xd, int n_tok,
                               uint32_t* __restrict__ Hq, float* __restrict__ Hd, int total_rows) {
     constexpr int nsb = 768 / 256;
-    constexpr int nb = 768 / 32;
+    [[maybe_unused]] constexpr int nb = 768 / 32;   // (one GPU generation's loop)
     constexpr size_t w_row_bytes = nsb * sizeof(block_iq3_xxs);
 
     const NemoTcMoETile tile = tiles[blockIdx.y];
@@ -3177,7 +3177,7 @@ nemo_tc_moe_down_iq3_xxs_kernel(const NemoTcMoETile* __restrict__ tiles, const i
                                 const uint32_t* __restrict__ Hq, const float* __restrict__ Hd, int total_rows,
                                 float* __restrict__ dst) {
     constexpr int nsb = 4096 / 256;
-    constexpr int nb = 4096 / 32;
+    [[maybe_unused]] constexpr int nb = 4096 / 32;   // (one GPU generation's loop)
     constexpr size_t w_row_bytes = nsb * sizeof(block_iq3_xxs);
 
     const NemoTcMoETile tile = tiles[blockIdx.y];

@@ -155,8 +155,8 @@ int main() {
                                            R"("grep -n \"base\\s\\*=\" file"})"};
     const Got command = native_parse(bash, shell, "stop");
     CHECK(command.content.empty() && command.reasoning.empty() && command.calls.size() == 1);
-    if (!command.calls.empty())
-        CHECK(command.calls[0]["arguments"]["command"] == R"(grep -n "base\s\*=" file)");
+    const std::string grep = R"(grep -n "base\s\*=" file)";   // (MSVC warns of a raw string inside a macro: C4129)
+    if (!command.calls.empty()) CHECK(command.calls[0]["arguments"]["command"] == grep);
     CHECK(native_parse(bash, shell, "length").calls.empty());
     CHECK(native_parse(bash, nullptr, "stop").content.starts_with("[TOOL_CALLS]Bash[ARGS]"));
     CHECK(native_parse({"[TOOL_", "CALLS]", "Bash", "[ARGS]", "{}"}, shell, "stop").calls.empty());

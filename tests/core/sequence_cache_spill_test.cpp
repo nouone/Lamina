@@ -471,11 +471,11 @@ int main() {
     // duplicated ids.
     const std::string dup = test_dir("duplicates").string();
     const std::string chat_a(64, '1'), chat_b(64, '2');
-    const auto a = ids_a();
+    const auto ids_dup = ids_a();
     std::vector<int64_t> ids_c;
     for (int64_t i = 0; i < kCells; ++i) ids_c.push_back(300 + i % 11);
-    std::vector<int64_t> ids_e;
-    for (int64_t i = 0; i < kCells; ++i) ids_e.push_back(700 + i % 17);
+    std::vector<int64_t> ids_next;
+    for (int64_t i = 0; i < kCells; ++i) ids_next.push_back(700 + i % 17);
     {
         Fake c(kParkBudget2);   // the park holds two: a third conversation forces the oldest out to the tier
         ConversationDiskPolicy policy;
@@ -491,16 +491,16 @@ int main() {
         check(c.spill_open() == 0, "5: tier starts empty");
 
         // A: named alpha
-        check(c.begin(a, {}, 0, 0, nullptr, chat_a, "alpha") == 0, "5: A starts");
-        c.set(0, a.data(), kMid);
+        check(c.begin(ids_dup, {}, 0, 0, nullptr, chat_a, "alpha") == 0, "5: A starts");
+        c.set(0, ids_dup.data(), kMid);
         c.checkpoint(kMid);
-        c.set(kMid, a.data() + kMid, kCells - kMid);
+        c.set(kMid, ids_dup.data() + kMid, kCells - kMid);
         c.checkpoint(kCells);
         check(c.pool_consistent(), "5: pool consistent after A");
 
         // B: the duplicate - distinct id, identical prompt: it continues the live session's identical
         // sequence from its deepest reusable checkpoint (shared-prefix restore), then diverges its tail
-        check(c.begin(a, {}, 0, 0, nullptr, chat_b, "beta") == kMid,
+        check(c.begin(ids_dup, {}, 0, 0, nullptr, chat_b, "beta") == kMid,
               "5: the duplicate continues the identical prefix (shared-prefix restore)");
         const auto tail = ids_b();   // different tokens from kMid on
         c.set(kMid, tail.data(), kCells - kMid);
@@ -538,10 +538,10 @@ int main() {
         // E: a third conversation - the park is full: B (the LRU) leaves for the tier; E starts fresh.
         // E's own later vacate, and every eviction here, moves chains and queued snapshots through the
         // pool: the invariant to prove is the pool's, with names on some chats and none on others.
-        check(c.begin(ids_e, {}, 0, 0, nullptr, chat_a, "alpha") == 0, "5: E starts (B evicted to the tier)");
-        c.set(0, ids_e.data(), kMid);
+        check(c.begin(ids_next, {}, 0, 0, nullptr, chat_a, "alpha") == 0, "5: E starts (B evicted to the tier)");
+        c.set(0, ids_next.data(), kMid);
         c.checkpoint(kMid);
-        c.set(kMid, ids_e.data() + kMid, kCells - kMid);
+        c.set(kMid, ids_next.data() + kMid, kCells - kMid);
         c.checkpoint(kCells);
         bool landed = false;
         for (int t = 0; t < 200 && !landed; ++t) {
@@ -575,13 +575,13 @@ int main() {
               "5: H continues F's sequence (the park does not grow)");
         check(c.pool_consistent(), "5: pool consistent after the continuation");
         // E: still parked in RAM (it entered the park at F's begin): a continuation reports RAM
-        check(c.begin(ids_e, {}, 0, 0, nullptr, chat_a, "alpha") == kMid && c.restore_source() == 1,
+        check(c.begin(ids_next, {}, 0, 0, nullptr, chat_a, "alpha") == kMid && c.restore_source() == 1,
               "5: the parked E continues from RAM");
         check(c.pool_consistent(), "5: pool consistent after the RAM continuation");
         // B: the conversation the tier holds (evicted at E's begin, landed): its prompt is A's prefix
         // plus the divergent tail - the fetch picks it by token match, identity does not gate it, and
         // the pool stays intact through the restore
-        std::vector<int64_t> b_prompt = a;
+        std::vector<int64_t> b_prompt = ids_dup;
         for (int64_t i = kMid; i < kCells; ++i) b_prompt[(size_t) i] = ids_b()[(size_t) i];
         check(c.begin(b_prompt, {}, 0, 0, nullptr, chat_b, "beta") == kMid && c.restore_source() == 2,
               "5: the evicted B is restored from the tier");
@@ -695,7 +695,7 @@ int main() {
     // later switch restored the frozen depth.  Three fixes, one scenario: identity into persist_on_stop,
     // the same-chat supersession rule, and no manual deletion.
     const std::string frozen = test_dir("shutdown-identity").string();
-    std::vector<int64_t> a2;   // A's grown prompt (one more turn), needed by both the capture and the restart
+    std::vector<int64_t> a_grown;   // A's grown prompt (one more turn), needed by both the capture and the restart
     {
         Fake c(0);   // disk-first: park budget 0, every vacate is a refusal capture
         c.disk_policy = [] {
@@ -765,9 +765,9 @@ int main() {
         // request at kCells.  A re-sent prompt would cap at the mid checkpoint by the engine's "one token
         // always left to process" rule, so the grown request is what shows the depth.  Had the frozen head
         // stood (no recapture), the deepest checkpoint would be kMid and this resume would fall back to it
-        a2 = a;   // same conversation, one more turn: the prompt grows
-        for (int64_t i = kCells; i < kCells + 512; ++i) a2.push_back(100 + i % 7);
-        const int64_t deep = c.begin(a2, {}, 0, 0, nullptr, chat7, "frozen-chat");
+        a_grown = a;   // same conversation, one more turn: the prompt grows
+        for (int64_t i = kCells; i < kCells + 512; ++i) a_grown.push_back(100 + i % 7);
+        const int64_t deep = c.begin(a_grown, {}, 0, 0, nullptr, chat7, "frozen-chat");
         check(deep == kCells,
               "7: A's grown prompt continues at the recaptured depth (the conversation is live in its session)");
         // and the shutdown capture of the live session carries identity: after a restart the entry is named
@@ -790,7 +790,7 @@ int main() {
         const std::string labels = c2.spill_chat_labels();
         check(labels.find("frozen-chat") != std::string::npos,
               "7: the shutdown capture of a live session carries its chat identity across the restart");
-        const int64_t deep = c2.begin(a2, {}, 0, 0, nullptr, std::string(64, 'a'), "frozen-chat");
+        const int64_t deep = c2.begin(a_grown, {}, 0, 0, nullptr, std::string(64, 'a'), "frozen-chat");
         check(deep == kCells && c2.restore_source() == 2,
               "7: after the restart A still restores at the grown depth - automatic recovery, no deletion");
         check(c2.pool_consistent(), "7: pool consistent on the restarted cache");
