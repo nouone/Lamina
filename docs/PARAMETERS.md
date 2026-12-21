@@ -15,7 +15,7 @@ concise command reference, and return here for defaults and trade-offs.
   and times include a unit (`55us`, `1.5ms`, `1s`). Command-line paths start at the current folder; config paths
   start beside the config, or at its `cwd`.
 - **Model names:** Flash-Next means Qwen3.8-Flash-Next, Qwen3.6 means Qwen3.6-35B-A3B, Inkling 2 means Inkling 2
-  Mini, Gemma 4 its E2B, E4B, 12B, 26B-A4B and 31B, and Mistral 5 Nano means Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B). An option that names a model applies only to that model; unsupported options stop startup with an error.
+  Mini, Gemma 4 its E2B, E4B, 12B, 26B-A4B and 31B, and Mistral 5 Nano means Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B). An option that names a model applies only to that model; unsupported options stop startup with an error. This fork runs Mistral 5 Nano on an engine of its own: [NEMOCHONK.md](NEMOCHONK.md#options) lists the options it reads, and it ignores the others named for that model here.
 - **Measurements:** results come from the development PC and vary with hardware. Benchmark your own setup before
   keeping a tuning change: `lamina bench -m MODEL.gguf` before and after.
 
@@ -230,7 +230,7 @@ What `-m` sets for each model file beside the defaults below (the examples' conf
 | Hy4-flash (`hy4-flash-q4_k_m`) | `--max-context 524288`, `--kv q8_0`, `--drafts-per-step 4`, `--spec-min-p 0.3` |
 | Inkling 2 (`inkling2-mini-ud-iq4_xs`) | none; the server finds its drafter (`--drafter`) |
 | Gemma 4 (`gemma4-qat`) | none; the server finds its drafter (`--drafter`) |
-| Mistral 5 Nano (`nemochonk-mxfp4`) | `--draft-vocab 131072` (the file's MTP block drafts, else the server finds an MTP head beside the model: `--drafter`) |
+| Mistral 5 Nano (`nemochonk-nano-iq3_xxs`) | `--max-context 262144`, `--kv fp8`, `--drafts-per-step 1` |
 
 ### GPUs
 
@@ -264,14 +264,14 @@ A card's settings, each optional:
 | `--head-split F` | Flash-Next | `auto` | Share of the output head run on the first tier. `auto` balances memory bandwidth; 0 keeps the full head on the main GPU. |
 | `--pcie-frac F` | Flash-Next | `auto` | Share of uncached experts read by the main GPU over PCIe instead of computed on the CPU. `auto` uses link speed; slow links stay on the CPU. |
 | `--pcie-mode kernel\|dma\|direct` | Flash-Next | `kernel`; `direct` on a GPU that shares the system's memory | How that share reaches the main GPU: a copy kernel in the window's graph, the copy engine, or the expert kernels reading the mapped RAM. |
-| `--pool-workers N` | every model but Gemma 4 and Mistral 5 Nano (`--cpu-threads` too on Flash-Next) | 0: one per physical core, except Flash-Next's GPU-driving core | Threads that compute experts not on a GPU. More than the physical core count did not help. |
+| `--pool-workers N` | every model but Gemma 4 (`--cpu-threads` too on Flash-Next) | 0: one per physical core, except Flash-Next's GPU-driving core | Threads that compute experts not on a GPU. More than the physical core count did not help. |
 
 ### The context
 
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
 | `--max-context N\|auto` | every model (`--ctx` too on Qwen3.6 and Qwen3.8-27B) | engine-specific | Context length in tokens. `auto` chooses the trained limit or the longest that fits; an explicit value that cannot fit is refused. Requests longer than the configured context return an error. |
-| `--kv FORMAT` | every model but Gemma 4 and Mistral 5 Nano (FP16) | `fp16`; presets often choose smaller formats | K/V cache format. Flash-Next supports `fp16`, `int8`, `k8v4` and `q4_0`; other engines support `fp16` and `q8_0`. Smaller formats roughly halve VRAM at each step down, leaving room for more context or experts at some precision cost. |
+| `--kv FORMAT` | every model but Gemma 4 (FP16); Mistral 5 Nano `fp16` and `fp8` | `fp16`; presets often choose smaller formats | K/V cache format. Flash-Next supports `fp16`, `int8`, `k8v4` and `q4_0`; other engines support `fp16` and `q8_0`. Smaller formats roughly halve VRAM at each step down, leaving room for more context or experts at some precision cost. |
 | `--kv-grow` | Flash-Next, Hy4-flash, Inkling 2 | on | Allocate K/V only as conversations grow. `--no-kv-grow` reserves the entire context at startup, leaving less VRAM for experts. |
 | `--rope-scaling none\|linear\|yarn` | Flash-Next | `none` | Rotary scaling beyond the trained context, matching llama.cpp. It is fixed for the run and changes output at every length. |
 | `--rope-scale F` | Flash-Next | | The context's extension factor (2: 524,288 tokens). |

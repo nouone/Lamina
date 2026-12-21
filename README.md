@@ -1,7 +1,7 @@
 # Lamina
 
-> **This fork** (nouone/Lamina) adds a persistent conversation cache, cache-preserving reasoning-effort switching,
-> a GGUF audit tool and Qwen4-35B-A3B MTP notes on top of upstream Lamina's `main`: see [FORK.md](FORK.md).
+> This is nouone's fork of [eddoursul/Lamina](https://github.com/eddoursul/Lamina):
+> [what it adds](#what-this-fork-adds).
 
 Lamina is an inference engine, meticulously optimized to run on several consumer cards, 5070 Ti + two 3090s in my case. Single card setups benefit from some optimizations as well.
 
@@ -18,6 +18,28 @@ Supported models:
 Speeds against llama.cpp and Strata on one PC are in [docs/COMPARISON.md](docs/COMPARISON.md).
 
 Support for other quants may be added upon request.
+
+## What this fork adds
+
+Everything upstream had on 2026-12-21, and:
+
+- **Mistral 5 Nano (NemoChonk) on GPUs that do not hold it.** The experts used most sit on one or two GPUs and the CPU
+  computes the others, with drafts from the model file's MTP block. On an RTX 3090 and an RTX 5070 Ti the MXFP4 file
+  generates about 125 tokens per second with 262,144 tokens of context. The engine is Khoa1661-TDK's, with parts of
+  Alesha's Strata and this fork's own kernels: [docs/NEMOCHONK.md](docs/NEMOCHONK.md).
+- **Learned expert placement.** The server counts which experts your chats use and puts those on the GPUs at the next
+  start. On the same PC generation went from 123 to 128 tokens per second:
+  [docs/NEMOCHONK.md](docs/NEMOCHONK.md#learned-placement).
+- **Several models from one server**, one loaded at a time, picked by a request's `model` or in the web app:
+  [docs/USING.md](docs/USING.md#several-models).
+- **Conversations that survive a restart**, with titles, and controls in the Monitor to rename and delete them:
+  [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md).
+- **Changing the thinking level keeps the cached conversation**:
+  [below](#cache-preserving-reasoning-effort-switching).
+- **`tools/gguf_audit.py`** checks a re-uploaded model file against its source:
+  [docs/SETUP.md](docs/SETUP.md#checking-a-re-uploaded-model-file).
+
+[FORK.md](FORK.md) has the details and what differs from upstream.
 
 ## Requirements
 
@@ -46,7 +68,7 @@ Load with `--drafter <file>` or the configuration line:
 
 For Flash-Next, `--drafter` also takes unsloth's [MTP heads](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/MTP) (`mtp-Qwen3.8-Flash-Next-*.gguf`), and the server uses one beside the model when Lamina's layer is not found. Lamina's layer is faster and takes less VRAM.
 
-Mistral 5 Nano drafts with its MTP block: lmstudio-community's MXFP4_MOE holds it; with unsloth's or ggml-org's files, put the repository's `mtp-*.gguf` beside the model (or name it with `--drafter`).
+Mistral 5 Nano drafts with its MTP block: lmstudio-community's MXFP4_MOE holds it; with unsloth's or ggml-org's files, put the repository's `mtp-*.gguf` beside the model (or name it with `--drafter`). (This fork's engine drafts with the model file's own block alone: [docs/NEMOCHONK.md](docs/NEMOCHONK.md).)
 
 ### Video pi extension
 
@@ -98,6 +120,7 @@ keeps the placement the model file has, for native-template compatibility.
 
 - [docs/SETUP.md](docs/SETUP.md): the build, a model file, the release binaries, the configs, choosing the GPUs,
   Qwen3.6 and Qwen3.8-27B, Inkling 2 Mini, Gemma 4, Mistral 5 Nano.
+- [docs/NEMOCHONK.md](docs/NEMOCHONK.md): Mistral 5 Nano on this fork's engine: setup, options, learned placement, speeds.
 - [docs/USING.md](docs/USING.md): the server, its API and web app, clients, pictures, image generation, MCP tools.
 - [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md): conversations that survive a restart, their ids, titles
   and deletion.
@@ -128,6 +151,8 @@ builds on:
 - [llama.cpp](https://github.com/ggml-org/llama.cpp) and [ggml](https://github.com/ggml-org/ggml) (MIT): the CPU and
   CUDA kernels it shares, the prompt path's matrix products, the image encoder's tensor library and the arithmetic it
   follows (llama.cpp's multimodal library), the GGUF tools. The build downloads ggml at a pinned commit.
+- This fork's Mistral 5 Nano engine: written by [Khoa1661-TDK](https://github.com/eddoursul/Lamina/pull/57), with the
+  dense path of [Alesha's Strata](https://github.com/alesha-pro/Strata) (MIT).
 - The models: [Qwen](https://huggingface.co/Qwen)'s, under their licenses, in the quantizations of
   [ISTA-DASLab](https://huggingface.co/ISTA-DASLab) and [unsloth](https://huggingface.co/unsloth).
 - The draft layer, [eddoursul/Lamina-Qwen3.8-Flash-Next-MTP](https://huggingface.co/eddoursul/Lamina-Qwen3.8-Flash-Next-MTP):

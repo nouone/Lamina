@@ -4,7 +4,7 @@ The server, `lamina`, runs the engine in its own process and serves the OpenAI, 
 app. It starts with a model file, `lamina serve -m MODEL.gguf`, or a config, `lamina serve --config FILE`
 ([SETUP.md](SETUP.md#a-model-file)), and listens on this PC only, on the config's port (the presets': 8081 for
 ISTA-DASLab's Flash-Next files, 8082 for the family's others, 8083 for Qwen3.6-35B-A3B, 8084 for Qwen3.8-27B, 8085 for
-Qwen4-35B-A3B, 8086 for Hy4-flash, 8087 for Inkling 2 Mini, 8088 for Gemma 4, 8089 for Mistral 5 Nano). Ctrl+C in its window stops it; the engine saves what it
+Qwen4-35B-A3B, 8086 for Hy4-flash, 8087 for Inkling 2 Mini, 8088 for Gemma 4, 8080 for Mistral 5 Nano). Ctrl+C in its window stops it; the engine saves what it
 learned about the experts first. Every option, the server's and the engine's: [PARAMETERS.md](PARAMETERS.md).
 
 ## The web app
@@ -106,7 +106,7 @@ request:
 
 Without a setting the model uses its own default, high. A level the model's template lacks is the nearest one above it
 that it has (Qwen4-35B-A3B's levels are low, high and xhigh: medium is its high; Qwen3.8-Flash-Next reads high and xhigh
-alike). The levels are instructions the model was trained with, not a token limit; `"reasoning_budget_tokens": N` in a
+alike; Mistral 5 Nano has low, high and max, and turning its thinking off gives low). The levels are instructions the model was trained with, not a token limit; `"reasoning_budget_tokens": N` in a
 request caps the thinking, the server then ending it with a short wrap-up. By default the thinking also leaves the
 answer room within `max_tokens`. The server-wide defaults and switches (`--reasoning-effort`,
 `--reasoning-budget-tokens`, `--answer-room`, `--effort-position`, `--anthropic-thinking`):
@@ -454,6 +454,37 @@ running server at once; `effort_position`, `lazy_load`, `open_browser` and the r
 gives (the earlier file kept as `<config>.bak`, its other keys as they were); in a config that names a model and has
 no `"args"`, a value equal to the preset's takes the key out of the file. Without a config file (`-m` alone) the
 card's changes last until the server stops.
+
+## Several models
+
+A config with a `"models"` list serves several models from one port, one loaded at a time:
+
+```json
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "models": [
+    {"config": "nemochonk-mxfp4.json"},
+    {"config": "qwen4.json", "name": "qwen4", "aliases": ["coder"]},
+    "flash-next.json"
+  ]
+}
+```
+
+Start it with `lamina serve --config FILE`. Each entry is a config file's path, or an object with `"config"` and, where
+wanted, `"name"` and `"aliases"`. A config written in the entry itself needs a `"name"`.
+
+- **Choosing.** The first model is loaded at the start. A request's `"model"` picks another by its name, its config's
+  `model_name` or an alias, and the web app shows a model picker. The picker shows only with a `"models"` list.
+- **Swapping.** The loaded model finishes its requests and is unloaded, then the next one loads; requests for it wait. A
+  model that does not load answers 503 with the reason. A name the server does not know gets an answer that lists the
+  ones it has, and the loaded model stays.
+- **Settings.** Each config keeps its own engine options, sampling and files. `host`, `port`, `allowed_hosts`, the API key
+  and the queue's limits are the list's; other server keys in it apply where a model's config does not set them. The list
+  takes no `"model"` or `"args"` of its own, and a model's config no `"models"`.
+- **Endpoints.** `GET /v1/models` lists every model with its state (loaded, loading, unloaded, failed). There is no load
+  or unload endpoint: naming a model loads it.
+- Every config's engine options are checked at the start, before a model loads.
 
 ## One-pass choices
 

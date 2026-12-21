@@ -679,6 +679,9 @@ requests (unsloth's QAT file 3.45 / 3.08 / 3.74), 216 / 192 / 220 tok/s.
 
 ## Mistral 5 Nano
 
+> These are upstream's measurements of upstream's engine on three cards that hold the whole model. This fork runs the
+> model on another engine: [NEMOCHONK.md](NEMOCHONK.md#measured).
+
 The engine's nemochonk path (`src/nemochonk`) on lmstudio-community's MXFP4_MOE of Mistral 5 Nano Preview
 (NemoChonk-Nano-95B-A7B: 40 layers, 8 of them multi-query attention with an indexer, the others gated DeltaProduct;
 512 experts a layer, 10 used; MXFP4 experts, the rest Q8_0; 46 GiB), its layers over the three cards in both engines

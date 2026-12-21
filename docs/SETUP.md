@@ -94,7 +94,7 @@ The server builds a config for the file and says in its window what it took:
   Qwen3.8-Flash-Next files take `iq3_s`, the family's other files (unsloth's quants, Agention's Gyro-L) `ud-q4_k_xl`,
   Qwen4-35B-A3B's `qwen4-35b-a3b-ud-q4_k_xl`, Qwen3.6-35B-A3B's `qwen36-ud-q4_k_xl`, Qwen3.8-27B's
   `qwen38-27b-ud-q6_k_m`, Hy4-flash's `hy4-flash-q4_k_m`, Inkling 2 Mini's `inkling2-mini-ud-iq4_xs`, Gemma 4's
-  `gemma4-qat`, Mistral 5 Nano's `nemochonk-mxfp4`. Its engine options, sampling and port (8081 to 8089) are the config's; the model's name in the API is the file's, without the
+  `gemma4-qat`, Mistral 5 Nano's `nemochonk-nano-iq3_xxs`. Its engine options, sampling and port (8080 to 8088) are the config's; the model's name in the API is the file's, without the
   shard number.
 - **The GPUs** ([below](#the-gpus)): the model on the card of the RTX 30 series or newer with the most VRAM that
   drives no display (the lower number on a tie), every other card an expert tier, as the preset's `"gpu"` (that card,
@@ -301,8 +301,8 @@ to +0.9% on thinking and edits. Remove both keys to start from the shipped profi
 
 Mistral 5 Nano takes the same two keys, for a file whose experts do not all fit on the GPUs. Its placement is fixed while
 it runs. The file keeps how often each expert was picked, prompts and answers apart, and no text; it belongs to one model
-file, and another model's is neither used nor overwritten. With no file yet, the start is the usual one. The parts are in
-`include/lamina/core/expert_placement.hpp`, for other engines to use.
+file, and another model's is neither used nor overwritten. With no file yet, the start is the usual one
+([NEMOCHONK.md](NEMOCHONK.md#learned-placement)).
 
 ## The GPUs
 
@@ -655,6 +655,9 @@ lends the encoder no VRAM: the encoder keeps its own (~1.1 GiB), which on the ma
 less context (`--vision-cuda-device` puts it on another card). Videos are not read.
 
 ## Mistral 5 Nano
+
+> **This fork runs this model on another engine: [NEMOCHONK.md](NEMOCHONK.md).** The section below is upstream's and
+> describes upstream's engine, which this fork does not build. Its chat form is the same in both.
 
 The engine runs Mistral 5 Nano Preview (GGUF architecture `nemochonk`: NemoChonk-Nano-95B-A7B, 40 layers, 8 of them
 multi-query attention whose queries an indexer keeps to 2,048 cells, the others gated DeltaProduct; 512 experts a layer,

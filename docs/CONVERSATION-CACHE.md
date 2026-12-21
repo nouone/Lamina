@@ -13,7 +13,7 @@ stable identity per conversation, titles, and the Monitor's controls to see, ren
   resumes in seconds after the server restarts.
 - **Each conversation has an identity.** A client sends its own conversation id, and requests with the same id
   continue the same conversation. Without one, the server derives an id from the conversation's opening.
-- **Titles.** After a conversation's first reply it gets a short title, shown in the Monitor and in the shutdown report.
+- **Titles.** At its first request a conversation gets a short title, shown in the Monitor and in the shutdown report.
 - **The Monitor shows where each conversation lives:** in VRAM (the active one), in RAM, or on disk, with its title,
   and can rename it or delete it from RAM and disk for good.
 
@@ -75,8 +75,9 @@ Internal requests (a title's generation) read the cache and write nothing to it.
 
 ## Titles
 
-After a conversation's first successful reply, Lamina names it. On the Qwen3.6 and Qwen3.8-27B engine the loaded model
-writes the title in a short side generation of at most 512 cells, which touches neither the conversation cache nor the
+Lamina names a conversation at its first request, from its opening and before the reply starts. This needs no disk
+folder: with conversations in RAM alone they are titled and can be renamed too, and only deleting one needs the disk
+tier. On the Qwen3.6 and Qwen3.8-27B engine the loaded model writes the title in a short side generation of at most 512 cells, which touches neither the conversation cache nor the
 API; elsewhere, and when that generation cannot run (batch slots, a live image context, no room for its state, an
 unusable answer), the title is a preview of the opening. A name set by hand always wins, and a failed attempt is not
 retried.

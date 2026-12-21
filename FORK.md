@@ -1,19 +1,21 @@
 # This fork
 
 A fork of [eddoursul/Lamina](https://github.com/eddoursul/Lamina), kept in step with its `main`: the fork's work
-started on v0.5 (`d93e756e`), and upstream's `main` was last merged in on 2026-12-09 (`56aa963c`). Everything Lamina's
-own docs say holds here; this page lists what the fork adds, one commit each, so each can be read, tried or taken on its
-own.
+started on v0.5 (`d93e756e`), and upstream's `main` was last merged in on 2026-12-21 (`f1d00956`). What Lamina's own docs
+say holds here, but for Mistral 5 Nano, which this fork runs on another engine ([NEMOCHONK.md](docs/NEMOCHONK.md)). This
+page lists what the fork adds.
 
-| Commit | What it adds | Docs |
+| Addition | What it does | Docs |
 | --- | --- | --- |
 | effort_position end | Changing only the reasoning effort keeps the cached conversation: the effort instruction moves to a trailing turn before the answer, for Qwen-form templates (Flash-Next's fixed template, Qwen4) and Inkling 2's native one. | [README](README.md#cache-preserving-reasoning-effort-switching), [PARAMETERS.md](docs/PARAMETERS.md) |
 | Conversation cache | Conversations that survive a restart, a conversation id per client conversation, titles, and the Monitor's card to see, rename and delete them; the Monitor's glass header restored. | [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md) |
+| Mistral 5 Nano (NemoChonk) | An engine that keeps the experts used most on one or two GPUs and computes the others on the CPU, with drafts from the file's MTP block. Written by Khoa1661-TDK, with Alesha's dense path. | [docs/NEMOCHONK.md](docs/NEMOCHONK.md) |
+| Learned expert placement | The engine counts which experts this PC's chats use and fills the GPUs by it at the next start. Mistral 5 Nano uses it. | [docs/NEMOCHONK.md](docs/NEMOCHONK.md#learned-placement) |
+| Several models | One server lists several models and loads one at a time, by a request's `model` or the web app's picker. | [docs/USING.md](docs/USING.md#several-models) |
 | Tools | `tools/gguf_audit.py`, which checks a re-uploaded GGUF against its source, and a fix to `tools/ab_engine.py`. | [SETUP.md](docs/SETUP.md#checking-a-re-uploaded-model-file) |
 
-Each commit builds on the one before; the effort commit stands on v0.5 alone. The merge of upstream's `main` that
-follows them carries the conversation cache onto upstream's reworked prompt cache (start functions, pinned-aware
-buffers, a disk tier written ahead); its commit message lists what moved where.
+The effort change stands on v0.5 alone. The merge of upstream's `main` of 2026-12-09 carries the conversation cache onto
+upstream's reworked prompt cache (start functions, pinned-aware buffers, a disk tier written ahead); its commit message lists what moved where.
 
 ## Qwen4-35B-A3B: the December 7 MTP update
 
