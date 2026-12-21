@@ -49,6 +49,17 @@ void nemo_repack_iq3_experts_inplace(uint8_t* base, int n_experts, size_t down_o
 // Coalesced SOA GEMV fallback for n != 2 decode rows (IQ3_XXS / IQ2_S / IQ3_S / Q8_0).
 void nemo_iq_mmvq_soa(int type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
                       int ncols, void* stream);
+
+// Several SOA projections of the same Q8_1 input, with separate token-major outputs.
+inline constexpr int kNemoSoaJobs = 6;
+struct NemoSoaJob {
+    const void* weights;
+    float* out;
+    int type;
+    int outputs;
+};
+void nemo_iq_mmvq_soa_jobs(const NemoSoaJob* jobs, int count, const void* x_q8_1, int width,
+                           int rows, void* stream);
 // Single-CTA greedy argmax with top-2 logit margin (max1 - max2) for adaptive MTP draft gating.
 void nemo_argmax_margin(const float* logits, int n_vocab, int32_t* out_idx, float* out_margin, void* stream);
 
@@ -67,5 +78,14 @@ void nemo_tc_moe_up_iq3_xxs(const NemoTcMoETile* tiles, int ntiles, const int32_
 void nemo_tc_moe_down_iq3_xxs(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids,
                               const void* hid_packed, int total_rows, float* dst, void* stream,
                               bool soa = false);
+
+// MXFP4 experts on the same tiles: the weight rows are GGUF block_mxfp4 and are
+// read in place (no repack).  The up projection fuses clamped_relu2 and packs
+// its hidden rows as Q8_1 tensor-core activations, matching the IQ3_XXS pair.
+void nemo_tc_moe_up_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* tok_ids,
+                          const void* lat_packed, int n_tok, void* hid_packed, int total_rows,
+                          void* stream);
+void nemo_tc_moe_down_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids,
+                            const void* hid_packed, int total_rows, float* dst, void* stream);
 
 }   // namespace lamina::kernels

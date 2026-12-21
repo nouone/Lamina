@@ -16,6 +16,7 @@
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/nemo_prompt.hpp"
+#include "lamina/kernels/nemo_q8_rows.hpp"
 #include "lamina/kernels/per_device.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_1_il16.hpp"
@@ -221,6 +222,48 @@ __global__ void __launch_bounds__(128) mmvq_multi_kernel(const uint8_t* __restri
     const PlainQ81Cols<NC> xc{x, n_in / 32};
     float acc[NC];
     multi_dot<Cols, NC>(wr, xc, nb, lane, acc);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float s = warp_sum(acc[c]);
+        if (lane == 0) y[(size_t) c * n_out + row] = s;
+    }
+}
+
+// MXFP4 has no Cols specialization, so a multi-column batch called row_dot
+// once per column and read every weight row again for each one.  This walks
+// the row once and pairs the codes with every column.  The loop order, block
+// stride and accumulation expression are row_dot<MXFP4> + vec_dot_mxfp4_q8_1's,
+// so a column's value matches the single-column kernel's.
+template <int NC>
+__global__ void __launch_bounds__(128) mmvq_mxfp4_multi_kernel(const uint8_t* __restrict__ w, size_t row_bytes,
+                                                              const block_q8_1* __restrict__ x, float* __restrict__ y,
+                                                              int n_in, int n_out) {
+    const int row = blockIdx.x * 4 + threadIdx.y;
+    if (row >= n_out) return;
+    const int lane = threadIdx.x;
+    const int nb = n_in / 32;
+    const uint8_t* wr = w + (size_t) row * row_bytes;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    for (int k = lane; k < nb * 2; k += 32) {
+        const int blk = k >> 1, iqs = 2 * (k & 1);
+        const block_mxfp4* bq4 = (const block_mxfp4*) wr + blk;
+        const int2 v0 = get_int_from_table_16(get_int_b1(bq4->qs, iqs + 0), kvalues_mxfp4);
+        const int2 v1 = get_int_from_table_16(get_int_b1(bq4->qs, iqs + 1), kvalues_mxfp4);
+        const float dw = e8m0_half(bq4->e);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const block_q8_1* xq = x + (size_t) c * nb + blk;
+            const int* q8 = (const int*) xq->qs + iqs;
+            int sumi = LAMINA_DP4A(v0.x, q8[0], 0);
+            sumi = LAMINA_DP4A(v0.y, q8[4], sumi);
+            sumi = LAMINA_DP4A(v1.x, q8[1], sumi);
+            sumi = LAMINA_DP4A(v1.y, q8[5], sumi);
+            const float d = dw * __low2float(xq->ds);
+            acc[c] += d * (float) sumi;
+        }
+    }
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         const float s = warp_sum(acc[c]);
@@ -1466,6 +1509,16 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
             check("iq_mmvq");
             return;
         }
+        if (t == GgmlType::MXFP4) {
+            switch (ncols) {
+                case 2: mmvq_mxfp4_multi_kernel<2><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out); break;
+                case 3: mmvq_mxfp4_multi_kernel<3><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out); break;
+                case 4: mmvq_mxfp4_multi_kernel<4><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out); break;
+                case 8: mmvq_mxfp4_multi_kernel<8><<<grid, block, 0, s>>>(W, rb, X, y, n_in, n_out); break;
+            }
+            check("iq_mmvq");
+            return;
+        }
     }
     switch (t) {
         // clang-format off
@@ -2490,7 +2543,8 @@ nemo_tc_dense_128x64_kernel(const uint8_t* __restrict__ W, size_t w_row_bytes,
     }
 }
 
-template <int TYPE>
+// RowMajor: Q8_0 weights in nemo_q8_rows.hpp's layout instead of Q80Tile32.
+template <int TYPE, bool RowMajor = false>
 __global__ void __launch_bounds__(256)
 nemo_tc_dense_128x64_soa_kernel(const void* __restrict__ W_void, int n_blk,
                                 const uint32_t* __restrict__ Xq, const float* __restrict__ Xd,
@@ -2498,6 +2552,7 @@ nemo_tc_dense_128x64_soa_kernel(const void* __restrict__ W_void, int n_blk,
     constexpr bool IsIq2s = (TYPE == GgmlType::IQ2_S);
     constexpr bool IsIq3s = (TYPE == GgmlType::IQ3_S);
     constexpr bool IsQ80 = (TYPE == GgmlType::Q8_0);
+    static_assert(IsQ80 || !RowMajor);
     const int tm0 = blockIdx.x * 4;
     const int bm = tm0 * 32;
     const int bn = blockIdx.y * 64;
@@ -2626,6 +2681,18 @@ nemo_tc_dense_128x64_soa_kernel(const void* __restrict__ W_void, int n_blk,
                 if (a_ah == 0) {
                     const int sc = 1 + 2 * ((tp->scales[sub >> 1][lane] >> ((sub & 1) * 4)) & 0x0F);
                     sAd[stage][a_row] = dw_reg * float(sc);
+                }
+            } else if constexpr (RowMajor) {
+                const size_t at = size_t(gr) * n_blk + kbx;
+                const uint4 q = static_cast<const uint4*>(W_void)[at * 2 + a_ah];
+                sA[stage][a_row][a_ah * 4 + 0] = q.x;
+                sA[stage][a_row][a_ah * 4 + 1] = q.y;
+                sA[stage][a_row][a_ah * 4 + 2] = q.z;
+                sA[stage][a_row][a_ah * 4 + 3] = q.w;
+                if (a_ah == 0) {
+                    const auto* d = reinterpret_cast<const __half*>(static_cast<const uint8_t*>(W_void) +
+                                                                    size_t(M) * n_blk * 32);
+                    sAd[stage][a_row] = __half2float(d[at]);
                 }
             } else if constexpr (IsQ80) {
                 const Q80Tile32* tp = static_cast<const Q80Tile32*>(W_void) + size_t(tm0 + a_tile) * n_blk + kbx;
@@ -2882,6 +2949,17 @@ void nemo_tc_dense(int type, const void* weights, const void* packed, float* y, 
             refuse("nemo_tc_dense: unsupported type %d", type);
     }
     check("nemo_tc_dense");
+}
+
+void nemo_q8_rows_tc(const void* weights, const void* packed, float* y, int n_in, int n_out, int rows, void* stream) {
+    if (n_in <= 0 || n_in % 32 != 0 || n_out <= 0 || rows <= 0) refuse("nemo_q8_rows_tc: invalid dimensions");
+    const int nb = n_in / 32;
+    const auto* qs = static_cast<const uint32_t*>(packed);
+    const auto* ds = reinterpret_cast<const float*>(qs + size_t(nb) * rows * 8);
+    const dim3 grid((n_out + 127) / 128, (rows + 63) / 64);
+    nemo_tc_dense_128x64_soa_kernel<GgmlType::Q8_0, true><<<grid, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        weights, nb, qs, ds, y, n_out, rows);
+    check("nemo_q8_rows_tc");
 }
 
 namespace {
@@ -3695,6 +3773,325 @@ void nemo_tc_moe_down_iq3_xxs(const NemoTcMoETile* tiles, int ntiles, const int3
     check("nemo_tc_moe_down_iq3_xxs");
 }
 
+// ---- MXFP4 tensor-core path (other than the iq_dot-based mmvq / iq_mmvq) ----
+// MXFP4 blocks hold 32 E2M1 codes as signed int8 values in kvalues_mxfp4 (the
+// codebook doubles every value), with one E8M0 exponent per 32 values.  The
+// int8 codes are therefore already an int8 matrix: the same m16n8k32 s8 MMA the
+// IQ paths use computes the exact integer dot, and the weight block's E8M0
+// scale (already halved, matching kvalues_mxfp4's doubling) is applied in FP32
+// afterwards.  Nothing is repacked at load: the kernels read GGUF block_mxfp4.
+namespace {
+
+// The 16 signed int8 codes of one half of MXFP4 block `kn` in a weight row, and
+// the block's FP32 scale (e8m0_half is already ggml's e8m0 * 0.5, which reverses
+// kvalues_mxfp4's doubling).  ah = 0 is elements 0..15 (the low nibbles of qs),
+// ah = 1 elements 16..31 (the high nibbles): the two halves of the block that
+// the m16n8k32 MMA step consumes as one k32 operand.
+__device__ __forceinline__ void mxfp4_half(const uint8_t* __restrict__ row, int kn, int ah,
+                                          uint32_t (&w)[4], float& d) {
+    const block_mxfp4* b = reinterpret_cast<const block_mxfp4*>(row) + kn;
+    int8_t v[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) v[i] = kvalues_mxfp4[ah ? (b->qs[i] >> 4) : (b->qs[i] & 0x0f)];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        // Cast through uint8_t: int8_t promotes with sign extension and would
+        // smear 0xff across the word for every negative code.
+        w[j] = uint32_t(uint8_t(v[4 * j + 0])) | (uint32_t(uint8_t(v[4 * j + 1])) << 8) |
+               (uint32_t(uint8_t(v[4 * j + 2])) << 16) | (uint32_t(uint8_t(v[4 * j + 3])) << 24);
+    }
+    d = e8m0_half(b->e);
+}
+
+union Mxfp4Smem {
+    struct {
+        uint32_t sA[2][128][9];
+        uint32_t sB[2][32][9];
+        float sAd[2][128];
+        float sBd[2][32];
+    } mma;
+    struct {
+        float out[16][128];
+        block_q8_1 tmp[8];
+    } epi;
+};
+
+// 768 -> 4096 with fused clamped_relu2 and Q8_1 tensor-core packing.  One CTA
+// covers 128 of the 4096 hidden rows; blockIdx.y selects the expert tile.
+__global__ void __launch_bounds__(256)
+nemo_tc_moe_up_mxfp4_kernel(const NemoTcMoETile* __restrict__ tiles, const int32_t* __restrict__ tok_ids,
+                            const uint32_t* __restrict__ Xq, const float* __restrict__ Xd, int n_tok,
+                            uint32_t* __restrict__ Hq, float* __restrict__ Hd, int total_rows) {
+    constexpr int nb = 768 / 32;
+    constexpr size_t w_row_bytes = nb * sizeof(block_mxfp4);
+
+    const NemoTcMoETile tile = tiles[blockIdx.y];
+    const int bm = blockIdx.x * 128;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wy = (warp >> 1) * 32;
+    const int wx = (warp & 1) * 16;
+
+    __shared__ Mxfp4Smem smem;
+    __shared__ int32_t s_tok[32];
+    if (tid < 32) s_tok[tid] = (tid < tile.count) ? tok_ids[tile.row_off + tid] : -1;
+    __syncthreads();
+
+    float acc[2][2][4] = {};
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int b_row = tid >> 3;
+    const int b_w = tid & 7;
+    const int ar = tid >> 1;
+    const int ah = tid & 1;
+
+    auto load_stage = [&](int stage, int kb) {
+        const int gc = s_tok[b_row];
+        if (gc >= 0) {
+            smem.mma.sB[stage][b_row][b_w] = Xq[(size_t(kb) * n_tok + gc) * 8 + b_w];
+            if (b_w == 0) smem.mma.sBd[stage][b_row] = Xd[size_t(kb) * n_tok + gc];
+        } else {
+            smem.mma.sB[stage][b_row][b_w] = 0u;
+            if (b_w == 0) smem.mma.sBd[stage][b_row] = 0.0f;
+        }
+        uint32_t w[4];
+        float d;
+        mxfp4_half(tile.w + size_t(bm + ar) * w_row_bytes, kb, ah, w, d);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) smem.mma.sA[stage][ar][ah * 4 + i] = w[i];
+        if (ah == 0) smem.mma.sAd[stage][ar] = d;
+    };
+
+    load_stage(0, 0);
+    __syncthreads();
+
+    for (int kb = 0; kb < nb; ++kb) {
+        const int cur = kb & 1;
+        const int nxt = cur ^ 1;
+        if (kb + 1 < nb) load_stage(nxt, kb + 1);
+
+        if (wx < tile.count) {
+            uint32_t a_reg[2][4];
+            float ad0[2], ad1[2];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r0 = wy + mi * 16 + g;
+                const int r1 = r0 + 8;
+                a_reg[mi][0] = smem.mma.sA[cur][r0][t];
+                a_reg[mi][1] = smem.mma.sA[cur][r1][t];
+                a_reg[mi][2] = smem.mma.sA[cur][r0][t + 4];
+                a_reg[mi][3] = smem.mma.sA[cur][r1][t + 4];
+                ad0[mi] = smem.mma.sAd[cur][r0];
+                ad1[mi] = smem.mma.sAd[cur][r1];
+            }
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                if (wx + ni * 8 >= tile.count) break;
+                const int bc = wx + ni * 8 + g;
+                const uint32_t b0 = smem.mma.sB[cur][bc][t];
+                const uint32_t b1 = smem.mma.sB[cur][bc][t + 4];
+                const float bd0 = smem.mma.sBd[cur][wx + ni * 8 + 2 * t];
+                const float bd1 = smem.mma.sBd[cur][wx + ni * 8 + 2 * t + 1];
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    int dd[4];
+                    iq_mma32(dd, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
+                             int(b0), int(b1));
+                    acc[mi][ni][0] = fmaf(float(dd[0]), ad0[mi] * bd0, acc[mi][ni][0]);
+                    acc[mi][ni][1] = fmaf(float(dd[1]), ad0[mi] * bd1, acc[mi][ni][1]);
+                    acc[mi][ni][2] = fmaf(float(dd[2]), ad1[mi] * bd0, acc[mi][ni][2]);
+                    acc[mi][ni][3] = fmaf(float(dd[3]), ad1[mi] * bd1, acc[mi][ni][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Fused clamped_relu2 + Q8_1 tensor-core pack, two 16-row passes (4 blocks
+    // of 32 hidden values each per 128-row CTA).
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        if (half == 1 && tile.count <= 16) break;
+        if ((warp & 1) == half) {
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r0 = wy + mi * 16 + g;
+                const int r1 = r0 + 8;
+#pragma unroll
+                for (int ni = 0; ni < 2; ++ni) {
+                    const int lc0 = ni * 8 + 2 * t;
+                    const int lc1 = lc0 + 1;
+                    smem.epi.out[lc0][r0] = nemo_clamped_relu2_val(acc[mi][ni][0]);
+                    smem.epi.out[lc1][r0] = nemo_clamped_relu2_val(acc[mi][ni][1]);
+                    smem.epi.out[lc0][r1] = nemo_clamped_relu2_val(acc[mi][ni][2]);
+                    smem.epi.out[lc1][r1] = nemo_clamped_relu2_val(acc[mi][ni][3]);
+                }
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int task = it * 8 + warp;
+            const int lr = task >> 2;
+            const int blk = task & 3;
+            const int c = half * 16 + lr;
+            if (c < tile.count) {
+                const float v = smem.epi.out[lr][blk * 32 + lane];
+                const Q81Code code = q8_1_warp_block(v, [&] { return smem.epi.tmp + warp; }, lane, lane == 0);
+                __syncwarp();
+                const int kb_out = (bm >> 5) + blk;
+                const int out_row = tile.row_off + c;
+                if (lane < 8)
+                    Hq[(size_t(kb_out) * total_rows + out_row) * 8 + lane] = get_int_b4(smem.epi.tmp[warp].qs, lane);
+                if (lane == 0) Hd[size_t(kb_out) * total_rows + out_row] = __low2float(code.ds);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// 4096 -> 768, scattering each row to dst_ids.  One CTA covers 128 of the 768
+// output rows.
+__global__ void __launch_bounds__(256)
+nemo_tc_moe_down_mxfp4_kernel(const NemoTcMoETile* __restrict__ tiles, const int32_t* __restrict__ dst_ids,
+                              const uint32_t* __restrict__ Hq, const float* __restrict__ Hd, int total_rows,
+                              float* __restrict__ dst) {
+    constexpr int nb = 4096 / 32;
+    constexpr size_t w_row_bytes = nb * sizeof(block_mxfp4);
+
+    const NemoTcMoETile tile = tiles[blockIdx.y];
+    const int bm = blockIdx.x * 128;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int wy = (warp >> 1) * 32;
+    const int wx = (warp & 1) * 16;
+
+    __shared__ uint32_t sA[2][128][9];
+    __shared__ uint32_t sB[2][32][9];
+    __shared__ float sAd[2][128];
+    __shared__ float sBd[2][32];
+    __shared__ int32_t s_dst[32];
+    if (tid < 32) s_dst[tid] = (tid < tile.count) ? dst_ids[tile.row_off + tid] : -1;
+    __syncthreads();
+
+    float acc[2][2][4] = {};
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int b_row = tid >> 3;
+    const int b_w = tid & 7;
+    const int ar = tid >> 1;
+    const int ah = tid & 1;
+
+    auto load_stage = [&](int stage, int kb) {
+        if (b_row < tile.count) {
+            const int r_in = tile.row_off + b_row;
+            sB[stage][b_row][b_w] = Hq[(size_t(kb) * total_rows + r_in) * 8 + b_w];
+            if (b_w == 0) sBd[stage][b_row] = Hd[size_t(kb) * total_rows + r_in];
+        } else {
+            sB[stage][b_row][b_w] = 0u;
+            if (b_w == 0) sBd[stage][b_row] = 0.0f;
+        }
+        uint32_t w[4];
+        float d;
+        mxfp4_half(tile.w + size_t(bm + ar) * w_row_bytes, kb, ah, w, d);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) sA[stage][ar][ah * 4 + i] = w[i];
+        if (ah == 0) sAd[stage][ar] = d;
+    };
+
+    load_stage(0, 0);
+    __syncthreads();
+
+    for (int kb = 0; kb < nb; ++kb) {
+        const int cur = kb & 1;
+        const int nxt = cur ^ 1;
+        if (kb + 1 < nb) load_stage(nxt, kb + 1);
+
+        if (wx < tile.count) {
+            uint32_t a_reg[2][4];
+            float ad0[2], ad1[2];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r0 = wy + mi * 16 + g;
+                const int r1 = r0 + 8;
+                a_reg[mi][0] = sA[cur][r0][t];
+                a_reg[mi][1] = sA[cur][r1][t];
+                a_reg[mi][2] = sA[cur][r0][t + 4];
+                a_reg[mi][3] = sA[cur][r1][t + 4];
+                ad0[mi] = sAd[cur][r0];
+                ad1[mi] = sAd[cur][r1];
+            }
+#pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                if (wx + ni * 8 >= tile.count) break;
+                const int bc = wx + ni * 8 + g;
+                const uint32_t b0 = sB[cur][bc][t];
+                const uint32_t b1 = sB[cur][bc][t + 4];
+                const float bd0 = sBd[cur][wx + ni * 8 + 2 * t];
+                const float bd1 = sBd[cur][wx + ni * 8 + 2 * t + 1];
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    int dd[4];
+                    iq_mma32(dd, int(a_reg[mi][0]), int(a_reg[mi][1]), int(a_reg[mi][2]), int(a_reg[mi][3]),
+                             int(b0), int(b1));
+                    acc[mi][ni][0] = fmaf(float(dd[0]), ad0[mi] * bd0, acc[mi][ni][0]);
+                    acc[mi][ni][1] = fmaf(float(dd[1]), ad0[mi] * bd1, acc[mi][ni][1]);
+                    acc[mi][ni][2] = fmaf(float(dd[2]), ad1[mi] * bd0, acc[mi][ni][2]);
+                    acc[mi][ni][3] = fmaf(float(dd[3]), ad1[mi] * bd1, acc[mi][ni][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = bm + wy + mi * 16 + g;
+        const int r1 = r0 + 8;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            const int lc0 = wx + ni * 8 + 2 * t;
+            const int lc1 = lc0 + 1;
+            if (lc0 < tile.count) {
+                const int d0 = s_dst[lc0];
+                dst[size_t(d0) * 768 + r0] = acc[mi][ni][0];
+                dst[size_t(d0) * 768 + r1] = acc[mi][ni][2];
+            }
+            if (lc1 < tile.count) {
+                const int d1 = s_dst[lc1];
+                dst[size_t(d1) * 768 + r0] = acc[mi][ni][1];
+                dst[size_t(d1) * 768 + r1] = acc[mi][ni][3];
+            }
+        }
+    }
+}
+
+}   // namespace
+
+void nemo_tc_moe_up_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* tok_ids,
+                          const void* lat_packed, int n_tok, void* hid_packed, int total_rows, void* stream) {
+    if (ntiles <= 0 || total_rows <= 0) return;
+    const auto* xq = static_cast<const uint32_t*>(lat_packed);
+    const auto* xd = reinterpret_cast<const float*>(xq + size_t(768 / 32) * n_tok * 8);
+    auto* hq = static_cast<uint32_t*>(hid_packed);
+    auto* hd = reinterpret_cast<float*>(hq + size_t(4096 / 32) * total_rows * 8);
+    nemo_tc_moe_up_mxfp4_kernel<<<dim3(4096 / 128, ntiles), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        tiles, tok_ids, xq, xd, n_tok, hq, hd, total_rows);
+    check("nemo_tc_moe_up_mxfp4");
+}
+
+void nemo_tc_moe_down_mxfp4(const NemoTcMoETile* tiles, int ntiles, const int32_t* dst_ids,
+                            const void* hid_packed, int total_rows, float* dst, void* stream) {
+    if (ntiles <= 0 || total_rows <= 0) return;
+    const auto* hq = static_cast<const uint32_t*>(hid_packed);
+    const auto* hd = reinterpret_cast<const float*>(hq + size_t(4096 / 32) * total_rows * 8);
+    nemo_tc_moe_down_mxfp4_kernel<<<dim3(768 / 128, ntiles), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        tiles, dst_ids, hq, hd, total_rows, dst);
+    check("nemo_tc_moe_down_mxfp4");
+}
+
 void nemo_pack_prompt(const float* x, void* packed, int width, int rows, void* stream) {
     const dim3 grid(width / 32, rows / 8);
     nemo_pack_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(x, static_cast<int*>(packed), width / 32);
@@ -4449,49 +4846,71 @@ nemo_pair_dense_soa_split2_kernel(const void* __restrict__ w_void, const int* __
 }
 
 template <int TYPE>
-__global__ void __launch_bounds__(128)
-nemo_iq_mmvq_soa_kernel(const void* __restrict__ w_void, const block_q8_1* __restrict__ xq,
-                        float* __restrict__ y, int n_in, int n_out) {
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int sub = lane >> 2;
-    const int r4 = lane & 3;
-    const int out_row = blockIdx.x * 4 + r4;
-    const bool valid = (out_row < n_out);
-    const int col = blockIdx.y;
+__device__ __forceinline__ void nemo_soa_accumulate(const void* __restrict__ w_void,
+                                                    PlainQ81Cols<1> xc, int n_in, int out_row,
+                                                    int warp, int sub, float (&acc)[1]) {
     const int tm = out_row >> 5;
     const int r = out_row & 31;
     const int nsb = n_in / 256;
     const int nb = n_in / 32;
-    const PlainQ81Cols<1> xc{xq + size_t(col) * nb, nb};
+    if constexpr (TYPE == GgmlType::IQ3_XXS) {
+        const Iq3Tile32* W = static_cast<const Iq3Tile32*>(w_void) + size_t(tm) * nsb;
+        for (int kbx = warp; kbx < nsb; kbx += 4) {
+            const Iq3Tile32* tp = W + kbx;
+            const float dw = __half2float(__ushort_as_half(tp->d[r]));
+            iq3_soa_sub_dot_l1<1>(tp, sub, r, dw, xc, kbx * 8 + sub, acc);
+        }
+    } else if constexpr (TYPE == GgmlType::IQ2_S) {
+        const Iq2sTile32* W = static_cast<const Iq2sTile32*>(w_void) + size_t(tm) * nsb;
+        for (int kbx = warp; kbx < nsb; kbx += 4) {
+            const Iq2sTile32* tp = W + kbx;
+            const float dw = __half2float(__ushort_as_half(tp->d[r]));
+            iq2s_soa_sub_dot_l1<1>(tp, sub, r, dw, xc, kbx * 8 + sub, acc);
+        }
+    } else if constexpr (TYPE == GgmlType::IQ3_S) {
+        const Iq3sTile32* W = static_cast<const Iq3sTile32*>(w_void) + size_t(tm) * nsb;
+        for (int kbx = warp; kbx < nsb; kbx += 4) {
+            const Iq3sTile32* tp = W + kbx;
+            const float dw = __half2float(__ushort_as_half(tp->d[r]));
+            iq3s_soa_sub_dot_l1<1>(tp, sub, r, dw, xc, kbx * 8 + sub, acc);
+        }
+    } else if constexpr (TYPE == GgmlType::Q8_0) {
+        const Q80Tile32* W = static_cast<const Q80Tile32*>(w_void) + size_t(tm) * nb;
+        for (int kb = warp * 8 + sub; kb < nb; kb += 32) {
+            q8_0_soa_dot<1>(W + kb, r, xc, kb, acc);
+        }
+    }
+}
 
+template <int TYPE>
+__device__ __forceinline__ void nemo_soa_project(const void* __restrict__ weights,
+                                                const block_q8_1* __restrict__ xq,
+                                                float* __restrict__ y, int n_in, int n_out,
+                                                int row, int col, int type = TYPE) {
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int r4 = lane & 3;
+    const int out_row = row + r4;
+    const int nb = n_in / 32;
+    const PlainQ81Cols<1> xc{xq + size_t(col) * nb, nb};
     float acc[1] = {0.0f};
-    if (valid) {
-        if constexpr (TYPE == GgmlType::IQ3_XXS) {
-            const Iq3Tile32* W = static_cast<const Iq3Tile32*>(w_void) + size_t(tm) * nsb;
-            for (int kbx = warp; kbx < nsb; kbx += 4) {
-                const Iq3Tile32* tp = W + kbx;
-                const float dw = __half2float(__ushort_as_half(tp->d[r]));
-                iq3_soa_sub_dot_l1<1>(tp, sub, r, dw, xc, kbx * 8 + sub, acc);
-            }
-        } else if constexpr (TYPE == GgmlType::IQ2_S) {
-            const Iq2sTile32* W = static_cast<const Iq2sTile32*>(w_void) + size_t(tm) * nsb;
-            for (int kbx = warp; kbx < nsb; kbx += 4) {
-                const Iq2sTile32* tp = W + kbx;
-                const float dw = __half2float(__ushort_as_half(tp->d[r]));
-                iq2s_soa_sub_dot_l1<1>(tp, sub, r, dw, xc, kbx * 8 + sub, acc);
-            }
-        } else if constexpr (TYPE == GgmlType::IQ3_S) {
-            const Iq3sTile32* W = static_cast<const Iq3sTile32*>(w_void) + size_t(tm) * nsb;
-            for (int kbx = warp; kbx < nsb; kbx += 4) {
-                const Iq3sTile32* tp = W + kbx;
-                const float dw = __half2float(__ushort_as_half(tp->d[r]));
-                iq3s_soa_sub_dot_l1<1>(tp, sub, r, dw, xc, kbx * 8 + sub, acc);
-            }
-        } else if constexpr (TYPE == GgmlType::Q8_0) {
-            const Q80Tile32* W = static_cast<const Q80Tile32*>(w_void) + size_t(tm) * nb;
-            for (int kb = warp * 8 + sub; kb < nb; kb += 32) {
-                q8_0_soa_dot<1>(W + kb, r, xc, kb, acc);
+    if (out_row < n_out) {
+        if constexpr (TYPE != -1) {
+            nemo_soa_accumulate<TYPE>(weights, xc, n_in, out_row, warp, lane >> 2, acc);
+        } else {
+            switch (type) {
+                case GgmlType::IQ3_XXS:
+                    nemo_soa_accumulate<GgmlType::IQ3_XXS>(weights, xc, n_in, out_row, warp, lane >> 2, acc);
+                    break;
+                case GgmlType::IQ2_S:
+                    nemo_soa_accumulate<GgmlType::IQ2_S>(weights, xc, n_in, out_row, warp, lane >> 2, acc);
+                    break;
+                case GgmlType::IQ3_S:
+                    nemo_soa_accumulate<GgmlType::IQ3_S>(weights, xc, n_in, out_row, warp, lane >> 2, acc);
+                    break;
+                case GgmlType::Q8_0:
+                    nemo_soa_accumulate<GgmlType::Q8_0>(weights, xc, n_in, out_row, warp, lane >> 2, acc);
+                    break;
             }
         }
     }
@@ -4501,12 +4920,35 @@ nemo_iq_mmvq_soa_kernel(const void* __restrict__ w_void, const block_q8_1* __res
     if (lane < 4) sRed[warp][r4] = acc[0];
     __syncthreads();
     if (threadIdx.x < 4) {
-        const int o = blockIdx.x * 4 + threadIdx.x;
+        const int o = row + threadIdx.x;
         if (o < n_out) {
             y[size_t(col) * n_out + o] =
                 sRed[0][threadIdx.x] + sRed[1][threadIdx.x] + sRed[2][threadIdx.x] + sRed[3][threadIdx.x];
         }
     }
+}
+
+template <int TYPE>
+__global__ void __launch_bounds__(128)
+nemo_iq_mmvq_soa_kernel(const void* weights, const block_q8_1* xq, float* y, int n_in, int n_out) {
+    nemo_soa_project<TYPE>(weights, xq, y, n_in, n_out, blockIdx.x * 4, blockIdx.y);
+}
+
+struct NemoSoaJobTable {
+    NemoSoaJob jobs[kNemoSoaJobs];
+    int first[kNemoSoaJobs];
+};
+
+__global__ void __launch_bounds__(128)
+nemo_iq_mmvq_soa_jobs_kernel(const __grid_constant__ NemoSoaJobTable table, int count,
+                             const block_q8_1* xq, int width) {
+    // Schedule all tokens of a projection together so they can reuse its weights in L2.
+    int job = count - 1;
+    while (int(blockIdx.x) < table.first[job]) --job;
+    const auto& j = table.jobs[job];
+    const int blocks = (j.outputs + 3) / 4;
+    const int block = int(blockIdx.x) - table.first[job];
+    nemo_soa_project<-1>(j.weights, xq, j.out, width, j.outputs, (block % blocks) * 4, block / blocks, j.type);
 }
 
 __global__ void __launch_bounds__(256)
@@ -4656,6 +5098,27 @@ void nemo_iq_mmvq_soa(int type, const void* weights, const void* x_q8_1, float* 
             refuse("nemo_iq_mmvq_soa: unsupported type %d", type);
     }
     check("nemo_iq_mmvq_soa");
+}
+
+void nemo_iq_mmvq_soa_jobs(const NemoSoaJob* jobs, int count, const void* x_q8_1, int width,
+                           int rows, void* stream) {
+    if (count < 1 || count > kNemoSoaJobs || rows < 1)
+        refuse("nemo_iq_mmvq_soa_jobs: invalid batch shape");
+    if (count == 1) {
+        const auto& j = jobs[0];
+        nemo_iq_mmvq_soa(j.type, j.weights, x_q8_1, j.out, width, j.outputs, rows, stream);
+        return;
+    }
+    NemoSoaJobTable table{};
+    int blocks = 0;
+    for (int i = 0; i < count; ++i) {
+        table.jobs[i] = jobs[i];
+        table.first[i] = blocks;
+        blocks += ((jobs[i].outputs + 3) / 4) * rows;
+    }
+    nemo_iq_mmvq_soa_jobs_kernel<<<blocks, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+        table, count, static_cast<const block_q8_1*>(x_q8_1), width);
+    check("nemo_iq_mmvq_soa_jobs");
 }
 
 void nemo_pack_pair(const float* x, void* packed, int width, void* plain_q8_1, bool relu2, void* stream) {

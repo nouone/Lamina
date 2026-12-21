@@ -10,6 +10,7 @@
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
+#include "lamina/kernels/nemo_q8_rows.hpp"
 
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -19,6 +20,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <stdexcept>
@@ -306,7 +308,19 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
         // (excluding embedding/head). Matrices whose n_out isn't a multiple of 32 (ssm_alpha=24,
         // ssm_beta=72) are zero-padded up to the next multiple of 32 (~1.2 MiB total).
         {
-            std::vector<QMat*> mats;
+            std::vector<QMat*> mats, row_mats;
+            // Blocks whose dense matrices are all Q8_0 use the row-major layout instead. A block shares one
+            // packed activation between its projections, so it is all or nothing. LAMINA_NEMO_Q8_ROWS=0 turns it off.
+            const char* rows_env = std::getenv("LAMINA_NEMO_Q8_ROWS");
+            const bool rows_on = !(rows_env && *rows_env == '0');
+            auto add_rows = [&](std::initializer_list<QMat*> qs) {
+                if (!rows_on) return false;
+                for (const QMat* q : qs)
+                    if (q->data && (q->type != GgmlType::Q8_0 || q->n_in % 32 != 0 || q->n_out <= 0)) return false;
+                for (QMat* q : qs)
+                    if (q->data) row_mats.push_back(q);
+                return true;
+            };
             auto add_soa = [&](QMat& q) {
                 if (!q.data || q.n_in <= 0 || q.n_out <= 0) return;
                 const bool is_iq = (q.type == GgmlType::IQ3_XXS || q.type == GgmlType::IQ2_S || q.type == GgmlType::IQ3_S);
@@ -316,6 +330,11 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
             };
             for (int i = 0; i < trunk_blocks; ++i) {
                 Block& b = m.blocks[i];
+                if (b.is_gdp ? add_rows({&b.q, &b.k, &b.v, &b.o, &b.delta.gate, &b.delta.beta, &b.delta.decay,
+                                         &b.w1, &b.w2, &b.down, &b.up})
+                             : add_rows({&b.q, &b.k, &b.v, &b.o, &b.index.q, &b.index.k, &b.index.weights,
+                                         &b.w1, &b.w2, &b.down, &b.up}))
+                    continue;
                 add_soa(b.q); add_soa(b.k); add_soa(b.v); add_soa(b.o);
                 if (b.is_gdp) { add_soa(b.delta.gate); add_soa(b.delta.beta); add_soa(b.delta.decay); }
                 else { add_soa(b.index.q); add_soa(b.index.k); add_soa(b.index.weights); }
@@ -325,18 +344,22 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
                 }
             }
             if (m.mtp.present) {
-                add_soa(m.mtp.eh_proj);
                 Block& mb = m.mtp.block;
-                add_soa(mb.q); add_soa(mb.k); add_soa(mb.v); add_soa(mb.o);
-                add_soa(mb.index.q); add_soa(mb.index.k); add_soa(mb.index.weights);
-                add_soa(mb.w1); add_soa(mb.w2);
-                add_soa(mb.router); add_soa(mb.down); add_soa(mb.up);
+                if (!add_rows({&m.mtp.eh_proj, &mb.q, &mb.k, &mb.v, &mb.o, &mb.index.q, &mb.index.k,
+                               &mb.index.weights, &mb.w1, &mb.w2, &mb.down, &mb.up})) {
+                    add_soa(m.mtp.eh_proj);
+                    add_soa(mb.q); add_soa(mb.k); add_soa(mb.v); add_soa(mb.o);
+                    add_soa(mb.index.q); add_soa(mb.index.k); add_soa(mb.index.weights);
+                    add_soa(mb.w1); add_soa(mb.w2);
+                    add_soa(mb.router); add_soa(mb.down); add_soa(mb.up);
+                }
             }
             size_t max_bytes = 0;
             for (QMat* q : mats) {
                 const int pad_out = (q->n_out + 31) & ~31;
                 max_bytes = std::max(max_bytes, size_t(pad_out) * q->row_bytes);
             }
+            for (const QMat* q : row_mats) max_bytes = std::max(max_bytes, size_t(q->n_out) * q->row_bytes);
             if (max_bytes > 0) {
                 void* tmp = nullptr;
                 ck(cudaMalloc(&tmp, max_bytes), "malloc dense soa tmp");
@@ -354,6 +377,12 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
                         q->data = pbuf;
                     }
                     q->soa = true;
+                }
+                for (QMat* q : row_mats) {
+                    lamina::kernels::nemo_q8_rows_repack(q->data, tmp, q->n_in, q->n_out, nullptr);
+                    ck(cudaMemcpy(const_cast<void*>(q->data), tmp, size_t(q->n_out) * q->row_bytes,
+                                  cudaMemcpyDeviceToDevice), "copy dense rows");
+                    q->rows = true;
                 }
                 ck(cudaDeviceSynchronize(), "sync dense soa");
                 cudaFree(tmp);

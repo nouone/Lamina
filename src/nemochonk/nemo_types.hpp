@@ -30,6 +30,7 @@ struct QMat {
     int n_out = 0;
     size_t row_bytes = 0;
     bool soa = false;
+    bool rows = false;   // Q8_0 in nemo_q8_rows.hpp's row-major layout (never with soa)
 };
 
 struct Read {
@@ -196,7 +197,8 @@ void write_read_wide(float* streams, Write write, const float* y, const float* e
 void write_read_wide_pair(float* streams, Write write, const float* y, const float* extra,
                           Read first, Read second, float* x, float* z, int n, float eps, cudaStream_t stream);
 void delta_product(const DeltaWeights& d, Work* work, DeltaState* state, int n,
-                   float decay_min, float rms_eps, cudaStream_t stream, Verification save);
+                   float decay_min, float rms_eps, cudaStream_t stream, Verification save,
+                   bool register_decode_history = true);
 void route_topk(const float* logits, const float* bias, int* ids, float* weights, int n,
                 float scale, bool norm, bool bias_on_logits, cudaStream_t stream);
 void clamped_relu2(float* x, int n, cudaStream_t stream);

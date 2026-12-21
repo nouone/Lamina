@@ -257,10 +257,23 @@ __global__ void history_kernel(const DeltaWork* w, const DeltaState* state, Hist
     else copy_start(i - 12288, w->v, state->v, start.v);
 }
 
-template<bool Striped>
+template <int N, int Cells>
+__device__ __forceinline__ void store_conv_history(int head, int lane, float (&dst)[3][N],
+                                                   const float (&h0)[Cells], const float (&h1)[Cells],
+                                                   const float (&h2)[Cells]) {
+#pragma unroll
+    for (int j = 0; j < Cells; ++j) {
+        const int i = head * Cells * 32 + lane + j * 32;
+        dst[0][i] = h0[j];
+        dst[1][i] = h1[j];
+        dst[2][i] = h2[j];
+    }
+}
+
+template<bool Striped, bool RegisterHistory = Striped, int Warps = 4>
 __global__ void conv_kernel(DeltaWeights d, DeltaWork* w, DeltaState* state, int n, float decay_min,
                             Verification save, History* histories) {
-    const int head = blockIdx.x * 4 + threadIdx.x / 32;
+    const int head = blockIdx.x * Warps + threadIdx.x / 32;
     const int lane = threadIdx.x & 31;
     const int first = blockIdx.y * stripe;
     const int stop = Striped ? min(first + stripe, n) : n;
@@ -268,8 +281,8 @@ __global__ void conv_kernel(DeltaWeights d, DeltaWork* w, DeltaState* state, int
     auto* k = Striped ? histories[blockIdx.y].k : state->k;
     auto* v = Striped ? histories[blockIdx.y].v : state->v;
 
-    if constexpr (Striped) {
-        // Keep the 3-step conv history and 4-tap weights in registers across the entire stripe.
+    if constexpr (RegisterHistory) {
+        // Retain raw inputs and taps across tokens, committing live history once at the end.
         if (head < 24) {
             float4 taps[4];
             float h0[4], h1[4], h2[4];
@@ -308,16 +321,12 @@ __global__ void conv_kernel(DeltaWeights d, DeltaWork* w, DeltaState* state, int
                     if (decay_min < 0.f) g = fminf(fmaxf(g, decay_min), 0.f);
                     w->decay[idx] = expf(g);
                 }
-            }
-            if (stop == n) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int i = head * 128 + lane + j * 32;
-                    state->q[0][i] = h0[j];
-                    state->q[1][i] = h1[j];
-                    state->q[2][i] = h2[j];
+                if constexpr (!Striped) {
+                    if (save.snapshots && r + 1 < n)
+                        store_conv_history(head, lane, save.snapshots[r].layers[save.layer].q, h0, h1, h2);
                 }
             }
+            if (stop == n) store_conv_history(head, lane, state->q, h0, h1, h2);
         } else if (head < 96) {
             const int kh = head - 24;
             float4 taps[4];
@@ -348,16 +357,12 @@ __global__ void conv_kernel(DeltaWeights d, DeltaWork* w, DeltaState* state, int
 #pragma unroll
                 for (int j = 0; j < 4; ++j) input[kh * 128 + lane + j * 32] = x[j] * norm;
                 if (!lane) w->beta[r * 72 + kh] = sigmoid(w->beta[r * 72 + kh]);
-            }
-            if (stop == n) {
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    const int i = kh * 128 + lane + j * 32;
-                    state->k[0][i] = h0[j];
-                    state->k[1][i] = h1[j];
-                    state->k[2][i] = h2[j];
+                if constexpr (!Striped) {
+                    if (save.snapshots && r + 1 < n)
+                        store_conv_history(kh, lane, save.snapshots[r].layers[save.layer].k, h0, h1, h2);
                 }
             }
+            if (stop == n) store_conv_history(kh, lane, state->k, h0, h1, h2);
         } else {
             const int vh = head - 96;
             float4 taps[2];
@@ -382,44 +387,39 @@ __global__ void conv_kernel(DeltaWeights d, DeltaWork* w, DeltaState* state, int
                     h2[j] = cur;
                     input[i] = f * sigmoid(f);
                 }
-            }
-            if (stop == n) {
-#pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const int i = vh * 64 + lane + j * 32;
-                    state->v[0][i] = h0[j];
-                    state->v[1][i] = h1[j];
-                    state->v[2][i] = h2[j];
+                if constexpr (!Striped) {
+                    if (save.snapshots && r + 1 < n)
+                        store_conv_history(vh, lane, save.snapshots[r].layers[save.layer].v, h0, h1, h2);
                 }
             }
+            if (stop == n) store_conv_history(vh, lane, state->v, h0, h1, h2);
         }
-        return;
-    }
-
-    for (int r = first; r < stop; ++r) {
-        if (head < 24) {
-            convolve<3072, 128>(head, lane, w->q + r * 3072, q, d.conv_q);
-            if (!lane) {
-                const int idx = r * 24 + head;
-                const float dt = w->decay[idx] + d.dt_bias[head];
-                const float softplus = dt > 20.f ? dt : log1pf(expf(dt));
-                // GGUF ssm_a is already -exp(A_log)
-                float g = softplus * d.ssm_a[head];
-                if (decay_min < 0.f) g = fminf(fmaxf(g, decay_min), 0.f);
-                w->decay[idx] = expf(g);
+    } else {
+        for (int r = first; r < stop; ++r) {
+            if (head < 24) {
+                convolve<3072, 128>(head, lane, w->q + r * 3072, q, d.conv_q);
+                if (!lane) {
+                    const int idx = r * 24 + head;
+                    const float dt = w->decay[idx] + d.dt_bias[head];
+                    const float softplus = dt > 20.f ? dt : log1pf(expf(dt));
+                    // GGUF ssm_a is already -exp(A_log)
+                    float g = softplus * d.ssm_a[head];
+                    if (decay_min < 0.f) g = fminf(fmaxf(g, decay_min), 0.f);
+                    w->decay[idx] = expf(g);
+                }
+            } else if (head < 96) {
+                convolve<9216, 128>(head - 24, lane, w->k + r * 9216, k, d.conv_k);
+                const int idx = r * 72 + (head - 24);
+                if (!lane) w->beta[idx] = sigmoid(w->beta[idx]);
+            } else {
+                convolve<4608, 64>(head - 96, lane, w->v + r * 4608, v, d.conv_v);
             }
-        } else if (head < 96) {
-            convolve<9216, 128>(head - 24, lane, w->k + r * 9216, k, d.conv_k);
-            const int idx = r * 72 + (head - 24);
-            if (!lane) w->beta[idx] = sigmoid(w->beta[idx]);
-        } else {
-            convolve<4608, 64>(head - 96, lane, w->v + r * 4608, v, d.conv_v);
-        }
-        if (save.snapshots && r + 1 < n) {
-            auto& dst = save.snapshots[r].layers[save.layer];
-            if (head < 24) save_history<3072, 128>(head, lane, state->q, dst.q);
-            else if (head < 96) save_history<9216, 128>(head - 24, lane, state->k, dst.k);
-            else save_history<4608, 64>(head - 96, lane, state->v, dst.v);
+            if (save.snapshots && r + 1 < n) {
+                auto& dst = save.snapshots[r].layers[save.layer];
+                if (head < 24) save_history<3072, 128>(head, lane, state->q, dst.q);
+                else if (head < 96) save_history<9216, 128>(head - 24, lane, state->k, dst.k);
+                else save_history<4608, 64>(head - 96, lane, state->v, dst.v);
+            }
         }
     }
 }
@@ -1562,7 +1562,7 @@ void write_read_wide_pair(float* streams, Write write, const float* y, const flo
 }
 
 void delta_product(const DeltaWeights& d, Work* work, DeltaState* state, int n,
-                   float decay_min, float rms_eps, cudaStream_t stream, Verification save) {
+                   float decay_min, float rms_eps, cudaStream_t stream, Verification save, bool register_decode_history) {
     auto* w = &work->delta;
     if (n > stripe && !save.snapshots) {
         const int chunks = (n + stripe - 1) / stripe;
@@ -1578,7 +1578,9 @@ void delta_product(const DeltaWeights& d, Work* work, DeltaState* state, int n,
             update_kernel<false><<<dim3(16, 24), 128, 0, stream>>>(w, state, n, save);
         }
     } else {
-        conv_kernel<false><<<42, 128, 0, stream>>>(d, w, state, n, decay_min, save, nullptr);
+        if (register_decode_history && n <= kMaxVerify)
+            conv_kernel<false, true, 2><<<84, 64, 0, stream>>>(d, w, state, n, decay_min, save, nullptr);
+        else conv_kernel<false><<<42, 128, 0, stream>>>(d, w, state, n, decay_min, save, nullptr);
         if (save.snapshots) update_kernel<true><<<dim3(16, 24), 128, 0, stream>>>(w, state, n, save);
         else update_kernel<false><<<dim3(16, 24), 128, 0, stream>>>(w, state, n, save);
     }

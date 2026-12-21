@@ -284,6 +284,7 @@ if(LAMINA_ENABLE_CUDA)
                           src/kernels/cuda/draft_proxy.cu
                           src/kernels/cuda/dflash.cu
                           src/kernels/cuda/iq_kernels.cu
+                          src/kernels/cuda/nemo_q8_rows.cu
                           src/kernels/cuda/nvfp4_gemm.cu
                           src/kernels/cuda/gemm.cu
                           src/kernels/ngram.cpp
@@ -1097,6 +1098,24 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(nemo_prompt_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} src/nemochonk)
   target_link_libraries(nemo_prompt_parity PRIVATE lamina_nemochonk lamina_kernels lamina_kernels_cpu CUDA::cudart_static)
   add_test(NAME nemo_prompt_parity COMMAND nemo_prompt_parity)
+  add_test(NAME nemo_gdp_projection_parity COMMAND nemo_prompt_parity --test-gdp-projections)
+  add_test(NAME nemo_gdp_recurrence_parity COMMAND nemo_prompt_parity --test-gdp-recurrence)
+  add_test(NAME nemo_dsa_projection_parity COMMAND nemo_prompt_parity --test-dsa-projections)
+  # MXFP4 multi-column MMVQ against the single-column calls (bitwise) and a float reference
+  add_executable(iq_mxfp4_multi_parity tests/kernels/iq_mxfp4_multi_parity.cpp)
+  target_include_directories(iq_mxfp4_multi_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(iq_mxfp4_multi_parity PRIVATE lamina_kernels CUDA::cudart_static)
+  add_test(NAME iq_mxfp4_multi_parity COMMAND iq_mxfp4_multi_parity)
+  # row-major Q8_0 dense products (1 to 4 rows, tensor cores) against the GGUF-layout kernels
+  add_executable(nemo_q8_rows_parity tests/kernels/nemo_q8_rows_parity.cpp)
+  target_include_directories(nemo_q8_rows_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+  target_link_libraries(nemo_q8_rows_parity PRIVATE lamina_kernels CUDA::cudart_static)
+  add_test(NAME nemo_q8_rows_parity COMMAND nemo_q8_rows_parity)
+  # the MXFP4 tensor-core expert pair against the grouped path MXFP4 used before the port
+  add_executable(nemo_mxfp4_tc_parity tests/kernels/nemo_mxfp4_tc_parity.cpp)
+  target_include_directories(nemo_mxfp4_tc_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} third_party/ggml)
+  target_link_libraries(nemo_mxfp4_tc_parity PRIVATE lamina_kernels CUDA::cudart_static)
+  add_test(NAME nemo_mxfp4_tc_parity COMMAND nemo_mxfp4_tc_parity)
   # NVFP4 matrices against halves on the FP16 tensor cores (a prompt chunk's experts), against the host's sums.
   add_executable(nvfp4_gemm_parity tests/kernels/nvfp4_gemm_parity.cu)
   target_link_libraries(nvfp4_gemm_parity PRIVATE lamina_kernels CUDA::cudart_static)

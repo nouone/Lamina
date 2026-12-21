@@ -315,7 +315,13 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
         long long produced = 0, kept_total = 0, offered_total = 0;
         const char* finish = proto::kFinishLength;
 
-        auto emit = [&](int32_t tok) -> bool {
+        // LAMINA_NEMO_PROF=1 also reports the decode time a token spends outside
+        // NemoEngine::forward: drafting, verifying, sampling, emitting.
+        const char* prof_env = std::getenv("LAMINA_NEMO_PROF");
+        const bool gap_on = prof_env && prof_env[0] && std::strcmp(prof_env, "0") != 0;
+        double gap_draft = 0.0, gap_verify = 0.0, gap_sample = 0.0, gap_emit = 0.0, gap_append = 0.0;
+
+        auto emit_raw = [&](int32_t tok) -> bool {
             // The HTTP service identifies a natural stop from the EOS token,
             // just as it does for the other native engines.
             serve_print("T %d\n", tok);
@@ -336,6 +342,12 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
             }
             return true;
         };
+        auto emit = [&](int32_t tok) -> bool {
+            const auto g0 = Clock::now();
+            const bool r = emit_raw(tok);
+            if (gap_on) gap_emit += ms_since(g0);
+            return r;
+        };
 
         int32_t nx = E.sample(sp, 0, hist);
         ++sp.counter;
@@ -345,6 +357,7 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
                 const int nd = int(std::min<long long>(E.drafts, rq.max_new - produced));
                 std::vector<int32_t> prop;
                 prop.reserve(nd);
+                const auto gd0 = Clock::now();
                 int32_t cur_tok = nx;
                 const float* cur_h = E.d_mtp_h();
                 for (int d = 0; d < nd; ++d) {
@@ -356,13 +369,18 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
                     prop.push_back(cur_tok);
                     if (want_margin && margin < E.mtp_gate_) break;
                 }
+                if (gap_on) gap_draft += ms_since(gd0);
                 offered_total += int(prop.size());
                 std::vector<int32_t> out_toks;
+                const auto gv0 = Clock::now();
                 const int acc = E.verify_drafts(nx, prop, sp, hist, out_toks);
+                if (gap_on) gap_verify += ms_since(gv0);
                 kept_total += acc;
                 sp.counter += uint64_t(out_toks.size());
+                const auto ga0 = Clock::now();
                 cache.append(0, nx);
                 for (int k = 0; k < acc; ++k) cache.append(0, prop[k]);
+                if (gap_on) gap_append += ms_since(ga0);
                 bool cont = true;
                 for (size_t k = 0; k + 1 < out_toks.size(); ++k) {
                     if (!emit(out_toks[k])) {
@@ -374,13 +392,28 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
                 nx = out_toks.back();
             } else {
                 E.forward(&nx, 1, 1, false);
+                const auto ga0 = Clock::now();
                 cache.append(0, nx);
+                if (gap_on) gap_append += ms_since(ga0);
+                const auto gs0 = Clock::now();
                 nx = E.sample(sp, 0, hist);
+                if (gap_on) gap_sample += ms_since(gs0);
                 ++sp.counter;
             }
         }
         draw_counter = sp.counter;
         const double decode_ms = ms_since(t_dec0);
+        if (gap_on && produced > 0) {
+            const double c = double(produced);
+            const double wall = decode_ms / c;
+            const double measured =
+                (gap_draft + gap_verify + gap_sample + gap_emit + gap_append) / c;
+            std::fprintf(stderr,
+                         "[nemo-gap] %lld tokens: wall %.3f ms/token; draft %.3f, verify %.3f, "
+                         "sample %.3f, emit %.3f, append %.3f; rest %.3f; offered %lld kept %lld\n",
+                         (long long)produced, wall, gap_draft / c, gap_verify / c, gap_sample / c,
+                         gap_emit / c, gap_append / c, wall - measured, offered_total, kept_total);
+        }
         cache.report();
         lamina::program::print_done({produced, ids.size(), prompt_ms, decode_ms, finish, kept_total, offered_total,
                                      reuse, (E.hits_gpu0 + E.hits_gpu1) - hits0, E.lookups - lookups0,

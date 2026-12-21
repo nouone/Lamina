@@ -276,6 +276,363 @@ void compare_decode(cudaStream_t stream) {
     }
 }
 
+template <typename Record>
+void benchmark_layer_graphs(cudaStream_t stream, const char* label, int rows, int layers, Record record) {
+    cudaGraphExec_t exec[2]{};
+    for (int i = 0; i < 2; ++i) {
+        cudaGraph_t graph;
+        check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        for (int l = 0; l < layers; ++l) record(l, i != 0);
+        check(cudaStreamEndCapture(stream, &graph));
+        check(cudaGraphInstantiate(&exec[i], graph, 0));
+        check(cudaGraphDestroy(graph));
+        for (int j = 0; j < 8; ++j) check(cudaGraphLaunch(exec[i], stream));
+    }
+    cudaEvent_t start, stop;
+    check(cudaEventCreate(&start));
+    check(cudaEventCreate(&stop));
+    float times[2][5]{};
+    constexpr int repeats = 50;
+    for (int trial = 0; trial < 5; ++trial) {
+        for (int order = 0; order < 2; ++order) {
+            const int i = (trial + order) % 2;
+            check(cudaEventRecord(start, stream));
+            for (int j = 0; j < repeats; ++j) check(cudaGraphLaunch(exec[i], stream));
+            check(cudaEventRecord(stop, stream));
+            check(cudaEventSynchronize(stop));
+            check(cudaEventElapsedTime(&times[i][trial], start, stop));
+        }
+    }
+    for (auto& t : times) std::sort(t, t + 5);
+    constexpr float us_per_ms = 1000.f;
+    std::printf("%s, %d rows: %.2f -> %.2f us/layer (CUDA graph)\n", label, rows,
+                times[0][2] * us_per_ms / (repeats * layers), times[1][2] * us_per_ms / (repeats * layers));
+    for (auto e : exec) check(cudaGraphExecDestroy(e));
+    check(cudaEventDestroy(start));
+    check(cudaEventDestroy(stop));
+}
+
+// Use the projection shapes and weight layouts of the IQ3 and MXFP4 Nano models.
+void compare_gdp_projections(cudaStream_t stream, bool q8_weights, bool benchmark) {
+    using namespace lamina::nemochonk;
+    constexpr int max_rows = 8;
+    constexpr int outputs[] = {3072, 9216, 4608, 1536, 72, 24};
+    const int types[] = {GgmlType::IQ3_S, GgmlType::IQ3_S, GgmlType::IQ3_XXS,
+                         GgmlType::IQ3_XXS, GgmlType::IQ3_XXS, GgmlType::IQ3_XXS};
+    constexpr int max_layers = 4;
+    const int layers = benchmark ? max_layers : 1;
+    lamina::core::DeviceBuffer work, state, snapshots, x, params, weights[kNemoSoaJobs];
+    constexpr size_t conv_values = 9216 * 4;
+    if (!work.alloc(sizeof(Work)) || !state.alloc(sizeof(DeltaState)) ||
+        !snapshots.alloc(sizeof(Recurrent) * kMaxVerify) || !x.alloc(max_rows * kWidth * sizeof(float)) ||
+        !params.alloc(conv_values * sizeof(float))) std::exit(1);
+    auto* w = work.as<Work>();
+    auto* s = state.as<DeltaState>();
+    auto* hist = snapshots.as<Recurrent>();
+    float* results[] = {w->delta.q, w->delta.k, w->delta.v, w->delta.gate, w->delta.beta, w->delta.decay};
+    const int count = q8_weights ? 4 : kNemoSoaJobs;
+    NemoSoaJob jobs[max_layers][kNemoSoaJobs]{};
+    std::mt19937 rng(85);
+    for (int j = 0; j < kNemoSoaJobs; ++j) {
+        const int type = q8_weights ? GgmlType::Q8_0 : types[j];
+        const size_t row = iq_row_bytes(type, kWidth);
+        const size_t size = row * outputs[j];
+        const size_t stride = row * (j < count ? (outputs[j] + 31) / 32 * 32 : outputs[j]);
+        std::vector<uint8_t> raw(size);
+        for (auto& b : raw) b = uint8_t(rng());
+        const size_t block = q8_weights ? lamina::kQ8_0Bytes : iq_row_bytes(type, 256);
+        for (size_t off = 0; off < size; off += block) raw[off + 1] = 0x14;
+        lamina::core::DeviceBuffer input;
+        if (!input.alloc(size) || !weights[j].alloc(stride * layers)) std::exit(1);
+        check(cudaMemcpyAsync(input.get(), raw.data(), size, cudaMemcpyHostToDevice, stream));
+        for (int l = 0; l < layers; ++l) {
+            auto* dst = weights[j].as<uint8_t>() + stride * l;
+            if (j < count)
+                nemo_repack_iq_soa(type, input.get(), dst, kWidth, int(stride / row), stream, outputs[j]);
+            else
+                check(cudaMemcpyAsync(dst, input.get(), size, cudaMemcpyDeviceToDevice, stream));
+            jobs[l][j] = {dst, results[j], type, outputs[j]};
+        }
+        check(cudaStreamSynchronize(stream));
+    }
+    std::vector<float> values(conv_values);
+    for (float& v : values) v = -float(1 + rng() % 100) / 100.f;
+    check(cudaMemcpy(params.get(), values.data(), values.size() * sizeof(float), cudaMemcpyHostToDevice));
+    for (float& v : values) v = float(int(rng() % 2000) - 1000) / 2000.f;
+    check(cudaMemcpy(x.get(), values.data(), max_rows * kWidth * sizeof(float), cudaMemcpyHostToDevice));
+    DeltaWeights d{};
+    d.conv_q = d.conv_k = d.conv_v = params.as<float>();
+    d.ssm_a = d.dt_bias = d.o_norm = params.as<float>();
+    const auto project = [&](int l, int rows, bool fused) {
+        native_quantize_q8_1(x.as<float>(), w->q8_1, kWidth, rows, stream);
+        for (int j = fused ? count : 0; j < kNemoSoaJobs; ++j) {
+            const auto& job = jobs[l][j];
+            if (j < count)
+                nemo_iq_mmvq_soa(job.type, job.weights, w->q8_1, job.out, kWidth, job.outputs, rows, stream);
+            else
+                native_mmvq(job.type, job.weights, w->q8_1, job.out, kWidth, job.outputs, rows, stream);
+        }
+        if (fused) nemo_iq_mmvq_soa_jobs(jobs[l], count, w->q8_1, kWidth, rows, stream);
+    };
+    for (int rows : {1, 3, 4, max_rows}) {
+        auto run = [&](bool fused) {
+            const bool save = rows <= kMaxVerify;
+            std::vector<float> result;
+            auto read = [&](const void* src, size_t bytes) {
+                const size_t off = result.size();
+                result.resize(off + bytes / sizeof(float));
+                check(cudaMemcpyAsync(result.data() + off, src, bytes, cudaMemcpyDeviceToHost, stream));
+                check(cudaStreamSynchronize(stream));
+            };
+            check(cudaMemsetAsync(s, 0, sizeof(DeltaState), stream));
+            if (fused && save) {
+                cudaGraph_t graph;
+                cudaGraphExec_t exec;
+                check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                project(0, rows, true);
+                check(cudaStreamEndCapture(stream, &graph));
+                check(cudaGraphInstantiate(&exec, graph, 0));
+                check(cudaGraphLaunch(exec, stream));
+                check(cudaStreamSynchronize(stream));
+                check(cudaGraphExecDestroy(exec));
+                check(cudaGraphDestroy(graph));
+            } else {
+                project(0, rows, fused);
+            }
+            for (int j = 0; j < kNemoSoaJobs; ++j) read(results[j], rows * outputs[j] * sizeof(float));
+            delta_product(d, w, s, rows, -10.f, 1.e-6f, stream, {save ? hist : nullptr, 0});
+            read(w->delta.y, rows * 1536 * sizeof(float));
+            read(s, sizeof(DeltaState));
+            if (save)
+                for (int r = 0; r < rows; ++r) read(&hist[r].layers[0], sizeof(DeltaState));
+            return result;
+        };
+        const auto ref = run(false);
+        const auto actual = run(true);
+        if (std::memcmp(ref.data(), actual.data(), ref.size() * sizeof(float)) ||
+            !std::all_of(actual.begin(), actual.end(), [](float v) { return std::isfinite(v); })) {
+            std::fprintf(stderr, "GDP projection, output or state mismatch (%s, %d rows)\n",
+                         q8_weights ? "Q8_0" : "mixed IQ", rows);
+            std::exit(1);
+        }
+        if (benchmark)
+            benchmark_layer_graphs(stream, q8_weights ? "GDP Q8_0 projections" : "GDP mixed IQ projections", rows, layers,
+                                   [&](int l, bool fused) { project(l, rows, fused); });
+    }
+}
+
+void compare_gdp_recurrence(cudaStream_t stream, bool benchmark) {
+    using namespace lamina::nemochonk;
+    constexpr int saved_layer = kGdpLayers - 1;
+    const int layers = benchmark ? 8 : 1;
+    constexpr int widths[] = {3072, 9216, 4608, 1536, 72, 24};
+    constexpr int input_count = 3072 + 9216 + 4608 + 1536 + 72 + 24;
+    constexpr int taps = 4 * (3072 + 9216 + 4608);
+    lamina::core::DeviceBuffer work, state, snapshots, input, params;
+    if (!work.alloc(sizeof(Work)) || !state.alloc(layers * sizeof(DeltaState)) ||
+        !snapshots.alloc((kMaxVerify - 1) * sizeof(Recurrent)) ||
+        !input.alloc(kMaxVerify * input_count * sizeof(float)) ||
+        !params.alloc((taps + 24 + 24 + 1536) * sizeof(float))) std::exit(1);
+    auto* w = work.as<Work>();
+    auto* s = state.as<DeltaState>();
+    auto* hist = snapshots.as<Recurrent>();
+    float* fields[] = {w->delta.q, w->delta.k, w->delta.v, w->delta.gate, w->delta.beta, w->delta.decay};
+    std::mt19937 rng(475);
+    auto values = [&](size_t count) {
+        std::vector<float> v(count);
+        for (float& f : v) f = (int(rng() % 2001) - 1000) * 0.00025f;
+        return v;
+    };
+    const auto x = values(kMaxVerify * input_count);
+    const auto initial = values(layers * sizeof(DeltaState) / sizeof(float));
+    auto p = values(taps + 24 + 24 + 1536);
+    for (int i = 0; i < 24; ++i) p[taps + i] = -0.1f - std::abs(p[taps + i]);
+    check(cudaMemcpy(input.get(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(params.get(), p.data(), p.size() * sizeof(float), cudaMemcpyHostToDevice));
+    const auto* coeff = params.as<float>();
+    DeltaWeights d{};
+    d.conv_q = coeff;
+    d.conv_k = d.conv_q + 4 * 3072;
+    d.conv_v = d.conv_k + 4 * 9216;
+    d.ssm_a = coeff + taps;
+    d.dt_bias = d.ssm_a + 24;
+    d.o_norm = d.dt_bias + 24;
+    auto record = [&](int rows, int layer, bool save, bool register_history) {
+        int off = 0;
+        for (int j = 0; j < 6; ++j) {
+            const int count = rows * widths[j];
+            check(cudaMemcpyAsync(fields[j], input.as<float>() + off, count * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream));
+            off += kMaxVerify * widths[j];
+        }
+        delta_product(d, w, s + layer, rows, -0.1f, 1.e-6f, stream,
+                      {save ? hist : nullptr, saved_layer - layer}, register_history);
+    };
+    for (int rows = 1; rows <= kMaxVerify; ++rows) {
+        for (bool save : {false, true}) {
+            auto run = [&](bool register_history) {
+                check(cudaMemcpyAsync(s, initial.data(), initial.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+                for (int r = 0; r < kMaxVerify - 1; ++r)
+                    check(cudaMemsetAsync(&hist[r].layers[saved_layer], 0x3e, sizeof(DeltaState), stream));
+                record(rows, 0, save, register_history);
+                std::vector<float> result;
+                auto download = [&](const void* ptr, size_t count) {
+                    const size_t offset = result.size();
+                    result.resize(offset + count);
+                    check(cudaMemcpyAsync(result.data() + offset, ptr, count * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    check(cudaStreamSynchronize(stream));
+                };
+                download(w->delta.y, rows * 1536);
+                download(s, sizeof(DeltaState) / sizeof(float));
+                for (int r = 0; r < kMaxVerify - 1; ++r)
+                    download(&hist[r].layers[saved_layer], sizeof(DeltaState) / sizeof(float));
+                return result;
+            };
+            const auto ref = run(false);
+            const auto actual = run(true);
+            if (std::memcmp(ref.data(), actual.data(), ref.size() * sizeof(float)) ||
+                !std::all_of(actual.begin(), actual.end(), [](float v) { return std::isfinite(v); })) {
+                std::fprintf(stderr, "GDP recurrence mismatch (%d tokens, verification %d)\n", rows, save);
+                std::exit(1);
+            }
+            if (benchmark)
+                benchmark_layer_graphs(stream, save ? "GDP recurrence with snapshots" : "GDP recurrence", rows, layers,
+                                       [&](int l, bool register_history) { record(rows, l, save, register_history); });
+        }
+    }
+}
+
+void compare_dsa_projections(cudaStream_t stream, bool q8_weights, bool benchmark) {
+    using namespace lamina::nemochonk;
+    constexpr int max_rows = 8, max_layers = 4, cap = 4096;
+    constexpr float eps = 1.e-5f;
+    constexpr int outputs[] = {4096, 256, 256, 128, 4, 512};
+    constexpr int mixed_types[] = {GgmlType::IQ2_S, GgmlType::IQ2_S, GgmlType::IQ3_XXS,
+                                   GgmlType::BF16, GgmlType::F32, GgmlType::BF16};
+    const int layers = benchmark ? max_layers : 1;
+    lamina::core::DeviceBuffer work, norm, seed, cache, scratch, positions;
+    lamina::core::DeviceBuffer weights[kNemoSoaJobs];
+    if (!work.alloc(sizeof(Work)) || !norm.alloc((kWidth + 128) * sizeof(float)) ||
+        !seed.alloc(cap * 256 * sizeof(float)) || !cache.alloc(cap * 1280) ||
+        !scratch.alloc(attention_scratch_bytes(cap)) || !positions.alloc(cap * sizeof(int))) std::exit(1);
+    auto* w = work.as<Work>();
+    auto& a = w->mqa;
+    float* result[] = {a.q, a.k, a.v, a.tmp, a.iw, a.iq};
+    std::mt19937 rng(693);
+    const auto random_float = [&] { return float(int(rng() % 2001) - 1000) / 2000.f; };
+    std::vector<float> x(cap * 256);
+    for (float& f : x) f = random_float();
+    check(cudaMemcpy(seed.get(), x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    check(cudaMemcpy(w->x, x.data(), max_rows * kWidth * sizeof(float), cudaMemcpyHostToDevice));
+    std::vector<float> affine(kWidth + 128);
+    for (float& f : affine) f = 1.f + random_float() * 0.25f;
+    check(cudaMemcpy(norm.get(), affine.data(), affine.size() * sizeof(float), cudaMemcpyHostToDevice));
+    std::vector<int> pos(cap);
+    for (int i = 0; i < cap; ++i) pos[i] = i;
+    check(cudaMemcpy(positions.get(), pos.data(), pos.size() * sizeof(int), cudaMemcpyHostToDevice));
+
+    NemoSoaJob jobs[max_layers][kNemoSoaJobs]{};
+    bool soa[kNemoSoaJobs]{};
+    for (int j = 0; j < kNemoSoaJobs; ++j) {
+        const int type = q8_weights ? GgmlType::Q8_0 : mixed_types[j];
+        const size_t row = type == GgmlType::F32 ? kWidth * sizeof(float) : iq_row_bytes(type, kWidth);
+        const size_t bytes = row * outputs[j];
+        soa[j] = j < 3 || (q8_weights && j != 4);
+        std::vector<uint8_t> raw(bytes);
+        if (type == GgmlType::F32) {
+            for (size_t i = 0; i < bytes; i += sizeof(float)) {
+                const float f = random_float();
+                std::memcpy(raw.data() + i, &f, sizeof(f));
+            }
+        } else if (type == GgmlType::BF16) {
+            for (size_t i = 0; i < bytes; i += sizeof(uint16_t)) {
+                const float f = random_float();
+                uint32_t bits;
+                std::memcpy(&bits, &f, sizeof(bits));
+                const uint16_t b = uint16_t(bits >> 16);
+                std::memcpy(raw.data() + i, &b, sizeof(b));
+            }
+        } else {
+            for (auto& b : raw) b = uint8_t(rng());
+            const size_t block = q8_weights ? lamina::kQ8_0Bytes : iq_row_bytes(type, 256);
+            for (size_t off = 0; off < bytes; off += block) raw[off + 1] = 0x14;
+        }
+        lamina::core::DeviceBuffer input;
+        if (!input.alloc(bytes) || !weights[j].alloc(bytes * layers)) std::exit(1);
+        check(cudaMemcpyAsync(input.get(), raw.data(), bytes, cudaMemcpyHostToDevice, stream));
+        for (int l = 0; l < layers; ++l) {
+            auto* dst = weights[j].as<uint8_t>() + bytes * l;
+            if (soa[j]) nemo_repack_iq_soa(type, input.get(), dst, kWidth, outputs[j], stream);
+            else check(cudaMemcpyAsync(dst, input.get(), bytes, cudaMemcpyDeviceToDevice, stream));
+            jobs[l][j] = {dst, result[j], type, outputs[j]};
+        }
+        check(cudaStreamSynchronize(stream));
+    }
+
+    auto project = [&](int l, int rows, bool sparse, bool fuse) {
+        auto single = [&](int j, const float* input) {
+            const auto& job = jobs[l][j];
+            if (soa[j]) nemo_iq_mmvq_soa(job.type, job.weights, w->q8_1, job.out, kWidth, job.outputs, rows, stream);
+            else if (job.type == GgmlType::BF16)
+                bf16_gemv_rows(input, static_cast<const uint16_t*>(job.weights), job.out, kWidth, job.outputs, rows, stream);
+            else if (job.type == GgmlType::F32)
+                f32_gemv_rows(input, static_cast<const float*>(job.weights), job.out, kWidth, job.outputs, rows, stream);
+            else native_mmvq(job.type, job.weights, w->q8_1, job.out, kWidth, job.outputs, rows, stream);
+        };
+        native_quantize_q8_1(w->x, w->q8_1, kWidth, rows, stream);
+        NemoSoaJob batch[kNemoSoaJobs];
+        int count = 0;
+        for (int j = 0; j < (sparse ? 5 : 4); ++j) {
+            if (fuse && soa[j]) batch[count++] = jobs[l][j];
+            else single(j, w->x);
+        }
+        if (count) nemo_iq_mmvq_soa_jobs(batch, count, w->q8_1, kWidth, rows, stream);
+        layernorm_affine_rows(a.tmp, norm.as<float>() + kWidth, nullptr, rows, 128, eps, a.ik, stream);
+        if (sparse) {
+            layernorm_affine_rows(w->x, norm.as<float>(), nullptr, rows, kWidth, eps, a.tmp, stream);
+            if (q8_weights) native_quantize_q8_1(a.tmp, w->q8_1, kWidth, rows, stream);
+            single(5, a.tmp);
+        }
+    };
+
+    for (int rows : {1, 3, 4, max_rows}) {
+        for (int bucket : {2048, cap}) {
+            const bool sparse = bucket > 2048;
+            for (bool fp8 : {false, true}) {
+                const size_t row_bytes = fp8 ? kFp8RowBytes : 1280;
+                auto run = [&](bool fuse) {
+                    // Restore the same prefix and use the same attention schedule in both runs.
+                    check(cudaMemsetAsync(cache.get(), 0, cap * row_bytes, stream));
+                    attention_store(positions.as<int>(), seed.as<float>(), seed.as<float>(), seed.as<float>(),
+                                    cache.as<uint16_t>(), bucket - rows, stream, fp8);
+                    project(0, rows, sparse, fuse);
+                    attention(positions.as<int>() + bucket - rows, cap, bucket, a.q, a.k, a.v, a.iq, a.ik, a.iw,
+                              cache.as<uint16_t>(), scratch.get(), a.y, stream, rows, fp8, w);
+                    std::vector<float> y(rows * 4096);
+                    std::vector<uint8_t> kv(bucket * row_bytes);
+                    check(cudaMemcpyAsync(y.data(), a.y, y.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                    check(cudaMemcpyAsync(kv.data(), cache.get(), kv.size(), cudaMemcpyDeviceToHost, stream));
+                    check(cudaStreamSynchronize(stream));
+                    return std::make_pair(std::move(y), std::move(kv));
+                };
+                const auto [ref, ref_kv] = run(false);
+                const auto [actual, actual_kv] = run(true);
+                if (std::memcmp(ref.data(), actual.data(), ref.size() * sizeof(float)) || ref_kv != actual_kv ||
+                    !std::all_of(actual.begin(), actual.end(), [](float v) { return std::isfinite(v); })) {
+                    std::fprintf(stderr, "DSA projection parity failed (%s, rows %d, bucket %d, FP8 %d)\n",
+                                 q8_weights ? "Q8_0" : "mixed IQ", rows, bucket, fp8);
+                    std::exit(1);
+                }
+            }
+            if (benchmark) {
+                const char* label = q8_weights ? (sparse ? "DSA Q8_0 sparse" : "DSA Q8_0 dense")
+                                               : (sparse ? "DSA mixed IQ sparse" : "DSA mixed IQ dense");
+                benchmark_layer_graphs(stream, label, rows, layers, [&](int l, bool fuse) { project(l, rows, sparse, fuse); });
+            }
+        }
+    }
+}
+
 // A partial final stripe must see raw history from the preceding stripe.
 // Compare the result and all recurrent state with short sequential calls.
 void compare_history(cudaStream_t stream) {
@@ -378,9 +735,32 @@ void compare_cold(int k, int n, cudaStream_t stream) {
 #endif
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     cudaStream_t stream;
     check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    const bool bench_dsa = argc == 2 && std::strcmp(argv[1], "--bench-dsa-projections") == 0;
+    if (bench_dsa || (argc == 2 && std::strcmp(argv[1], "--test-dsa-projections") == 0)) {
+        compare_dsa_projections(stream, false, bench_dsa);
+        compare_dsa_projections(stream, true, bench_dsa);
+        std::puts("DSA attention outputs and KV cache match bitwise");
+        check(cudaStreamDestroy(stream));
+        return 0;
+    }
+    const bool bench_recurrence = argc == 2 && std::strcmp(argv[1], "--bench-gdp-recurrence") == 0;
+    if (bench_recurrence || (argc == 2 && std::strcmp(argv[1], "--test-gdp-recurrence") == 0)) {
+        compare_gdp_recurrence(stream, bench_recurrence);
+        std::puts("GDP recurrence outputs, live state and verification snapshots match bitwise");
+        check(cudaStreamDestroy(stream));
+        return 0;
+    }
+    const bool benchmark = argc == 2 && std::strcmp(argv[1], "--bench-gdp-projections") == 0;
+    if (benchmark || (argc == 2 && std::strcmp(argv[1], "--test-gdp-projections") == 0)) {
+        compare_gdp_projections(stream, false, benchmark);
+        compare_gdp_projections(stream, true, benchmark);
+        std::puts("GDP projections, mixer outputs, recurrent state and verification snapshots match bitwise");
+        check(cudaStreamDestroy(stream));
+        return 0;
+    }
     for (int type : {GgmlType::IQ3_XXS, GgmlType::IQ2_S, GgmlType::IQ3_S})
         compare(type, 3072, 513, 8, false, stream);
     for (int k : {768, 3072}) compare(GgmlType::Q8_0, k, 513, 8, false, stream);

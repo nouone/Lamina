@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -315,8 +316,39 @@ private:
     } mtp_cache_;
     std::unique_ptr<CpuPool> pool_;
 
+    // Per-phase timing for the decode step (LAMINA_NEMO_PROF=1). Off by default.
+    struct PhaseProf {
+        static constexpr int kMaxMarks = kNBlocks * 5 + 16;
+        static constexpr int kMaxBuckets = 8;
+        bool on = false;
+        cudaEvent_t ev[kMaxMarks]{};
+        const char* label[kMaxMarks]{};
+        const char* bname[kMaxBuckets]{};
+        double dec_ms[kMaxBuckets]{};
+        double pp_ms[kMaxBuckets]{};
+        double dec_total_ms = 0.0;
+        double pp_total_ms = 0.0;
+        int64_t dec_tokens = 0;
+        int64_t pp_tokens = 0;
+        double wall_decode_ms = 0.0;
+        double host_cpu_ms = 0.0;
+        int64_t host_cpu_calls = 0;
+        int n_buckets = 0;
+        int n_marks = 0;
+        void create();
+        void release();
+        void mark(const char* l, cudaStream_t s);
+        void flush(cudaStream_t s, int n);
+    } prof_;
+
     void qmat_linear(const QMat& mat, const float* x, float* out, int n, uint8_t* q8_1, cudaStream_t st);
     void qmat_linear_preq(const QMat& mat, const float* x, const uint8_t* q8_1, float* out, int n, cudaStream_t st);
+    // 1..4 rows through row-major Q8_0 matrices (QMat::rows) that share the input x, in one launch.
+    struct Projection {
+        const QMat* mat;
+        float* out;
+    };
+    void project_rows(std::initializer_list<Projection> jobs, const float* x, int n, bool relu2 = false);
     void embed_tokens(const int* d_toks, float* d_out, int n, cudaStream_t st);
     struct BlockGraph {
         lamina::core::GraphExec exec;

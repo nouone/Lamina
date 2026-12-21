@@ -1,3 +1,4 @@
+#include <immintrin.h>
 // src/nemochonk/nemo_engine.cpp - Forward pass, 3-way concurrent MoE (GPU0 + Peer GPU1 + CPU AVX2),
 // and 3-token MTP speculative decoding for NemoChonk Nano in Lamina.
 #include "nemo_engine.hpp"
@@ -10,6 +11,7 @@
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/nemo_prompt.hpp"
+#include "lamina/kernels/nemo_q8_rows.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/cpu_arch.hpp"
 
@@ -19,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -78,6 +81,7 @@ void cpu_dot_rows(int w_type, const uint8_t* w, size_t row_bytes, int n_in,
 // Weight unpacking pays off for large token batches only. Smaller
 // verify and decode products retain the existing vector kernels.
 constexpr int mma_min_rows = 48;
+constexpr int rows_mma_min = 32;   // where the tensor cores pass batches of four rows (nemo_q8_rows_parity --bench)
 
 bool packed_iq(const QMat& mat) {
     return mat.type == GgmlType::IQ3_XXS || mat.type == GgmlType::IQ2_S || mat.type == GgmlType::IQ3_S;
@@ -89,7 +93,7 @@ bool packed_iq(const QMat& mat) {
 
 static inline void cpu_relax() {
 #if defined(__x86_64__) || defined(_M_X64)
-    __builtin_ia32_pause();
+    _mm_pause();
 #endif
 }
 
@@ -187,6 +191,81 @@ void CpuPool::parallel_for(int n_tasks, const std::function<void(int task_id, in
     // Wait for work, including every callback in flight, without waiting for
     // preempted workers that never acquired a ticket.
     while (done_count_.load(std::memory_order_acquire) < n_tasks) cpu_relax();
+}
+
+// ---- Per-phase decode profiling (LAMINA_NEMO_PROF=1) ----
+
+void NemoEngine::PhaseProf::create() {
+    on = true;
+    for (int i = 0; i < kMaxMarks; ++i) cudaEventCreateWithFlags(&ev[i], cudaEventDefault);
+}
+
+void NemoEngine::PhaseProf::release() {
+    if (!on) return;
+    for (int i = 0; i < kMaxMarks; ++i) {
+        if (ev[i]) cudaEventDestroy(ev[i]);
+        ev[i] = nullptr;
+    }
+    on = false;
+}
+
+void NemoEngine::PhaseProf::mark(const char* l, cudaStream_t s) {
+    if (!on || n_marks + 1 >= kMaxMarks) return;
+    label[n_marks] = l;
+    cudaEventRecord(ev[n_marks], s);
+    ++n_marks;
+}
+
+void NemoEngine::PhaseProf::flush(cudaStream_t s, int n) {
+    if (!on || n_marks < 2) return;
+    cudaEventRecord(ev[n_marks], s);
+    cudaEventSynchronize(ev[n_marks]);
+    const bool decode = (n <= kMaxVerify);
+    double win[kMaxBuckets]{};
+    double total = 0.0;
+    for (int i = 0; i < n_marks; ++i) {
+        float ms = 0.f;
+        cudaEventElapsedTime(&ms, ev[i], ev[i + 1]);
+        const double d = double(ms);
+        total += d;
+        const char* l = label[i] ? label[i] : "?";
+        int b = 0;
+        for (; b < n_buckets; ++b)
+            if (std::strcmp(bname[b], l) == 0) break;
+        if (b == n_buckets && n_buckets < kMaxBuckets) {
+            bname[n_buckets] = l;
+            win[n_buckets] = 0.0;
+            ++n_buckets;
+        }
+        if (b < kMaxBuckets) win[b] += d;
+    }
+    n_marks = 0;
+    // Prefill chunks and decode steps are timed separately: a 1024-row chunk
+    // averages over many tokens and would swamp the per-token decode split.
+    double* acc = decode ? dec_ms : pp_ms;
+    double* tot = decode ? &dec_total_ms : &pp_total_ms;
+    int64_t* cnt = decode ? &dec_tokens : &pp_tokens;
+    for (int b = 0; b < n_buckets; ++b) acc[b] += win[b];
+    *tot += total;
+    *cnt += n;
+    // Print a window every 64 decode tokens (or 4096 prefill tokens).
+    const int64_t want = decode ? 64 : 4096;
+    if (*cnt >= want) {
+        const double c = double(*cnt);
+        std::fprintf(stderr, "[nemo-prof] %s: %.3f ms/token over %lld tokens\n",
+                     decode ? "decode" : "prefill", *tot / c, (long long)*cnt);
+        for (int b = 0; b < n_buckets; ++b)
+            std::fprintf(stderr, "[nemo-prof]   %-12s %8.3f ms/token (%5.1f%% of forward)\n",
+                         bname[b], acc[b] / c, *tot > 0.0 ? 100.0 * acc[b] / *tot : 0.0);
+        if (decode && host_cpu_calls > 0)
+            std::fprintf(stderr, "[nemo-prof]   %-12s %8.3f ms/token blocked in the CPU tier (%lld calls)\n",
+                         "cpu_tier", host_cpu_ms / c, (long long)host_cpu_calls);
+        for (int b = 0; b < n_buckets; ++b) acc[b] = 0.0;
+        *tot = 0.0;
+        *cnt = 0;
+        host_cpu_ms = 0.0;
+        host_cpu_calls = 0;
+    }
 }
 
 // ---- PeerBuffers ----
@@ -322,6 +401,7 @@ void NemoEngine::init(std::unique_ptr<NemoModel> model, int ctx, bool fp8, bool 
     cpu_inputs_.reserve(kPromptChunk * 1024);
     cpu_hidden_.reserve(kTopK * kMaxVerify * 4608);
     pool_ = std::make_unique<CpuPool>(threads);
+    if (const char* p = std::getenv("LAMINA_NEMO_PROF"); p && *p && *p != '0') prof_.create();
     if (const char* dp = std::getenv("LAMINA_DUMP_PROFILE"); dp && *dp) {
         dump_profile_path_ = dp;
         expert_counts_.assign(size_t(kMoeLayers) * kExperts, 0);
@@ -357,6 +437,7 @@ NemoEngine::~NemoEngine() {
     }
     cudaSetDevice(m->gpu0);
     if (stream_) cudaStreamSynchronize(stream_);
+    prof_.release();
     if (scatter_stream_) cudaStreamSynchronize(scatter_stream_);
     if (cold_.stream) cudaStreamSynchronize(cold_.stream);
     for (auto& row : graphs_)
@@ -430,6 +511,20 @@ void NemoEngine::qmat_linear(const QMat& mat, const float* x, float* out, int n,
         f16_gemv_rows(x, static_cast<const uint16_t*>(mat.data), out, mat.n_in, mat.n_out, n, st);
         return;
     }
+    if (mat.rows) {
+        if (n >= rows_mma_min && st == stream_) {
+            lamina::kernels::nemo_tc_pack_act(x, w_->mid, mat.n_in, n, false, st);
+            lamina::kernels::nemo_q8_rows_tc(mat.data, w_->mid, out, mat.n_in, mat.n_out, n, st);
+            return;
+        }
+        for (int off = 0; off < n; off += lamina::kernels::kNemoQ8Rows) {
+            const int cur = std::min(lamina::kernels::kNemoQ8Rows, n - off);
+            const lamina::kernels::NemoQ8Job job{mat.data, out + size_t(off) * mat.n_out, mat.n_out};
+            lamina::kernels::nemo_q8_rows_pack(x + size_t(off) * mat.n_in, q8_1, mat.n_in, cur, false, st);
+            lamina::kernels::nemo_q8_rows_mul(&job, 1, q8_1, mat.n_in, cur, st);
+        }
+        return;
+    }
     const bool use_native = lamina::kernels::native_mmvq_supported(mat.type);
     if (n == 2 && st == stream_ && (packed_iq(mat) || (mat.soa && mat.type == GgmlType::Q8_0)) &&
         (mat.n_in <= 4096 || mat.type == GgmlType::IQ3_S)) {
@@ -483,12 +578,26 @@ void NemoEngine::qmat_linear_preq(const QMat& mat, const float* x, const uint8_t
         f16_gemv_rows(x, static_cast<const uint16_t*>(mat.data), out, mat.n_in, mat.n_out, n, st);
         return;
     }
+    if (mat.rows) throw std::runtime_error("nemochonk: a row-major matrix needs row-major activations");
     if (mat.soa)
         lamina::kernels::nemo_iq_mmvq_soa(mat.type, mat.data, q8_1, out, mat.n_in, mat.n_out, n, st);
     else if (lamina::kernels::native_mmvq_supported(mat.type))
         lamina::kernels::native_mmvq(mat.type, mat.data, q8_1, out, mat.n_in, mat.n_out, n, st);
     else
         lamina::kernels::iq_mmvq(mat.type, mat.data, q8_1, out, mat.n_in, mat.n_out, n, st);
+}
+
+void NemoEngine::project_rows(std::initializer_list<Projection> list, const float* x, int n, bool relu2) {
+    lamina::kernels::NemoQ8Job jobs[lamina::kernels::kNemoQ8Jobs];
+    const int n_in = list.begin()->mat->n_in;
+    int count = 0;
+    for (const Projection& p : list) {
+        if (!p.mat->rows || p.mat->n_in != n_in || count == lamina::kernels::kNemoQ8Jobs)
+            throw std::runtime_error("nemochonk: projections cannot share a launch");
+        jobs[count++] = {p.mat->data, p.out, p.mat->n_out};
+    }
+    lamina::kernels::nemo_q8_rows_pack(x, w_->q8_1, n_in, n, relu2, stream_);
+    lamina::kernels::nemo_q8_rows_mul(jobs, count, w_->q8_1, n_in, n, stream_);
 }
 
 void NemoEngine::embed_tokens(const int* d_toks, float* d_out, int n, cudaStream_t st) {
@@ -569,13 +678,23 @@ void NemoEngine::cpu_experts(const ExpertLayer& el, int n, int dst_offset, const
                      hqs, batch.rows, outs, r0, r0 + step);
     };
     if (stripes == 1) {
+        const auto t0 = std::chrono::steady_clock::now();
         pool_->parallel_for(jobs, [&](int task, int tid) {
             up(task, tid);
             down(task, tid);
         }, launch);
+        if (prof_.on && n <= kMaxVerify) {
+            prof_.host_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            ++prof_.host_cpu_calls;
+        }
     } else {
+        const auto t0 = std::chrono::steady_clock::now();
         pool_->parallel_for(jobs * stripes, up, launch);
         pool_->parallel_for(jobs * stripes, down);
+        if (prof_.on && n <= kMaxVerify) {
+            prof_.host_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            ++prof_.host_cpu_calls;
+        }
     }
 }
 
@@ -990,8 +1109,9 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
     // Batch experts with >= 4 tokens through grouped INT8 TC (128x32 tiles, fused relu2);
     // route tiny 1..3-token tails through nemo_prompt_iq3_xxs.
     const bool grouped = el.up_type == GgmlType::IQ3_XXS && el.down_type == GgmlType::IQ3_XXS;
+    const bool mxfp4 = el.up_type == GgmlType::MXFP4 && el.down_type == GgmlType::MXFP4;
     const bool exp_soa = grouped && m->gpu_experts_soa;
-    const bool use_tc_moe = grouped && (n >= 32 || (exp_soa && n >= 8));
+    const bool use_tc_moe = mxfp4 || (grouped && (n >= 32 || (exp_soa && n >= 8)));
     auto launch_groups = [&](const std::vector<Group>& groups, const float* latent,
                              uint8_t* xq, uint8_t* xtc, bool lat_tc_already_packed,
                              uint8_t* hq, void* tc_hid, int max_hid_rows,
@@ -1018,7 +1138,8 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
                 }
             };
 
-            const int tc_min = (slots && !exp_soa) ? 8 : 4;
+            // MXFP4 tiles of any size take the tensor-core path; IQ3_XXS needs >= 4 rows.
+    const int tc_min = mxfp4 ? 1 : ((slots && !exp_soa) ? 8 : 4);
             for (const auto& group : groups) {
                 const int rows = int(group.slots.size());
                 if (rows < tc_min) {
@@ -1052,10 +1173,17 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
                 ck(cudaMemcpyAsync(dmeta->dsts, hmeta->dsts, size_t(total_rows) * sizeof(int32_t),
                                    cudaMemcpyHostToDevice, st), "tc moe dsts");
                 for (const auto& sp : spans) {
-                    nemo_tc_moe_up_iq3_xxs(dmeta->up + sp.tile_off, sp.tile_cnt, dmeta->toks + sp.row_off,
-                                           xtc, n, tc_hid, sp.row_cnt, st, exp_soa);
-                    nemo_tc_moe_down_iq3_xxs(dmeta->down + sp.tile_off, sp.tile_cnt, dmeta->dsts + sp.row_off,
-                                             tc_hid, sp.row_cnt, dst, st, exp_soa);
+                    if (mxfp4) {
+                        nemo_tc_moe_up_mxfp4(dmeta->up + sp.tile_off, sp.tile_cnt, dmeta->toks + sp.row_off,
+                                             xtc, n, tc_hid, sp.row_cnt, st);
+                        nemo_tc_moe_down_mxfp4(dmeta->down + sp.tile_off, sp.tile_cnt, dmeta->dsts + sp.row_off,
+                                               tc_hid, sp.row_cnt, dst, st);
+                    } else {
+                        nemo_tc_moe_up_iq3_xxs(dmeta->up + sp.tile_off, sp.tile_cnt, dmeta->toks + sp.row_off,
+                                               xtc, n, tc_hid, sp.row_cnt, st, exp_soa);
+                        nemo_tc_moe_down_iq3_xxs(dmeta->down + sp.tile_off, sp.tile_cnt, dmeta->dsts + sp.row_off,
+                                                 tc_hid, sp.row_cnt, dst, st, exp_soa);
+                    }
                 }
             }
 
@@ -1245,7 +1373,7 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
         ck(cudaMemcpyAsync(peer_.d1_latent, h_latent_, size_t(n) * kExpertLatent * sizeof(float),
                            cudaMemcpyHostToDevice, peer_.stream), "peer lat h2d");
         if (!g1.empty()) {
-            if (grouped) {
+            if (grouped || mxfp4) {
                 launch_groups(g1, peer_.d1_latent, peer_.d1_lat_q8, peer_.d1_lat_tc, false,
                               peer_.d1_moe_hq8, peer_.d1_tc_hid, PeerBuffers::tc_max_hid_rows,
                               peer_.h1_tc_meta, peer_.d1_tc_meta, peer_.d1_mid,
@@ -1257,7 +1385,7 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
             lamina::kernels::nemo_tc_pack_act(peer_.d1_latent, peer_.d1_lat_tc, kExpertLatent, n, false, peer_.stream);
         }
         int out_pos = int(peer_slots.size());
-        if (!grouped) {
+        if (!(grouped || mxfp4)) {
             for (const Group& grp : g1) {
                 const uint8_t* blob = el.ptr[grp.expert];
                 const QMat up_m{blob, el.up_type, kExpertLatent, kExpertHidden, el.up_row};
@@ -1362,13 +1490,13 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
 
     // Main GPU experts follow the mixer on the same stream.
     constexpr int kMainTcMaxHidRows = int(sizeof(Work::mid) / ((kExpertHidden / 32) * 36));
-    if (!g0.empty() && grouped)
+    if (!g0.empty() && (grouped || mxfp4))
         launch_groups(g0, w_->latent, d0_lat_q8_, d0_lat_tc_, use_tc_moe,
                       d0_moe_hq8_, w_->mid, kMainTcMaxHidRows,
                       h0_tc_meta_, d0_tc_meta_, w_->mid, w_->partial, stream_, nullptr);
     else if (!g0.empty() && preq_multi)
         lamina::kernels::native_quantize_q8_1(w_->latent, d0_lat_q8_, kExpertLatent, n, stream_);
-    if (!grouped) {
+    if (!(grouped || mxfp4)) {
         for (const Group& grp : g0) {
             const uint8_t* blob = el.ptr[grp.expert];
             const QMat up_m{blob, el.up_type, kExpertLatent, kExpertHidden, el.up_row};
@@ -1684,6 +1812,7 @@ void NemoEngine::run_block(int bi, int bucket, int n, bool save_snapshots) {
     if (b.is_moe) {
         // Routing reads the pre-mixer shortcut. Queue its copies first so the host and
         // peer can start as soon as they finish, while the mixer runs on this stream.
+        if (prof_.on) prof_.mark("route", stream_);
         if (!(fuse_cross && bi > 0))
             read_wide_pair(streams, b.shortcut, b.mixer, w_->skip, w_->x, n, m->hp.rms_eps, stream_);
         qmat_linear(b.router, w_->skip, w_->scores, n, w_->q8_1, stream_);
@@ -1698,6 +1827,7 @@ void NemoEngine::run_block(int bi, int bucket, int n, bool save_snapshots) {
     // Only capture the static region. Positions, recurrent state and KV live
     // at stable device addresses. Routing, host synchronization and varying
     // expert pointers stay outside capture. Verify graphs include snapshots.
+    if (prof_.on) prof_.mark("mixer", stream_);
     bool replay = false;
     if (use_graphs && (n == 1 || (save_snapshots && n <= kMaxVerify))) {
         auto& g = graphs_[n - 1][bi];
@@ -1721,7 +1851,9 @@ void NemoEngine::run_block(int bi, int bucket, int n, bool save_snapshots) {
     }
     if (!replay) run_mixer(b, bucket, n, save_snapshots, fuse_cross && bi > 0, next_blk, fuse_readout);
     if (b.is_moe) {
+        if (prof_.on) prof_.mark("moe", stream_);
         run_moe_layer(b.moe_idx, n);
+        if (prof_.on) prof_.mark("ffn", stream_);
         rms_norm_rows(w_->mixture, b.latent_norm, n, kExpertLatent, m->hp.rms_eps, w_->normed, stream_);
         qmat_linear(b.up, w_->normed, w_->routed, n, w_->q8_1, stream_);
         if (next_blk && next_blk->is_moe) {
@@ -1754,7 +1886,9 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
                (mat.type == GgmlType::Q8_0 && mat.n_in % 32 == 0);
     };
     auto proj_tc = [&](const QMat& mat, const float* x, float* out) {
-        if (tc_ok(mat))
+        if (mat.rows)
+            lamina::kernels::nemo_q8_rows_tc(mat.data, w_->mid, out, mat.n_in, mat.n_out, n, stream_);
+        else if (tc_ok(mat))
             lamina::kernels::nemo_tc_dense(mat.type, mat.data, w_->mid, out, mat.n_in, mat.n_out, n, stream_, mat.soa);
         else
             qmat_linear(mat, x, out, n, w_->q8_1, stream_);
@@ -1762,7 +1896,10 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
     if (!b.is_moe && !skip_mixer_read) read_wide(streams, b.mixer, w_->x, n, m->hp.rms_eps, stream_);
     if (b.is_gdp) {
         DeltaWork* d = &w_->delta;
-        if (n == 2) {
+        if (b.q.rows && n <= lamina::kernels::kNemoQ8Rows) {
+            project_rows({{&b.k, d->k}, {&b.v, d->v}, {&b.q, d->q}, {&b.delta.gate, d->gate},
+                          {&b.delta.beta, d->beta}, {&b.delta.decay, d->decay}}, w_->x, n);
+        } else if (n == 2) {
             lamina::kernels::nemo_pack_pair(w_->x, packed_pair, kWidth, w_->q8_1, false, stream_);
             proj_pair(b.q, w_->x, d->q);
             proj_pair(b.k, w_->x, d->k);
@@ -1770,15 +1907,27 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
             proj_pair(b.delta.gate, w_->x, d->gate);
             proj_pair(b.delta.beta, w_->x, d->beta);
             proj_pair(b.delta.decay, w_->x, d->decay);
-        } else if (n <= 8) {
+        } else if (n <= 8 && !b.q.rows) {
             lamina::kernels::native_quantize_q8_1(w_->x, w_->q8_1, kWidth, n, stream_);
-            qmat_linear_preq(b.q, w_->x, w_->q8_1, d->q, n, stream_);
-            qmat_linear_preq(b.k, w_->x, w_->q8_1, d->k, n, stream_);
-            qmat_linear_preq(b.v, w_->x, w_->q8_1, d->v, n, stream_);
-            qmat_linear_preq(b.delta.gate, w_->x, w_->q8_1, d->gate, n, stream_);
-            qmat_linear_preq(b.delta.beta, w_->x, w_->q8_1, d->beta, n, stream_);
-            qmat_linear_preq(b.delta.decay, w_->x, w_->q8_1, d->decay, n, stream_);
-        } else if (n >= mma_min_rows) {
+            lamina::kernels::NemoSoaJob jobs[lamina::kernels::kNemoSoaJobs];
+            int count = 0;
+            auto project = [&](const QMat& mat, float* out) {
+                // The grouped launch pays off for short IQ batches and single-row Q8_0.
+                const bool fuse = (n <= 4 && packed_iq(mat)) || (n == 1 && mat.type == GgmlType::Q8_0);
+                if (fuse && mat.soa && mat.n_in == kWidth)
+                    jobs[count++] = {mat.data, out, mat.type, mat.n_out};
+                else
+                    qmat_linear_preq(mat, w_->x, w_->q8_1, out, n, stream_);
+            };
+            project(b.q, d->q);
+            project(b.k, d->k);
+            project(b.v, d->v);
+            project(b.delta.gate, d->gate);
+            project(b.delta.beta, d->beta);
+            project(b.delta.decay, d->decay);
+            if (count)
+                lamina::kernels::nemo_iq_mmvq_soa_jobs(jobs, count, w_->q8_1, kWidth, n, stream_);
+        } else if (n >= (b.q.rows ? rows_mma_min : mma_min_rows)) {
             lamina::kernels::nemo_tc_pack_act(w_->x, w_->mid, kWidth, n, false, stream_);
             proj_tc(b.q, w_->x, d->q);
             proj_tc(b.k, w_->x, d->k);
@@ -1786,7 +1935,7 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
             proj_tc(b.delta.gate, w_->x, d->gate);
             proj_tc(b.delta.beta, w_->x, d->beta);
             proj_tc(b.delta.decay, w_->x, d->decay);
-        } else if (n % 8 == 0 && !b.q.soa && !b.k.soa && !b.v.soa &&
+        } else if (n % 8 == 0 && !b.q.rows && !b.q.soa && !b.k.soa && !b.v.soa &&
                    !b.delta.gate.soa && !b.delta.beta.soa && !b.delta.decay.soa &&
                    packed_iq(b.q) && packed_iq(b.k) && packed_iq(b.v) &&
                    packed_iq(b.delta.gate) && packed_iq(b.delta.beta) && packed_iq(b.delta.decay)) {
@@ -1813,7 +1962,18 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
         qmat_linear(b.o, d->y, w_->update, n, w_->q8_1, stream_);
     } else {
         AttentionWork* a = &w_->mqa;
-        if (n == 2) {
+        if (b.q.rows && n <= lamina::kernels::kNemoQ8Rows) {
+            if (bucket > 2048)
+                project_rows({{&b.q, a->q}, {&b.k, a->k}, {&b.v, a->v}, {&b.index.k, a->tmp},
+                              {&b.index.weights, a->iw}}, w_->x, n);
+            else
+                project_rows({{&b.q, a->q}, {&b.k, a->k}, {&b.v, a->v}, {&b.index.k, a->tmp}}, w_->x, n);
+            layernorm_affine_rows(a->tmp, b.index.k_norm, b.index.k_bias, n, 128, m->hp.ln_eps, a->ik, stream_);
+            if (bucket > 2048) {
+                layernorm_affine_rows(w_->x, b.index.q_norm, b.index.q_bias, n, kWidth, m->hp.ln_eps, a->tmp, stream_);
+                qmat_linear(b.index.q, a->tmp, a->iq, n, w_->q8_1, stream_);
+            }
+        } else if (n == 2) {
             lamina::kernels::nemo_pack_pair(w_->x, packed_pair, kWidth, w_->q8_1, false, stream_);
             proj_pair(b.q, w_->x, a->q);
             proj_pair(b.k, w_->x, a->k);
@@ -1825,19 +1985,30 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
                 layernorm_affine_rows(w_->x, b.index.q_norm, b.index.q_bias, n, kWidth, m->hp.ln_eps, a->tmp, stream_);
                 qmat_linear(b.index.q, a->tmp, a->iq, n, w_->q8_1, stream_);
             }
-        } else if (n <= 8) {
+        } else if (n <= 8 && !b.q.rows) {
             lamina::kernels::native_quantize_q8_1(w_->x, w_->q8_1, kWidth, n, stream_);
-            qmat_linear_preq(b.q, w_->x, w_->q8_1, a->q, n, stream_);
-            qmat_linear_preq(b.k, w_->x, w_->q8_1, a->k, n, stream_);
-            qmat_linear_preq(b.v, w_->x, w_->q8_1, a->v, n, stream_);
-            qmat_linear_preq(b.index.k, w_->x, w_->q8_1, a->tmp, n, stream_);
+            lamina::kernels::NemoSoaJob jobs[lamina::kernels::kNemoSoaJobs];
+            int count = 0;
+            auto project = [&](const QMat& mat, float* out) {
+                if (mat.soa && mat.n_in == kWidth && (packed_iq(mat) || mat.type == GgmlType::Q8_0))
+                    jobs[count++] = {mat.data, out, mat.type, mat.n_out};
+                else
+                    qmat_linear_preq(mat, w_->x, w_->q8_1, out, n, stream_);
+            };
+            project(b.q, a->q);
+            project(b.k, a->k);
+            project(b.v, a->v);
+            project(b.index.k, a->tmp);
+            if (bucket > 2048) project(b.index.weights, a->iw);
+            if (count)
+                lamina::kernels::nemo_iq_mmvq_soa_jobs(jobs, count, w_->q8_1, kWidth, n, stream_);
             layernorm_affine_rows(a->tmp, b.index.k_norm, b.index.k_bias, n, 128, m->hp.ln_eps, a->ik, stream_);
             if (bucket > 2048) {
-                qmat_linear_preq(b.index.weights, w_->x, w_->q8_1, a->iw, n, stream_);
+                // The index query projects a normalized input and reuses the activation scratch.
                 layernorm_affine_rows(w_->x, b.index.q_norm, b.index.q_bias, n, kWidth, m->hp.ln_eps, a->tmp, stream_);
                 qmat_linear(b.index.q, a->tmp, a->iq, n, w_->q8_1, stream_);
             }
-        } else if (n >= mma_min_rows) {
+        } else if (n >= (b.q.rows ? rows_mma_min : mma_min_rows)) {
             lamina::kernels::nemo_tc_pack_act(w_->x, w_->mid, kWidth, n, false, stream_);
             proj_tc(b.q, w_->x, a->q);
             proj_tc(b.k, w_->x, a->k);
@@ -1873,15 +2044,20 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
         const bool q_w2 = (b.w2.type != lamina::GgmlType::F32 &&
                            b.w2.type != lamina::GgmlType::BF16 &&
                            b.w2.type != lamina::GgmlType::F16);
-        if (n == 2 && packed_iq(b.w2) && (width <= 4096 || b.w2.type == GgmlType::IQ3_S)) {
+        if (b.w2.rows && n <= lamina::kernels::kNemoQ8Rows) {
+            project_rows({{&b.w2, w_->update}}, w_->hidden, n, true);
+        } else if (n == 2 && packed_iq(b.w2) && (width <= 4096 || b.w2.type == GgmlType::IQ3_S)) {
             lamina::kernels::nemo_pack_pair(w_->hidden, packed_pair, width, nullptr, true, stream_);
             lamina::kernels::nemo_pair_dense(b.w2.type, b.w2.data, packed_pair, w_->update, width, kWidth, stream_, b.w2.soa);
-        } else if (n <= 8 && q_w2) {
+        } else if (n <= 8 && q_w2 && !b.w2.rows) {
             lamina::kernels::nemo_clamped_relu2_q8_1(w_->hidden, int64_t(width) * n, w_->q8_1, stream_);
             qmat_linear_preq(b.w2, w_->hidden, w_->q8_1, w_->update, n, stream_);
-        } else if (n >= mma_min_rows && tc_ok(b.w2)) {
+        } else if (n >= (b.w2.rows ? rows_mma_min : mma_min_rows) && tc_ok(b.w2)) {
             lamina::kernels::nemo_tc_pack_act(w_->hidden, w_->mid, width, n, true, stream_);
-            lamina::kernels::nemo_tc_dense(b.w2.type, b.w2.data, w_->mid, w_->update, width, kWidth, n, stream_, b.w2.soa);
+            if (b.w2.rows)
+                lamina::kernels::nemo_q8_rows_tc(b.w2.data, w_->mid, w_->update, width, kWidth, n, stream_);
+            else
+                lamina::kernels::nemo_tc_dense(b.w2.type, b.w2.data, w_->mid, w_->update, width, kWidth, n, stream_, b.w2.soa);
         } else {
             clamped_relu2(w_->hidden, width * n, stream_);
             qmat_linear(b.w2, w_->hidden, w_->update, n, w_->q8_1, stream_);
@@ -1926,6 +2102,7 @@ void NemoEngine::forward(const int32_t* tokens, int n, int n_logits, bool save_s
 
     embed_tokens(d_tokens_, d_emb_buf_, n, stream_);
     embed_copy_to_streams(d_emb_buf_, w_, n, stream_);
+    if (prof_.on) prof_.mark("start", stream_);
 
     int bkt = 2048;
     while (bkt < int(pos) + n) bkt *= 2;
@@ -1936,6 +2113,7 @@ void NemoEngine::forward(const int32_t* tokens, int n, int n_logits, bool save_s
     for (int bi = 0; bi < kNBlocks; ++bi) run_block(bi, bucket, n, save_snapshots && n > 1);
 
     // Readout hidden states for all n rows (already fused into block 39 for n > kMaxVerify).
+    if (prof_.on) prof_.mark("head", stream_);
     if (n <= kMaxVerify)
         read_wide(&w_->streams[0][0], m->readout, d_last_h_, n, m->hp.rms_eps, stream_);
     if (n_logits > 0) {
@@ -1943,6 +2121,7 @@ void NemoEngine::forward(const int32_t* tokens, int n, int n_logits, bool save_s
         qmat_linear(m->head, d_last_h_ + size_t(first) * kWidth, d_logits_, n_logits, w_->q8_1, stream_);
     }
     pos += n;
+    if (prof_.on) prof_.flush(stream_, n);
 }
 
 int32_t NemoEngine::sample(const lamina::kernels::SamplerParams& sp, int row, const std::vector<int32_t>& hist) {
@@ -1987,7 +2166,8 @@ void NemoEngine::mtp_prefill_cache(const int32_t* tokens, const float* d_h_rows,
         if (cur >= mma_min_rows && (mtp_tc_ok(b.k) || mtp_tc_ok(b.v) || mtp_tc_ok(b.index.k))) {
             lamina::kernels::nemo_tc_pack_act(w_->routed, w_->mid, kWidth, cur, false, stream_);
             auto run_p = [&](const QMat& mat, float* out) {
-                if (mtp_tc_ok(mat)) lamina::kernels::nemo_tc_dense(mat.type, mat.data, w_->mid, out, kWidth, mat.n_out, cur, stream_, mat.soa);
+                if (mat.rows) lamina::kernels::nemo_q8_rows_tc(mat.data, w_->mid, out, kWidth, mat.n_out, cur, stream_);
+                else if (mtp_tc_ok(mat)) lamina::kernels::nemo_tc_dense(mat.type, mat.data, w_->mid, out, kWidth, mat.n_out, cur, stream_, mat.soa);
                 else qmat_linear(mat, w_->routed, out, cur, w_->q8_1, stream_);
             };
             run_p(b.k, a.k);
@@ -2025,19 +2205,26 @@ int32_t NemoEngine::mtp_draft_one(int32_t token, const float* d_h_in, int mtp_po
         ck(cudaMemcpyAsync(h_latent_, w_->latent, kExpertLatent * sizeof(float), cudaMemcpyDeviceToHost, stream_), "mtp lat");
     ck(cudaEventRecord(route_ready_, stream_), "mtp record route");
 
-    rms_norm_rows(w_->update, b.mixer.norm, 1, kWidth, m->hp.rms_eps, w_->routed, stream_);
-    lamina::kernels::native_quantize_q8_1(w_->routed, w_->q8_1, kWidth, 1, stream_);
-    qmat_linear_preq(b.q, w_->routed, w_->q8_1, a.q, 1, stream_);
-    qmat_linear_preq(b.k, w_->routed, w_->q8_1, a.k, 1, stream_);
-    qmat_linear_preq(b.v, w_->routed, w_->q8_1, a.v, 1, stream_);
-    qmat_linear_preq(b.index.k, w_->routed, w_->q8_1, a.tmp, 1, stream_);
-    layernorm_affine_rows(a.tmp, b.index.k_norm, b.index.k_bias, 1, 128, m->hp.ln_eps, a.ik, stream_);
-
     int bkt = 2048;
     while (bkt <= mtp_pos) bkt *= 2;
     const int bucket = std::min(bkt, max_ctx);
+    rms_norm_rows(w_->update, b.mixer.norm, 1, kWidth, m->hp.rms_eps, w_->routed, stream_);
+    if (b.q.rows) {
+        if (bucket > 2048)
+            project_rows({{&b.q, a.q}, {&b.k, a.k}, {&b.v, a.v}, {&b.index.k, a.tmp}, {&b.index.weights, a.iw}},
+                         w_->routed, 1);
+        else
+            project_rows({{&b.q, a.q}, {&b.k, a.k}, {&b.v, a.v}, {&b.index.k, a.tmp}}, w_->routed, 1);
+    } else {
+        lamina::kernels::native_quantize_q8_1(w_->routed, w_->q8_1, kWidth, 1, stream_);
+        qmat_linear_preq(b.q, w_->routed, w_->q8_1, a.q, 1, stream_);
+        qmat_linear_preq(b.k, w_->routed, w_->q8_1, a.k, 1, stream_);
+        qmat_linear_preq(b.v, w_->routed, w_->q8_1, a.v, 1, stream_);
+        qmat_linear_preq(b.index.k, w_->routed, w_->q8_1, a.tmp, 1, stream_);
+        if (bucket > 2048) qmat_linear_preq(b.index.weights, w_->routed, w_->q8_1, a.iw, 1, stream_);
+    }
+    layernorm_affine_rows(a.tmp, b.index.k_norm, b.index.k_bias, 1, 128, m->hp.ln_eps, a.ik, stream_);
     if (bucket > 2048) {
-        qmat_linear_preq(b.index.weights, w_->routed, w_->q8_1, a.iw, 1, stream_);
         layernorm_affine_rows(w_->routed, b.index.q_norm, b.index.q_bias, 1, kWidth, m->hp.ln_eps, a.tmp, stream_);
         qmat_linear(b.index.q, a.tmp, a.iq, 1, w_->q8_1, stream_);
     }
@@ -2049,7 +2236,9 @@ int32_t NemoEngine::mtp_draft_one(int32_t token, const float* d_h_in, int mtp_po
 
     // Finish the shared expert while the CPU processes the routed experts.
     qmat_linear(b.w1, w_->x, w_->hidden, 1, w_->q8_1, stream_);
-    if (b.w2.type != lamina::GgmlType::F32 && b.w2.type != lamina::GgmlType::BF16 && b.w2.type != lamina::GgmlType::F16) {
+    if (b.w2.rows) {
+        project_rows({{&b.w2, w_->update}}, w_->hidden, 1, true);
+    } else if (b.w2.type != lamina::GgmlType::F32 && b.w2.type != lamina::GgmlType::BF16 && b.w2.type != lamina::GgmlType::F16) {
         lamina::kernels::nemo_clamped_relu2_q8_1(w_->hidden, kExpertHidden, w_->q8_1, stream_);
         qmat_linear_preq(b.w2, w_->hidden, w_->q8_1, w_->update, 1, stream_);
     } else {
