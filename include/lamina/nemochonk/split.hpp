@@ -67,6 +67,16 @@ inline uint64_t ram_stage_bytes(const Geometry& g, uint64_t blob) {
     return (uint64_t) std::min<int64_t>((int64_t) sizes::kMaxT * g.top_k, g.n_expert) * blob;
 }
 
+/// Experts placed by use: the largest share of each layer's experts, in steps of 1/1024 below 1, at which holds(share)
+/// says the split still holds on its cards (0: at none of them)
+template <class Holds> double most_kept(Holds holds) {
+    constexpr int kShares = 1024;
+    int n = 0;
+    for (int step = kShares / 2; step > 0; step /= 2)
+        if (holds((double) (n + step) / kShares)) n += step;
+    return (double) n / kShares;
+}
+
 /// The indexer's score rows held at once in forwards of `rows` rows
 inline int held_score_rows(int rows) { return std::min(rows, kScoreRowsMax); }
 

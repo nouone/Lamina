@@ -162,6 +162,37 @@ constexpr int kStageBlocks = 2;
 constexpr int kStageThreads = 1024;
 constexpr int kStageLoads = 4;   // a thread's 16-byte loads in flight
 
+constexpr int kSplitThreads = 256;   // k_split_blobs' one block, a group a thread
+static_assert(kMaxT * kPicksMax <= kSplitThreads);
+
+/// A window's groups of a layer placed by use: a blob below `end` (the last one in VRAM) where it is, the k-th of the
+/// others, `rest` + its bytes past `end` in RAM, at stage + k stride once k_stage_blobs has copied ram_ptr's n_ram
+__global__ void __launch_bounds__(kSplitThreads) k_split_blobs(const unsigned long long* grp_ptr,
+                                                               const int32_t* n_groups, unsigned long long end,
+                                                               const uint8_t* rest, const uint8_t* stage, size_t stride,
+                                                               unsigned long long* blobs, unsigned long long* ram_ptr,
+                                                               int32_t* n_ram) {
+    __shared__ int in_ram[kSplitThreads];
+    const int g = threadIdx.x, ng = *n_groups;
+    const unsigned long long at = g < ng ? grp_ptr[g] : 0;
+    in_ram[g] = g < ng && at >= end ? 1 : 0;
+    __syncthreads();
+    int before = 0;
+    for (int q = 0; q < g; ++q) before += in_ram[q];
+    if (g == kSplitThreads - 1) *n_ram = before + in_ram[g];
+    if (g >= ng) return;
+    if (in_ram[g]) {
+        ram_ptr[before] = (unsigned long long) (rest + (at - end));
+        blobs[g] = (unsigned long long) (stage + (size_t) before * stride);
+    } else blobs[g] = at;
+}
+
+/// The picks of n entries counted by expert
+__global__ void k_count_picks(const int32_t* ids, int n, uint32_t* hits) {
+    const int e = (int) (blockIdx.x * blockDim.x + threadIdx.x);
+    if (e < n) atomicAdd(&hits[ids[e]], 1u);
+}
+
 /// A window's expert blobs in RAM (grp_ptr's, mapped) into the card's stage, back to back: group g's `per` 16-byte
 /// pieces at stage + g per, its address there in staged[g]; each block a contiguous share of them
 __global__ void __launch_bounds__(kStageThreads) k_stage_blobs(const unsigned long long* grp_ptr,

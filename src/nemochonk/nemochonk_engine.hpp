@@ -118,6 +118,9 @@ struct Card {
     float *h_lat = nullptr, *h_rows = nullptr;
     cudaEvent_t routed = nullptr;
     std::vector<WindowPart> wparts[2][2][kMaxT + 1];
+    // ... of a layer placed by use, the ones in RAM alone: their addresses there and in the stage, how many
+    unsigned long long *ram_ptr = nullptr, *ram_at = nullptr;
+    int32_t* n_ram = nullptr;
     // the indexer's scores [Engine::score_rows][ctx] and picks [tmax][top_k]; the decode attention's partials
     float* scores = nullptr;
     int32_t* sel = nullptr;
@@ -209,7 +212,17 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     bool mtp() const { return m->mtp.on(); }
     /// The CPU's pool, formats and pinned rows for the layers in RAM (--ram-experts cpu)
     void init_cpu_experts();
-    /// The widest expert blob of card s's layers in RAM (0: none), its window stage's
+    // ---- the experts by use (--expert-profile-save): each MoE layer's picks counted on its card, [windows' | prompt
+    // chunks'][n_expert] by place, and the ranking they make of the start's
+    std::vector<uint32_t*> hits;   // [layer], null without experts; empty: not counted
+    std::string profile_save;      // the file ("": none)
+    double profile_every = 60;     // the seconds between its writes, at an answer's end
+    /// After an answer: the ranking saved where one is due
+    void answered() { profile_write(false); }
+    /// The ranking saved (`now`: due or not)
+    void profile_write(bool now);
+
+    /// The widest expert blob of card s's layers with experts in RAM (0: none), its window stage's
     uint64_t ram_blob(int s) const;
     /// The card of cells[li] (the MTP block's: the last)
     int cells_card(size_t li) const { return li < m->layers.size() ? m->stages.of((int64_t) li) : n_cards() - 1; }
@@ -329,6 +342,7 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     uint64_t kv_bytes(int64_t cells) const;
     bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host);
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const;
+    std::chrono::steady_clock::time_point profile_at = std::chrono::steady_clock::now();   // (its last write)
     const std::vector<float>* end_logits = nullptr;   // a prompt's end's logits, which its checkpoint keeps
     bool logits_held = false;                         // the state brought back held them ...
     std::vector<float> held_logits;                   // ... these

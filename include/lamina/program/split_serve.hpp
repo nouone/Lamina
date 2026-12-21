@@ -427,6 +427,7 @@ template <class E> struct SplitServe {
                     (long long) r.fresh, 0});
         print_request_line(r.rq.ids.size(), r.reuse, r.prompt_ms, r.produced, r.decode_ms, r.finish,
                            drafts_tail(r.kept, r.offered));
+        if constexpr (requires { e.answered(); }) e.answered();   // (the engine's own work between requests)
         if (cache) {
             cache->log_summary();
             cache->spare();

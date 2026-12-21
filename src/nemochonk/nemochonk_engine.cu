@@ -140,6 +140,13 @@ void Engine::experts_rows(const Layer& L, int r0, int T) {
         nck::k_stage_blobs<<<nck::kStageBlocks, nck::kStageThreads, 0, st>>>(
             grp_ptr, n_groups, (uint32_t) (L.stride / sizeof(int4)), reinterpret_cast<int4*>(ram_stage), staged);
         blobs = staged;
+    } else if (L.rest != nullptr) {   // (placed by use: those in RAM alone)
+        nck::k_split_blobs<<<1, nck::kSplitThreads, 0, st>>>(
+            grp_ptr, n_groups, (unsigned long long) (L.experts + (size_t) L.n_slots * L.stride), L.rest, ram_stage,
+            L.stride, staged, ram_ptr, n_ram);
+        nck::k_stage_blobs<<<nck::kStageBlocks, nck::kStageThreads, 0, st>>>(
+            ram_ptr, n_ram, (uint32_t) (L.stride / sizeof(int4)), reinterpret_cast<int4*>(ram_stage), ram_at);
+        blobs = staged;
     }
     quant(lat + (size_t) r0 * LT, LT, T);
     K::native_expert_grouped(L.gl, blobs, grp_start, n_groups, ent_dst, ent_tok, cap, n_ent, pr.xq,
@@ -155,14 +162,11 @@ void Engine::experts_mmq(const Layer& L, int T) {
     // up of each expert's rows, relu^2, down into the sorted rows (k_moe_sum reads them through rinv)
     MMQ::quantize(lat, ent_tok, pr.mq_x, L.gl.gu_type, LT, LT, n_ent, st);
     MMQ::Product up;
-    up.w = L.experts;
     up.type = L.gl.gu_type;
     up.w_rows = FE;
     up.w_cols = LT;
     up.expert_bytes = L.stride;
-    up.n = E;
     up.xq = pr.mq_x;
-    up.bounds = rbounds;
     up.ids = ident;
     up.ids_rows = ident_rows;
     up.total_rows = n_ent;
@@ -170,10 +174,23 @@ void Engine::experts_mmq(const Layer& L, int T) {
     up.opt_rows = (n_ent + E - 1) / E;   // the tile width for an expert's mean rows, as llama.cpp's launches
     up.dst = mq_u;
     up.ld_dst = FE;
-    pr.mctx->run(up, st);
+    // (placed by use: the places in VRAM, then those in RAM, a launch each over their experts' bounds)
+    const auto parts = [&](auto&& launch) {
+        const int here = L.rest != nullptr ? L.n_slots : E;
+        up.w = L.experts;
+        up.n = here;
+        up.bounds = rbounds;
+        launch();
+        if (here == E) return;
+        up.w = L.rest;
+        up.n = E - here;
+        up.bounds = rbounds + here;
+        launch();
+    };
+    parts([&] { pr.mctx->run(up, st); });
     const int64_t n = (int64_t) n_ent * FE;
     nck::k_relu2<<<nck::blocks(n), nck::kThreads, 0, st>>>(mq_u, n);
-    pr.mctx->run_down(up, L.gl.down_off, L.gl.d_type, mq_u, mq_hq, erows, st, false);
+    parts([&] { pr.mctx->run_down(up, L.gl.down_off, L.gl.d_type, mq_u, mq_hq, erows, st, false); });
 }
 
 void Engine::moe(const Layer& L, int T) {
@@ -326,8 +343,14 @@ void Engine::part_body(int T, int heads) {
         pend = {L.hc_attn.mix, L.hc_attn.write, o};
         if (!g.has_ffn(li)) continue;
         hc({L.hc_ffn.read, L.ffn_norm, x}, {});
-        if (g.moe(li)) moe(L, T);
-        else mlp(L.up, L.down, x, o, T);
+        if (g.moe(li)) {
+            moe(L, T);
+            if (!hits.empty()) {
+                const int n = T * (int) g.top_k;
+                nck::k_count_picks<<<nck::blocks(n), nck::kThreads, 0, st>>>(
+                    ids, n, hits[(size_t) li] + (T > kMaxT ? (size_t) g.n_expert : 0));
+            }
+        } else mlp(L.up, L.down, x, o, T);
         pend = {L.hc_ffn.mix, L.hc_ffn.write, o};
     }
     if (!last_card()) {

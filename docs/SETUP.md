@@ -659,6 +659,12 @@ without clock locks they drop to slower clocks: Q4_K_M thinks at 31 tok/s with t
 `--ram-experts cpu` has the CPU compute those layers' experts where they are while the model generates, in place of the
 copies: for a PC whose RAM and CPU outrun the cards' links ([PARAMETERS.md](PARAMETERS.md#the-tiers-and-the-cpu)).
 
+With a ranking of the experts by use, every layer keeps its most used experts on its card instead, as many as the cards
+have room for, and the others stay in RAM. `"expert_profile_save": "nano-learned.bin"` in the config counts the picks
+while the model answers and writes the ranking at the exit and between answers; the next start places the experts by it
+(the first one, without a ranking yet, keeps whole layers in RAM). `--expert-profile FILE` names a ranking made earlier.
+Only where an expert is read from changes, not what is computed.
+
 Drafts come from the model's MTP block: the model file's own (lmstudio-community's), else a head file beside the model
 (`mtp-*.gguf`: unsloth's and ggml-org's repositories hold one; `--drafter FILE` names another). The block reads every
 row the model keeps into cells of its own; a step chains it from the token after the last kept row, up to 2 drafts

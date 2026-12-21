@@ -5,6 +5,7 @@
 
 #include "lamina/core/cuda_host.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/core/expert_cache.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/row_buffers.hpp"
 #include "lamina/core/state_copy.hpp"
@@ -259,9 +260,19 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         const uint64_t bytes = ram_stage_bytes(g, ram_blob(s));
         if (bytes == 0) return;
         ram_stage = dzero<uint8_t>((size_t) bytes);
-        staged = dzero<unsigned long long>((size_t) std::min<int64_t>((int64_t) kMaxT * g.top_k, g.n_expert));
+        const size_t groups = (size_t) std::min<int64_t>((int64_t) kMaxT * g.top_k, g.n_expert);
+        for (unsigned long long** b : {&staged, &ram_ptr, &ram_at}) *b = dzero<unsigned long long>(groups);
+        n_ram = dzero<int32_t>(1);
     });
     if (ram_on_cpu) init_cpu_experts();
+    if (!profile_save.empty()) {
+        hits.assign(m->layers.size(), nullptr);
+        for (size_t li = 0; li < hits.size(); ++li) {
+            if (!g.moe((int64_t) li)) continue;
+            use_card(m->stages.of((int64_t) li));
+            hits[li] = dzero<uint32_t>(2 * (size_t) g.n_expert);
+        }
+    }
     if (mtp()) {   // the MTP block's buffers (split.hpp's mtp_buffer_bytes) with the last card
         use_card(S - 1);
         const size_t N = (size_t) g.n_embd, R = (size_t) kMaxT;
@@ -346,8 +357,42 @@ void Engine::cpu_rows(const Layer& L, int T) {
 uint64_t Engine::ram_blob(int s) const {
     uint64_t widest = 0;
     for (int li = m->stages.begin(s); li < m->stages.end[(size_t) s]; ++li)
-        if (m->layers[(size_t) li].in_ram) widest = std::max<uint64_t>(widest, m->layers[(size_t) li].stride);
+        if (const Layer& L = m->layers[(size_t) li]; L.in_ram || L.rest != nullptr)
+            widest = std::max<uint64_t>(widest, L.stride);
     return widest;
+}
+
+void Engine::profile_write(bool now) {
+    if (hits.empty()) return;
+    const auto t = std::chrono::steady_clock::now();
+    if (!now && (profile_every <= 0 || std::chrono::duration<double>(t - profile_at).count() < profile_every)) return;
+    profile_at = t;
+    const size_t E = (size_t) m->g.n_expert;
+    std::vector<double> heat(hits.size() * E, 0.0);
+    std::vector<uint32_t> n(2 * E);
+    bool any = false;
+    for (size_t li = 0; li < hits.size(); ++li) {
+        if (hits[li] == nullptr) continue;
+        use_card(m->stages.of((int64_t) li));
+        CK(cudaMemcpyAsync(n.data(), hits[li], n.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        const std::vector<int32_t>& order = m->layers[li].order;
+        for (size_t part = 0; part < 2; ++part) {   // (the answers' picks and the prompts' at equal weight)
+            double sum = 0;
+            for (size_t k = 0; k < E; ++k) sum += n[part * E + k];
+            if (sum == 0) continue;
+            any = true;
+            for (size_t k = 0; k < E; ++k)
+                heat[li * E + (order.empty() ? k : (size_t) order[k])] += (double) n[part * E + k] / sum;
+        }
+    }
+    use_card(n_cards() - 1);
+    if (!any) return;
+    std::string err;
+    if (!lamina::core::write_expert_profile(
+            profile_save, (int64_t) hits.size(), (int64_t) E,
+            lamina::core::blend_learned_profile((int64_t) hits.size(), (int64_t) E, heat, m->ranked), err))
+        std::fprintf(stderr, "lamina: the experts' ranking was not saved: %s\n", err.c_str());
 }
 
 void Engine::reset() {

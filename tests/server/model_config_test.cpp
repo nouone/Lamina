@@ -1060,6 +1060,10 @@ int main() {
         CHECK(out.find("  drafts: none (with experts in RAM") != std::string::npos && st.empty());
         out = report(big, {"--drafts-per-step", "2"}, st);
         CHECK(out.find("  drafts: the file's MTP block, up to 2 a window") != std::string::npos && st.empty());
+        // with a ranking of its experts by use, a share of every layer's there instead
+        out = report(big, {"--expert-profile", "ranking.bin"}, st);
+        CHECK(out.find("the embedding and the experts used least (") != std::string::npos &&
+              out.find("the experts of layers") == std::string::npos && st.empty());
         // the RAM plan at the cards' reserves: a card's reserve= leaves it less room, more layers' experts in RAM
         const json reserved{{"model", big.path},
                             {"gpu", json::array({{{"id", "GPU-a"}, {"reserve", "12G"}}, "GPU-b"})},

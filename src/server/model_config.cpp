@@ -679,6 +679,7 @@ private:
         int last_from = 0;                  // the last card's first layer, at the latest
         double last_cell = 0;               // the last card's bytes a cell beside its layers' (a drafter's cells)
         std::vector<char> ram;              // [layer]: its experts in pinned RAM (NemoChonk's: nemochonk_ram) ...
+        double kept = 1;                    // ... or, placed by use, the share of each layer's on its card ...
         uint64_t ram_stage = 0;             // ... a card's window stage of them
         double host_extra = 0;              // ... and their bytes, beside m.host_bytes
         std::string host_what, last_what;   // what the engine keeps in pinned RAM, what the last card takes besides
@@ -691,6 +692,8 @@ private:
     void split_model(SplitPlan& p);
     void split_plan(SplitPlan& p) const;
     void split_at(SplitPlan& p, double cells) const;
+    /// Layer l's experts' bytes the plan leaves in pinned RAM
+    uint64_t ram_experts(const SplitPlan& p, size_t l) const;
     void split_none(const SplitPlan& p);
     void split_one_card(const SplitPlan& p);
     void split_cards(const SplitPlan& p);
@@ -698,7 +701,10 @@ private:
     void split_context(double fits, const std::string& set, const std::string& stop);
     /// NemoChonk: where its cards do not hold it at --max-context's cells (else nemochonk::kRamPlanCells), the last
     /// MoE layers' experts in pinned RAM (p.ram), a layer at a time, as the engine's plan_stages does; their bytes
+    /// (with a ranking of its experts by use, a share of every layer's instead: p.kept)
     uint64_t nemochonk_ram(SplitPlan& p) const;
+    /// NemoChonk: a ranking places its experts (--expert-profile, or the one --expert-profile-save saved before)
+    bool nemochonk_ranked() const;
     void g4_drafts(const json& probe, const SplitPlan& p);
     void ink_split();
     void ink_in_ram();
@@ -1172,9 +1178,11 @@ void ModelReport::nemochonk() {
         for (size_t l = 0; l < p.ram.size(); ++l)
             if (p.ram[l]) held.push_back((int64_t) l);
         const bool on_cpu = EngineArgs(engine_args(c)).value("--ram-experts").value_or("gpu") == "cpu";
-        p.host_what =
-            "the embedding and the experts of layers " + platform::ranges_text(held) + " (" + gib((double) ram) +
-            (on_cpu ? ", on the CPU while it generates: slower)" : ", read across their cards' links: slower)");
+        p.host_what = "the embedding and the experts " +
+                      (p.kept < 1 ? std::string("used least") : "of layers " + platform::ranges_text(held)) + " (" +
+                      gib((double) ram) +
+                      (on_cpu && p.kept == 1 ? ", on the CPU while it generates: slower)"
+                                             : ", read across their cards' links: slower)");
     }
     p.host_extra = (double) ram;
     split_model(p);
@@ -1227,6 +1235,11 @@ void ModelReport::split_plan(SplitPlan& p) const {
     split_at(p, p.plan_cells);
 }
 
+uint64_t ModelReport::ram_experts(const SplitPlan& p, size_t l) const {
+    if (l < p.ram.size() && p.ram[l]) return m.layer_expert_bytes[l];
+    return p.kept < 1 ? (uint64_t) ((double) m.layer_expert_bytes[l] * (1 - p.kept)) : 0;
+}
+
 void ModelReport::split_at(SplitPlan& p, double cells) const {   // the rooms, the layers' costs and the stages
     p.rooms.clear();
     p.cost.clear();
@@ -1234,12 +1247,19 @@ void ModelReport::split_at(SplitPlan& p, double cells) const {   // the rooms, t
     for (const double f : p.free) p.rooms.push_back((uint64_t) std::max(0.0, f - (double) m.card_cell_bytes * cells));
     for (size_t l = 0; l < m.layer_bytes.size(); ++l)
         p.cost.push_back(m.layer_bytes[l] + m.layer_state_bytes[l] +
-                         (uint64_t) ((double) m.layer_cell_bytes[l] * cells) -
-                         (l < p.ram.size() && p.ram[l] ? m.layer_expert_bytes[l] : 0));
+                         (uint64_t) ((double) m.layer_cell_bytes[l] * cells) - ram_experts(p, l));
     for (uint64_t& r : p.rooms) r = r > p.ram_stage ? r - p.ram_stage : 0;
     if (p.cost.empty()) return;
     p.cost.back() += (uint64_t) (p.last_cell * cells);   // (the last layer's card is the last)
     p.ends = core::split_stages(p.cost, p.rooms, p.last, p.last_from);
+}
+
+bool ModelReport::nemochonk_ranked() const {
+    const EngineArgs args(engine_args(c));
+    if (args.has("--expert-profile")) return true;
+    const std::optional<std::string> saved = args.value("--expert-profile-save");
+    std::error_code ec;
+    return saved && fs::exists(u8_path(config_path(c, *saved)), ec);
 }
 
 uint64_t ModelReport::nemochonk_ram(SplitPlan& p) const {
@@ -1247,10 +1267,25 @@ uint64_t ModelReport::nemochonk_ram(SplitPlan& p) const {
     if (main == nullptr || m.layer_expert_bytes.size() != nl || m.n_expert <= 0) return 0;
     p.set = EngineArgs(engine_args(c)).value("--max-context").value_or("");
     const double floor = p.set.empty() ? std::min(whole, (double) nemochonk::kRamPlanCells) : std::atof(p.set.c_str());
+    p.ram.assign(nl, 0);   // (an earlier plan's)
+    p.kept = 1;
+    p.ram_stage = 0;
+    p.host_extra = 0;
     SplitPlan probe = p;
     split_plan(probe);   // (the cards, their rooms)
-    p.ram.assign(nl, 0);
     uint64_t bytes = 0;
+    split_at(probe, floor);
+    if (probe.ends.empty() && nemochonk_ranked()) {   // (by use: a share of every layer's)
+        const uint64_t widest = *std::max_element(m.layer_expert_bytes.begin(), m.layer_expert_bytes.end());
+        p.ram_stage = probe.ram_stage = (uint64_t) m.expert_window * (widest / (uint64_t) m.n_expert);
+        p.kept = nemochonk::most_kept([&](double kept) {
+            probe.kept = kept;
+            split_at(probe, floor);
+            return !probe.ends.empty();
+        });
+        for (size_t l = 0; l < nl; ++l) bytes += ram_experts(p, l);
+        return bytes;
+    }
     for (size_t l = nl; l-- > 0;) {
         probe.ram = p.ram;
         probe.ram_stage = p.ram_stage;
@@ -1298,7 +1333,7 @@ void ModelReport::split_cards(const SplitPlan& p) {   // each card its layers, t
                cell = (double) m.card_cell_bytes + (last ? p.last_cell : 0.0);
         for (int l = lo; l < hi; ++l) {
             const size_t k = (size_t) l;
-            weights += (double) (m.layer_bytes[k] - (k < p.ram.size() && p.ram[k] ? m.layer_expert_bytes[k] : 0));
+            weights += (double) (m.layer_bytes[k] - ram_experts(p, k));
             states += (double) m.layer_state_bytes[k];
             cell += (double) m.layer_cell_bytes[k];
         }

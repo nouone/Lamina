@@ -10,7 +10,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace lamina::nemochonk {
@@ -29,6 +31,8 @@ struct Args {
     lamina::program::SplitArgs split;
     int prefill = kPrefillRows;
     bool serve = false, graphs = true;   // (--no-graph: windows launched eagerly)
+    std::string profile, profile_save;   // (--expert-profile, --expert-profile-save)
+    double profile_every = 1;            // (--expert-profile-save-every: minutes; 0: at the exit alone)
     bool vision = false;                 // (--vision: GENI requests' pictures)
     bool ram_on_cpu = false;             // (--ram-experts cpu)
     int cpu_threads = 0;                 // (--pool-workers: a worker a core)
@@ -64,7 +68,10 @@ int parse_args(int argc, char** argv, Args& o) {
                 return 2;
             }
             o.ram_on_cpu = v == "cpu";
-        } else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
+        } else if (a == "--expert-profile") o.profile = next();
+        else if (a == "--expert-profile-save") o.profile_save = next();
+        else if (a == "--expert-profile-save-every") o.profile_every = std::max(0.0, std::atof(next()));
+        else if (o.copt.parse(a, [&] { return std::string(next()); }, false)) {
         } else {
             std::fprintf(stderr, "lamina: Mistral 5 Nano's path does not take %s\n", a.c_str());
             return 2;
@@ -153,6 +160,12 @@ int run_engine(int argc, char** argv, bool check_only) {
     if (where.devs.size() > 1) lamina::core::PeerLinks::get().check(where.devs);
     std::string err;
     Model m;
+    m.profile_asked = !o.profile.empty();
+    std::error_code ec;
+    if (m.profile_asked) m.profile = o.profile;
+    else if (!o.profile_save.empty() &&
+             std::filesystem::exists(std::u8string(o.profile_save.begin(), o.profile_save.end()), ec))
+        m.profile = o.profile_save;   // (an earlier run's)
     if (!load(o.model, m, where, MtpSource{o.drafts > 0, o.drafter, o.drafts_asked}, err)) {
         std::fprintf(stderr, "lamina: %s\n", err.c_str());
         return 1;
@@ -163,6 +176,8 @@ int run_engine(int argc, char** argv, bool check_only) {
     E.drafts = m.mtp.on() ? o.drafts : 0;
     E.ram_on_cpu = o.ram_on_cpu;
     E.cpu_threads = o.cpu_threads;
+    E.profile_save = o.profile_save;
+    E.profile_every = o.profile_every * 60;
     E.vision = o.vision || !o.gen.emb.empty();
     if (E.vision && m.image_pad < 0) {
         std::fprintf(stderr, "lamina: the model's vocabulary has no %.*s token, so --vision has no cells to fill\n",
@@ -181,14 +196,18 @@ int run_engine(int argc, char** argv, bool check_only) {
         sv.clocks = &clocks;
         sv.clocks_hold = o.split.clocks_hold;
         sv.warm = &warm;
-        return sv.run();
+        const int rc = sv.run();
+        E.profile_write(true);
+        return rc;
     }
     clocks.hold();   // (generate mode: the run is one request)
     if (o.gen.tokens.empty()) {
         std::fprintf(stderr, "lamina: --tokens is required\n");
         return 2;
     }
-    return generate(E, o);
+    const int rc = generate(E, o);
+    E.profile_write(true);
+    return rc;
 }
 
 }   // namespace

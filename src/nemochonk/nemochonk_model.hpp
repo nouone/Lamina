@@ -18,6 +18,7 @@
 #include <deque>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lamina::nemochonk {
@@ -54,6 +55,12 @@ struct Layer {
     K::NativeExpertLayout gl;
     uint8_t* experts = nullptr;   // n_expert blobs, `stride` bytes apart
     size_t stride = 0;
+    // placed by use (Model::ranked): the expert at each place, the most used first, the router's rows in that order
+    // too, so its picks are places; the first n_slots blobs at `experts`, the others from `rest` on (pinned RAM,
+    // mapped)
+    std::vector<int32_t> order;   // [n_expert]; empty: the file's order, every blob at `experts`
+    int n_slots = 0;
+    const uint8_t* rest = nullptr;   // null: one place holds them all
     bool in_ram = false;   // the blobs in pinned RAM mapped for the cards, read across the bus or by the CPU ...
     const uint8_t* experts_h = nullptr;   // ... there, as the host addresses them
     /// its dense matrices (the experts aside); a missing one's d null
@@ -91,6 +98,12 @@ struct Model {
     Mat embd;
     lamina::core::Mapped<uint8_t> embd_host;
     std::deque<lamina::core::Mapped<uint8_t>> ram_experts;   // the experts of the layers that keep them in RAM
+    // --expert-profile: every (layer, expert) pair, the most used first; where the cards do not hold the model, each
+    // keeps those of its layers' experts (empty: whole layers' experts go to RAM instead)
+    std::string profile;
+    bool profile_asked = false;   // (named, not the saved one found at the start: one that cannot be read ends the
+                                  // load)
+    std::vector<std::pair<int32_t, int32_t>> ranked;
     size_t embd_row = 0;
     Mat head;                          // output [n_vocab][n_embd]
     const float* out_norm = nullptr;   // output_norm
