@@ -1,5 +1,6 @@
-// src/server/dialect.hpp - the chat forms of a template that are not Qwen's: Hy4-flash's and Inkling 2's (below), and
-// ChatForm, the one a template makes, which the server asks for whatever it writes or reads in the model's form.
+// src/server/dialect.hpp - the chat forms of a template that are not Qwen's: Hy4-flash's, Inkling 2's, Gemma 4's and
+// Mistral's (below), and ChatForm, the one a template makes, which the server asks for whatever it writes or reads in
+// the model's form.
 // Hy4-flash's tags carry the template's suffix (HYTK, ":6124c78e"): reasoning in <think:..>; calls as
 // <tool_calls:..><tool_call:..>NAME<arg_key:..>K</arg_key:..><arg_value:..>V</arg_value:..></tool_call:..>
 // </tool_calls:..>; reasoning_effort no_think / low / high / max.  They are translated to Qwen's forms (<think>,
@@ -10,6 +11,7 @@
 
 #include "json.hpp"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -78,21 +80,136 @@ std::string qwen_to_blocks(std::string_view s, const BlockTags& t, bool in_block
 /// Inkling 2's reasoning_effort (none / low / medium / high, the template's default)
 json block_kwargs(const json& kwargs);
 
-inline constexpr std::string_view kNemoCalls = "[TOOL_CALLS]", kNemoArgs = "[ARGS]";
+/// Gemma 4's chat form (a template holding "<|tool_call>call:"): reasoning in <|channel>thought\n...<channel|>, a call
+/// <|tool_call>call:NAME{KEY:VALUE,...}<tool_call|> in its own value language (strings between <|"|> quotes, bare keys,
+/// JSON's numbers, booleans and null), a calling turn ended by <|tool_response>.  Gemma4Translator reads a reply's text
+/// as Qwen's forms: a top-level argument as a <parameter=KEY>, its string raw, a nested value as JSON; a call ends a
+/// thought left open (the template closes it before calls); a thought channel after the answer began is dropped
+/// (Qwen's form has no reasoning after it), as is a channel other than a thought's.  Where the reply starts (start_of)
+/// is what the prompt's end says: inside a thought, at a call's first key (a forced call), or, thinking, before a
+/// thought the model may open (else its reasoning is empty).
+class Gemma4Translator {
+public:
+    enum class Start { kText, kMayOpen, kThought, kCallKey };
+    /// where a reply starts after a prompt ending in `prompt_end` (its last tokens' text)
+    static Start start_of(std::string_view prompt_end, bool thinking);
+    explicit Gemma4Translator(Start start = Start::kText);
+    /// text (a token's, or a whole render's) with Gemma's tags and language as Qwen's forms
+    std::string text(std::string_view s);
+
+private:
+    enum class St {
+        kText,
+        kMayOpen,
+        kChanHead,
+        kThought,
+        kDropChan,
+        kCallHead,
+        kKey,
+        kValue,
+        kStr,
+        kScalar,
+        kNested,
+        kAfterValue,
+        kCallEnd
+    };
+    // a whole tag, by the state it arrives in
+    void tag(std::string_view t, std::string& out);
+    void text_tag(std::string_view t, std::string& out);
+    void chan_head_tag(std::string_view t, std::string& out);
+    void thought_tag(std::string_view t, std::string& out);
+    void call_tag(std::string_view t, std::string& out);
+    void nested_tag(std::string_view t, std::string& out);
+    // a character of other text, by the state it arrives in
+    void ch(char c, std::string& out);
+    void chan_head(char c, std::string& out);
+    void key(char c, std::string& out);
+    void key_quote_tag();
+    void value_start(char c, std::string& out);
+    void scalar(char c, std::string& out);
+    bool close_value(char c, std::string& out);
+    void nested(char c, std::string& out);
+    // the steps they share
+    void no_thought(std::string& out);
+    void open_channel(bool first);
+    void channel_as_text(std::string& out);
+    void open_call(std::string& out);
+    void open_nested(char c, std::string& out);
+    void end_call(std::string& out, bool in_param);
+    St st_;
+    bool swallow_ = false;   // the channel opening is the reply's first: the parser reads reasoning already
+    std::string buf_;        // a channel's name, a call's head, a key
+    std::string stack_;      // the nested containers open, '{' or '['
+    // a nested dict's key read (inside its quotes; quoted: its text as it is), a nested string open
+    bool nkey_ = false, key_quote_ = false, key_quoted_ = false, nstr_ = false;
+};
+/// the server's Qwen-form text for a prompt (the close of thinking, a forced call's opening) in Gemma 4's form
+std::string qwen_to_gemma4(std::string_view s);
+/// a request's template kwargs as Gemma 4's template takes them: enable_thinking, on unless turned off (its effort
+/// levels all think)
+json gemma4_kwargs(const json& kwargs);
+
+/// Mistral's chat form (a template writing "[TOOL_CALLS]" and "[ARGS]": Mistral 5 Nano's): reasoning in
+/// [THINK]...[/THINK], a call [TOOL_CALLS]NAME[ARGS]{its arguments' JSON}, the calls one after another. Every effort
+/// level thinks, the model opening its thought itself. MistralTranslator reads a reply's text as Qwen's forms: a
+/// top-level argument as a <parameter=KEY>, its string unescaped, another value as its JSON; a call ends a thought
+/// left open; a thought after the answer began is dropped (Qwen's form has no reasoning after it). Where the reply
+/// starts (start_of) is what the prompt's end says: at a forced call's arguments, inside a thought, or before a thought
+/// the model may open (else its reasoning is empty).
+class MistralTranslator {
+public:
+    enum class Start { kText, kMayOpen, kThought, kArgs };
+    /// where a reply starts after a prompt ending in `prompt_end` (its last tokens' text)
+    static Start start_of(std::string_view prompt_end, bool thinking);
+    explicit MistralTranslator(Start start = Start::kText);
+    /// text (a token's, or a whole render's) with Mistral's tags and JSON arguments as Qwen's forms
+    std::string text(std::string_view s);
+
+private:
+    enum class St { kText, kMayOpen, kThought, kDropThought, kName, kArgs, kKey, kColon, kValue, kStr, kRaw, kAfter };
+    void tag(std::string_view t, std::string& out);
+    void ch(char c, std::string& out);
+    void open_call();
+    void close_call(std::string& out);
+    bool string_char(char c, std::string& to);
+    void raw(char c, std::string& out);
+    void after(char c, std::string& out);
+    St st_;
+    bool in_key_ = false;    // the string read is a key's (into buf_), not a value's
+    bool esc_ = false;       // a string's backslash read
+    std::string hex_;        // a \u escape's digits so far ("" outside one)
+    uint32_t high_ = 0;      // a surrogate pair's first half
+    std::string buf_;        // a call's name, a key
+    int depth_ = 0;          // a nested value's brackets open
+    bool raw_str_ = false;   // a nested value's string open
+};
+/// the server's Qwen-form text for a prompt (the close of thinking, a forced call's opening) in Mistral's form
+std::string qwen_to_mistral(std::string_view s);
+/// a request's template kwargs (Qwen's levels) as Mistral's reasoning_effort: low (thinking off too), high (medium and
+/// high), max (xhigh); its own values pass
+json mistral_kwargs(const json& kwargs);
 
 /// The chat form a template's tags make: Qwen's (the server's own form, its tags as text), Hy4-flash's (Hy4Tags,
-/// translated to Qwen's and back) or a block form (BlockTags, BlockParser's). Whatever the server writes into a prompt
-/// or reads from a reply in the model's form goes through it. Read once with the template (Tokenizer); a Qwen form's
-/// flavor and effort levels by renders of it.
+/// translated to Qwen's and back), Gemma 4's (Gemma4Translator's), Mistral's (MistralTranslator's) or a block form
+/// (BlockTags, BlockParser's). Whatever the server writes into a prompt or reads from a reply in the model's form goes
+/// through it. Read once with the template (Tokenizer); a Qwen form's flavor and effort levels by renders of it.
 class ChatForm {
+    enum class Kind { kQwen, kHy4, kBlocks, kGemma4, kMistral };
+
 public:
-    /// a template's form: Hy4-flash's tags, else a block form's, else Qwen's (its flavor, the levels its template
-    /// refuses)
+    /// a template's form: Hy4-flash's tags, else a block form's, else Gemma 4's, else Qwen's (its flavor, the levels
+    /// its template refuses)
     static ChatForm of_template(std::string_view source);
-    const Hy4Tags* hy4() const { return hy4_ ? &*hy4_ : nullptr; }
-    const BlockTags* blocks() const { return blocks_ ? &*blocks_ : nullptr; }
-    bool nemo_tools() const { return nemo_tools_; }
-    bool qwen() const { return !hy4_ && !blocks_; }
+    const BlockTags* blocks() const { return kind_ == Kind::kBlocks ? &blocks_ : nullptr; }
+    bool gemma4() const { return kind_ == Kind::kGemma4; }
+    bool mistral() const { return kind_ == Kind::kMistral; }
+    /// the special tokens' texts llama.cpp gives every template that this form's template writes (Gemma 4's
+    /// bos_token, Mistral's bos_token and eos_token), as template variables; a form's template that writes them reads
+    /// its tools in OpenAI's shape too, as llama.cpp gives them
+    json template_tokens() const;
+    bool qwen() const { return kind_ == Kind::kQwen; }
+    /// the texts of the tokens a reply ends with (besides the file's end ids)
+    std::vector<std::string_view> stop_texts() const;
     /// Qwen's form in its compact flavor (Qwen4's): "<think>" + the reasoning + "</think>" + the answer, no line breaks
     /// around the tags (Qwen3.5's: "<think>\n" ... "\n</think>\n\n"); its template's generation prompt with thinking
     /// off ends "<think></think>", as llama.cpp's qwen3-coder parser probes it
@@ -110,39 +227,60 @@ public:
     /// medium is its high)
     json kwargs(const json& kwargs) const;
     /// the tags a prompt's pictures and video groups are written with: a picture's start and its rows' pad, a group's
-    /// pad ("": the template has no place for it)
+    /// pad ("": the template has no place for it), a picture's end. Without an end the template writes the start
+    /// before the pad, the rows following it; with one (Gemma 4's) the pad alone, the rows going between the start
+    /// and the end in its place, as mtmd puts them.
     struct MediaTags {
-        std::string image_start, image_pad, video_pad;
+        std::string image_start, image_pad, video_pad, image_end;
     };
     MediaTags media_tags() const;
     /// a video's marker as the template writes it, and what takes its place: its frame groups' text, each its time
     /// and its pad, in this form's processor's way
     std::string video_marker() const;
     std::string video_text(int groups, const std::vector<double>& times) const;
-    /// whether a prompt that ends in this token's text thinks, where the form's last tag says (Hy4's); nullopt: as
-    /// Qwen's form reads it (the prompt's end and the kwargs)
+    /// whether a prompt that ends in this token's text thinks, where the form's last tag says (Hy4's, Gemma 4's
+    /// closed thought or tool response; Mistral's but after a closed thought); nullopt: as Qwen's form reads it (the
+    /// prompt's end and the kwargs)
     std::optional<bool> thinks_after(std::string_view last_piece) const;
 
-    /// a reply's tokens' texts as the output parser reads them: Hy4's tags as Qwen's forms, a block form's as its
-    /// control characters, Qwen's as they are. One a reply (Hy4's translation keeps a call's name open across pieces)
+    /// a reply's tokens' texts as the output parser reads them: Hy4's and Gemma 4's as Qwen's forms, a block form's
+    /// tags as its control characters, Qwen's as they are. One a reply (the translations keep their state across
+    /// pieces); `prompt_end` (the prompt's last tokens' text) and `thinking`: where Gemma 4's reply starts; `native`:
+    /// Mistral's tags as they are, for the parser that reads them (make_output_parser of a form)
     class Pieces {
     public:
-        explicit Pieces(const ChatForm& form);
+        explicit Pieces(const ChatForm& form, std::string_view prompt_end = {}, bool thinking = false,
+                        bool native = false);
         std::string piece(std::string_view s);
 
     private:
+        Kind kind_;
         const BlockTags* blocks_;
-        std::optional<TagTranslator> tr_;
-        bool bracket_think_, first_ = true;
+        std::optional<TagTranslator> hy4_;
+        std::optional<Gemma4Translator> gemma4_;
+        std::optional<MistralTranslator> mistral_;
     };
 
 private:
-    std::optional<Hy4Tags> hy4_;
-    std::optional<BlockTags> blocks_;
-    bool compact_ = false;
-    bool nemo_tools_ = false;   ///< [TOOL_CALLS]name[ARGS] followed by a JSON object
-    bool bracket_think_ = false;   ///< NemoChonk emits its own [THINK] after [/INST]
+    Kind kind_ = Kind::kQwen;
+    Hy4Tags hy4_;                        ///< Hy4-flash's form's tags
+    BlockTags blocks_;                   ///< a block form's tags
+    bool compact_ = false;               ///< Qwen's form in its compact flavor
     std::vector<std::string> refused_;   ///< Qwen's effort levels the template refuses (Qwen4's: medium)
 };
+
+/// a prompt's media tokens: ChatForm::MediaTags' tags as their ids (-1: the form has none), a pad's text as plain
+/// text's ids (a message's literal pad)
+struct MediaTokens {
+    int32_t start = -1, pad = -1, video_pad = -1, end = -1;
+    std::vector<int32_t> pad_text, video_pad_text;
+};
+/// The prompt's ids with each medium's pad (one a picture or a video group) as its rows (`rows`: their counts, in
+/// prompt order), the pad repeated a row, before the end where the form has an end (after the start where it has one).
+/// Only the pads the template and ChatForm::video_text write are media (right after the start, or every pad of a form
+/// with an end); another one, a message's text, becomes its text. RequestError where the pads and the rows do not
+/// match.
+std::vector<int32_t> expand_media_pads(const std::vector<int32_t>& ids, const MediaTokens& media,
+                                       const std::vector<int64_t>& rows);
 
 }   // namespace lamina

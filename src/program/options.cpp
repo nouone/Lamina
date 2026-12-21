@@ -55,7 +55,8 @@ const std::vector<OptionHelp>& engine_options() {
 
         {"", "", 0, "The tiers and the CPU"},
         {"--clocks-hold", "TIME", S,
-         "Flash-Next and Inkling 2: keep card clock locks this long after a request (defaults: 5s and 1s)"},
+         "Flash-Next, Inkling 2, Gemma 4 and Mistral 5 Nano: keep card clock locks this long after a request "
+         "(defaults: 5s; the others 1s)"},
         {"--clocks-lead", "TIME", S,
          "Flash-Next: request clock locks this long before prompt processing ends (default: at the last chunk)"},
         {"--tier-min", "SIZE", S,
@@ -139,11 +140,11 @@ const std::vector<OptionHelp>& engine_options() {
          "Flash-Next: the context cells the draft layer attends to (default 32768; 0: every cell)"},
         {"--drafts-per-step", "N", S,
          "maximum drafts per step: 0-7 for built-in MTP and Inkling 2, or 0-5 for Hy4-flash with DFly2. Default 0 "
-         "except Inkling 2 (7)"},
+         "except Inkling 2 (7), Gemma 4 (3) and Mistral 5 Nano (2)"},
         {"--draft-vocab", "N", S,
-         "Qwen3.6 and Qwen3.8-27B: the draft head scores the first N token ids and the special tokens (default: "
-         "all), every token again while the text's last 32 hold one outside those: quicker drafts in English, code "
-         "and tool calls"},
+         "Qwen3.6, Qwen3.8-27B and Mistral 5 Nano: the draft head scores the first N token ids and the special tokens "
+         "(default: all), every token again while the text's last 32 hold one outside those (Mistral 5 Nano: more "
+         "than 4): quicker drafts in English, code and tool calls"},
         {"--dspark-reach", "N", S,
          "Inkling 2: the context cells the drafter's layer without a window keeps, 4.5 KiB each (default 131,072; "
          "32,768 with experts in RAM; no more than a set --max-context)"},
@@ -255,9 +256,12 @@ const std::vector<OptionHelp>& engine_options() {
          "4096: 2.3 GiB more; at most --prefill: fixed chunks)"},
 
         {"", "", 0, "Set from the --gpu cards (CUDA numbers)"},
-        {"--stage-gpus", "LIST", 0, "Qwen3.6 and Qwen3.8-27B: the layer split's GPUs, the cards in their order"},
+        {"--stage-gpus", "LIST", 0,
+         "Qwen3.6, Qwen3.8-27B, Gemma 4 and Mistral 5 Nano: the layer split's GPUs, the cards in their order"},
         {"--stage-reserve-mib", "R[,R]", 0,
-         "Qwen3.6 and Qwen3.8-27B: those cards' reserve= in MiB, the first card's first (-: by the card's use)"},
+         "Qwen3.6, Qwen3.8-27B, Gemma 4 and Mistral 5 Nano: those cards' reserve= in MiB, the first card's first (-: by "
+         "the card's use)"},
+        {"--stage-clocks", "SPEC[,SPEC]", 0, "Gemma 4 and Mistral 5 Nano: those cards' clocks= (0: none)"},
         {"--tier-gpus", "LIST", 0, "Hy4-flash: the expert tiers' GPUs, the cards after the first"},
         {"--cell-gpus", "LIST", 0, "Inkling 2: the cards that hold the context's cells the first has no room for"},
         {"--cell-gpu-clocks", "SPEC[,SPEC]", 0, "Inkling 2: their clocks= (0: none)"},

@@ -2,8 +2,8 @@
 
 Each code point's general category as one of eight classes (\\p{L} letter, \\p{M} mark, \\p{N} number, \\p{P}
 punctuation, \\p{S} symbol, \\p{Z} separator, control for Cc, Cf, Co and Cs, and undefined for a code point the
-database does not list), the White_Space property, and the simple lower and upper case mappings (UnicodeData.txt's
-fields 13 and 12).  src/server/unicode.cpp reads them; the pre-tokenizer (src/server/pretokenize.cpp) splits a text
+database does not list), a letter's case (Lu and Lt upper, Ll lower: the classes of Mistral's tekken pre-tokenizer
+words), the White_Space property, and the simple lower and upper case mappings (UnicodeData.txt's fields 13 and 12).  src/server/unicode.cpp reads them; the pre-tokenizer (src/server/pretokenize.cpp) splits a text
 by these classes, and the Python-compatible string tests of src/server use them too.
 
     python tools/unicode_tables.py [--ucd DIR] [--out src/server/unicode_tables.inc]
@@ -33,6 +33,10 @@ UNDEFINED, NUMBER, LETTER, SEPARATOR, MARK, PUNCTUATION, SYMBOL, CONTROL = (1 <<
 CLASS_NAMES = {UNDEFINED: "Undefined", NUMBER: "Number", LETTER: "Letter", SEPARATOR: "Separator", MARK: "Mark",
                PUNCTUATION: "Punctuation", SYMBOL: "Symbol", CONTROL: "Control"}
 CLASS_OF = {"C": CONTROL, "L": LETTER, "M": MARK, "N": NUMBER, "P": PUNCTUATION, "S": SYMBOL, "Z": SEPARATOR}
+# a letter's case, as unicode.hpp's kCpUpper and kCpLower (0: neither, Lm, Lo and the other categories)
+UPPER, LOWER = 1, 2
+CASE_OF = {"Lu": UPPER, "Lt": UPPER, "Ll": LOWER}
+CASE_NAMES = {0: "0", UPPER: "kCaseUpper", LOWER: "kCaseLower"}
 
 
 def read_files(ucd: str | None) -> dict[str, str]:
@@ -52,8 +56,10 @@ def read_files(ucd: str | None) -> dict[str, str]:
 
 
 def parse_unicode_data(text: str):
-    """the class of every code point, and the (code point, mapping) pairs of the lower and upper case mappings"""
+    """the class and the case of every code point, and the (code point, mapping) pairs of the lower and upper case
+    mappings"""
     classes = [UNDEFINED] * MAX_CP
+    cases = [0] * MAX_CP
     lower, upper = [], []
     first = None   # a range's <..., First> line, waiting for its <..., Last>
     for line in text.splitlines():
@@ -70,14 +76,16 @@ def parse_unicode_data(text: str):
                 sys.exit(f"U+{cp:04X}: a range's last line without its first")
             for c in range(first[0], cp + 1):
                 classes[c] = cls
+                cases[c] = CASE_OF.get(cat, 0)
             first = None
             continue
         classes[cp] = cls
+        cases[cp] = CASE_OF.get(cat, 0)
         if f[13]:
             lower.append((cp, int(f[13], 16)))
         if f[12]:
             upper.append((cp, int(f[12], 16)))
-    return classes, lower, upper
+    return classes, cases, lower, upper
 
 
 def parse_white_space(text: str) -> list[int]:
@@ -104,13 +112,18 @@ def main() -> None:
     ap.add_argument("--out", default=str(pathlib.Path(__file__).resolve().parents[1] / "src/server/unicode_tables.inc"))
     a = ap.parse_args()
     files = read_files(a.ucd)
-    classes, lower, upper = parse_unicode_data(files["UnicodeData.txt"])
+    classes, cases, lower, upper = parse_unicode_data(files["UnicodeData.txt"])
     white = parse_white_space(files["PropList.txt"])
 
-    runs = [(0, classes[0])]
-    for cp in range(1, MAX_CP):
-        if classes[cp] != runs[-1][1]:
-            runs.append((cp, classes[cp]))
+    def runs_of(values):
+        out = [(0, values[0])]
+        for cp in range(1, MAX_CP):
+            if values[cp] != out[-1][1]:
+                out.append((cp, values[cp]))
+        return out
+
+    runs = runs_of(classes)
+    case_runs = runs_of(cases)
     text = f"""// src/server/unicode_tables.inc - Unicode {VERSION}'s code point tables (UnicodeData.txt, PropList.txt),
 // written by tools/unicode_tables.py; src/server/unicode.cpp includes it.
 
@@ -118,6 +131,12 @@ def main() -> None:
 // next run's first (the last to 0x10FFFF)
 constexpr CategoryRun kCategoryRuns[] = {{
 {rows([f"{{0x{cp:06X}, kCp{CLASS_NAMES[c]}}}," for cp, c in runs], 4)}
+}};
+
+// the letters' case (Lu and Lt upper, Ll lower) as runs: {{the run's first code point, its case}}, each to the next
+// run's first
+constexpr CaseRun kCaseRuns[] = {{
+{rows([f"{{0x{cp:06X}, {CASE_NAMES[c]}}}," for cp, c in case_runs], 4)}
 }};
 
 // White_Space
@@ -134,7 +153,7 @@ constexpr CaseMapping kUpperCase[] = {{
 }};
 """
     pathlib.Path(a.out).write_text(text, encoding="utf-8", newline="\n")
-    print(f"{a.out}: {len(runs)} category runs, {len(white)} White_Space, {len(lower)} lower and {len(upper)} upper "
+    print(f"{a.out}: {len(runs)} category runs, {len(case_runs)} case runs, {len(white)} White_Space, {len(lower)} lower and {len(upper)} upper "
           f"case mappings (Unicode {VERSION})")
 
 

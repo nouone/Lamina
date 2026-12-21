@@ -752,9 +752,10 @@ std::vector<std::string> files_beside(const RemoteListing& l, const std::string&
         if (f.path == model) continue;
         bool want = false;
         if (folder == dir) {
-            want = (starts_with(n, "mmproj") && ends_with(n, ".gguf")) ||          // projectors_beside
+            want = projector_name(name) ||                                         // projectors_beside
                    (starts_with(name, "dspark-") && ends_with(name, ".gguf")) ||   // find_dspark
                    name == "mtp.safetensors" || n == lower(kDraftLayerFile) ||     // find_dspark, resolve_draft_layer
+                   (starts_with(n, "mtp-") && ends_with(n, ".gguf")) ||            // find_mtp_head, find_assistant
                    n == "config.json" ||                                           // find_dfly
                    (ends_with(name, ".safetensors") && dfly(folder));
         } else if (folder == inside("dspark")) {

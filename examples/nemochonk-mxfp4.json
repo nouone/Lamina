@@ -1,0 +1,19 @@
+{
+  "model": "../Lamina-data/models/NemoChonk-Nano-95B-A7B-Preview/NemoChonk-Nano-95B-A7B-Preview-MXFP4_MOE-00001-of-00002.gguf",
+  "gpu": [
+    "RTX 3090",
+    "auto"
+  ],
+  "args": {
+    "draft-vocab": 131072
+  },
+  "cwd": "..",
+  "model_name": "mistral-5-nano",
+  "port": 8089,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 1.0,
+    "min_p": 0.005
+  },
+  "log": "./lamina-nemochonk-mxfp4.log"
+}

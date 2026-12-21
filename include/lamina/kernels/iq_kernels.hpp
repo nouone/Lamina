@@ -9,6 +9,7 @@
 #pragma once
 
 #include "lamina/artifact/ggml_type.hpp"
+#include "lamina/kernels/expert_act.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -72,9 +73,8 @@ struct NativeExpertLayout {
     int32_t had_block_pad = 0;
     const float* d_signs = nullptr;   // their sign vector, n_ff floats on this device, or null
     float swiglu_limit = 0.f;         // SwiGLU's clamp: silu(min(g, L)) * clamp(u, -L, L) (Hy4-flash); 0: none
-    int act = 0;                      // 0: SwiGLU; 1: beta tanh(g / beta)
-                                      // sigmoid(g) * lbeta tanh(u / lbeta) (Inkling 2)
-    float act_beta = 0.f, act_lbeta = 0.f;
+    ExpertAct act = ExpertAct::swiglu;
+    float act_beta = 0.f, act_lbeta = 0.f;   // Inkling 2's betas; relu2's clamp in act_beta
     size_t scale_off = 0;   // > 0: two floats there in the blob, the scales of its gate/up and down rows'
                             // products (NVFP4's per-expert scales); the q8_1 kernels alone read them
     bool x_il = false;      // the caller's q8_1 activations are interleaved (q8_1_il16.hpp): the kernels
@@ -90,15 +90,23 @@ static_assert(sizeof(NativeExpertLayout) == 6 * sizeof(int) + 3 * sizeof(float) 
 bool native_expert_il(const NativeExpertLayout& L);
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int gu_act = -1,
                                         int d_act = -1);
+/// `L` for an expert without gate rows, its blob [up rows | down rows] (ExpertAct::relu2: the up rows where the
+/// gate's were, up_off 0, which the gate/up kernels read as one matrix)
+inline NativeExpertLayout ungated_layout(NativeExpertLayout L) {
+    L.up_off = 0;
+    L.down_off = (size_t) L.n_ff * L.gu_row;
+    L.bytes = L.down_off + (size_t) L.n_embd * L.d_row;
+    return L;
+}
 
 /// Whether --expert-math exact (cpu::NativeFmt::exact: the CPU pool's ggml arithmetic on the GPU) has bit-exact GPU
 /// kernels for these weight and CPU activation types (Q4_K/Q5_K gate/up with Q8_K, and Q5_1 + Q8_1 or Q8_0 + Q8_0
 /// down).  Other formats only have the fast kernels; native_expert_grouped refuses any other pair but q8_1's.
 bool native_expert_exact_supported(int gu_type, int d_type, int gu_act, int d_act) noexcept;
 /// Whether the GPU has the dot products (native_expert_grouped) and the dequantizers (the prompt path) for a layer's
-/// gate/up and down formats at this geometry.  `fp_rows`: BF16, MXFP4 and NVFP4 too - the Inkling 2 path's, which
-/// reads their per-expert scales (NativeExpertLayout::scale_off) and gives the FP4 tensor cores their own activations;
-/// the other paths' loaders and prompt kernels do neither.
+/// gate/up and down formats at this geometry.  `fp_rows`: BF16, MXFP4 and NVFP4 too - for a path whose loader reads
+/// their per-expert scales (NativeExpertLayout::scale_off) where a file has them and whose prompts give the FP4 tensor
+/// cores their own activations (Inkling 2's; Gemma 4's MXFP4, through MMQ::quantize); the other paths do neither.
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, bool fp_rows = false) noexcept;
 /// Exact's dot products alone, for their test: `n_rows` rows of `type` (Q4_K, Q5_K, Q5_1, Q8_0; `row_bytes` apart,
 /// device) against one activation row in the CPU's vec_dot type (`n` values, device) -> out[r] (device); `q5k_fma`:

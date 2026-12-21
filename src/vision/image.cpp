@@ -335,6 +335,25 @@ Rgb resample(const Rgb& img, int target_width, int target_height, Filter filter)
 }
 
 // mtmd's img_tool::calc_size_preserved_ratio, in its float arithmetic
+namespace {
+int ceil_to(float x, int f) { return static_cast<int>(std::ceil(x / static_cast<float>(f))) * f; }
+int floor_to(float x, int f) { return static_cast<int>(std::floor(x / static_cast<float>(f))) * f; }
+
+/// smart_resize's pixel limits on the size w_bar x h_bar of a width x height picture: down to max_pixels (the sides
+/// floored) or up to min_pixels (the sides ceiled)
+void limit_pixels(int width, int height, const SizeRule& rule, int& w_bar, int& h_bar) {
+    if (rule.max_pixels > 0 && h_bar * w_bar > rule.max_pixels) {
+        const auto beta = std::sqrt(static_cast<float>(height) * width / rule.max_pixels);
+        h_bar = std::max(rule.align, floor_to(height / beta, rule.align));
+        w_bar = std::max(rule.align, floor_to(width / beta, rule.align));
+    } else if (rule.min_pixels > 0 && h_bar * w_bar < rule.min_pixels) {
+        const auto beta = std::sqrt(static_cast<float>(rule.min_pixels) / (static_cast<float>(height) * width));
+        h_bar = ceil_to(height * beta, rule.align);
+        w_bar = ceil_to(width * beta, rule.align);
+    }
+}
+}   // namespace
+
 void target_size(int width, int height, const SizeRule& rule, int& tw, int& th) {
     tw = th = 0;
     if (width <= 0 || height <= 0 || rule.align <= 0) return;
@@ -343,24 +362,30 @@ void target_size(int width, int height, const SizeRule& rule, int& tw, int& th) 
         const float q = x / static_cast<float>(f);
         return static_cast<int>(even ? std::nearbyint(q) : std::round(q)) * f;
     };
-    auto ceil_by_factor = [f = rule.align](float x) {
-        return static_cast<int>(std::ceil(x / static_cast<float>(f))) * f;
-    };
-    auto floor_by_factor = [f = rule.align](float x) {
-        return static_cast<int>(std::floor(x / static_cast<float>(f))) * f;
-    };
-
     int w_bar = std::max(rule.align, round_by_factor(static_cast<float>(width)));
     int h_bar = std::max(rule.align, round_by_factor(static_cast<float>(height)));
+    limit_pixels(width, height, rule, w_bar, h_bar);
+    tw = w_bar;
+    th = h_bar;
+}
 
-    if (rule.max_pixels > 0 && h_bar * w_bar > rule.max_pixels) {
-        const auto beta = std::sqrt(static_cast<float>(height) * width / rule.max_pixels);
-        h_bar = std::max(rule.align, floor_by_factor(height / beta));
-        w_bar = std::max(rule.align, floor_by_factor(width / beta));
-    } else if (rule.min_pixels > 0 && h_bar * w_bar < rule.min_pixels) {
-        const auto beta = std::sqrt(static_cast<float>(rule.min_pixels) / (static_cast<float>(height) * width));
-        h_bar = ceil_by_factor(height * beta);
-        w_bar = ceil_by_factor(width * beta);
+void longest_edge_size(int width, int height, int longest, const SizeRule& rule, int& tw, int& th) {
+    tw = th = 0;
+    if (width <= 0 || height <= 0 || rule.align <= 0 || longest <= 0) return;
+    const double ratio = double(std::max(width, height)) / longest;
+    if (ratio > 1.0) {
+        width = std::max(1, static_cast<int>(std::nearbyint(width / ratio)));
+        height = std::max(1, static_cast<int>(std::nearbyint(height / ratio)));
+    }
+    const int edge = std::min(longest, std::max(width, height));
+    const float scale = std::min(static_cast<float>(edge) / width, static_cast<float>(edge) / height);
+    int w_bar = ceil_to(width * scale, rule.align);
+    int h_bar = ceil_to(height * scale, rule.align);
+    limit_pixels(width, height, rule, w_bar, h_bar);
+    if (rule.max_pixels > 0 && (int64_t) w_bar * h_bar > rule.max_pixels) {   // (a thin picture's raised short edge)
+        int& long_edge = w_bar > h_bar ? w_bar : h_bar;
+        const int short_edge = w_bar > h_bar ? h_bar : w_bar;
+        long_edge = std::max(rule.align, rule.max_pixels / short_edge / rule.align * rule.align);
     }
     tw = w_bar;
     th = h_bar;
@@ -411,6 +436,50 @@ std::vector<float> planes(const Rgb& img, const float mean[3], const float std[3
             out[(size_t) c * n + i] = (v - mean[c]) / std[c];
         }
     }
+    return out;
+}
+
+std::vector<float> planes_cubic(const Rgb& src, int tw, int th, const float mean[3], const float std[3]) {
+    if (src.w == tw && src.h == th) return planes(src, mean, std);
+    struct Taps {
+        int idx[4];
+        float w[4];
+    };
+    // the expressions of mtmd's resize_bicubic_opencv, their types too: its rows are compared with these bit for bit
+    const auto taps = [](int in, int out) {
+        std::vector<Taps> result((size_t) out);
+        const double scale = double(in) / out;
+        constexpr float a = -0.75f;
+        for (int i = 0; i < out; ++i) {
+            const float pos = static_cast<float>((i + 0.5) * scale - 0.5);
+            const int base = int(std::floor(pos));
+            const float x = pos - base;
+            const float y = 1.0f - x;
+            Taps& f = result[(size_t) i];
+            for (int j = 0; j < 4; ++j) f.idx[j] = std::max(0, std::min(base + j - 1, in - 1));
+            f.w[0] = a * x * y * y;
+            f.w[1] = ((a + 2) * x - (a + 3)) * x * x + 1;
+            f.w[2] = ((a + 2) * y - (a + 3)) * y * y + 1;
+            f.w[3] = 1 - f.w[0] - f.w[1] - f.w[2];
+        }
+        return result;
+    };
+    const std::vector<Taps> cols = taps(src.w, tw), rows = taps(src.h, th);
+    const size_t n = (size_t) tw * (size_t) th;
+    std::vector<float> out(3 * n);
+    size_t at = 0;
+    for (const Taps& row : rows)
+        for (const Taps& col : cols) {
+            float rgb[3] = {};
+            for (int j = 0; j < 4; ++j)
+                for (int i = 0; i < 4; ++i) {
+                    const uint8_t* px = &src.px[((size_t) row.idx[j] * (size_t) src.w + (size_t) col.idx[i]) * 3];
+                    const float w = col.w[i] * row.w[j];
+                    for (int c = 0; c < 3; ++c) rgb[c] += px[c] * w;
+                }
+            for (int c = 0; c < 3; ++c) out[(size_t) c * n + at] = (rgb[c] / 255.0f - mean[c]) / std[c];
+            ++at;
+        }
     return out;
 }
 

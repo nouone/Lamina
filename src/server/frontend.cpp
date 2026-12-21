@@ -1,5 +1,7 @@
 #include "frontend.hpp"
 
+#include "lamina/gemma4/chat_tags.hpp"
+#include "lamina/nemochonk/chat_tags.hpp"
 #include "log.hpp"
 
 #include "jinja/lexer.h"
@@ -141,6 +143,31 @@ std::string run_template(const jinja::program& prog, const std::string& source, 
     const jinja::value results = rt.execute(prog);
     return jinja::runtime::gather_string_parts(results)->as_string().str();
 }
+
+/// tools in OpenAI's shape: a bare tool as {"type": "function", "function": tool}
+json function_tools(const json& tools) {
+    if (!tools.is_array()) return tools;
+    json out = json::array();
+    for (const auto& t : tools)
+        out.push_back(t.is_object() && !t.contains("function") ? json{{"type", "function"}, {"function", t}} : t);
+    return out;
+}
+
+/// A template run as llama.cpp runs it (Gemma 4's, Mistral's: ChatForm::template_tokens): it reads each tool's
+/// "function" and the special tokens llama.cpp gives every template; Gemma 4's render that ends a turn with a
+/// generation prompt asked gets the model's turn (llama.cpp's gemma4 parser's fix-up)
+std::string run_llama_template(const jinja::program& prog, const std::string& source, const json& messages,
+                               const json& tools, bool add_generation_prompt, const json& kwargs,
+                               const ChatForm& form) {
+    json kw = kwargs.is_object() ? kwargs : json::object();
+    const json tokens = form.template_tokens();
+    for (auto it = tokens.begin(); it != tokens.end(); ++it)
+        if (!kw.contains(it.key())) kw[it.key()] = it.value();
+    std::string out = run_template(prog, source, messages, function_tools(tools), add_generation_prompt, kw);
+    if (form.gemma4() && add_generation_prompt && ends_with(out, std::string(gemma4::kTurnClose) + "\n"))
+        out += std::string(gemma4::kTurnOpen) + "model\n";
+    return out;
+}
 }   // namespace
 
 std::optional<std::string> probe_generation_prompt(std::string_view source, const json& kwargs) {
@@ -169,15 +196,9 @@ std::string ChatTemplate::render(const json& messages, const json& tools, bool a
         if (!drop) msgs.push_back(m);
     }
     try {
-        // Both API converters normalize tools to flat function specs. The
-        // NemoChonk GGUF template reads tool.function, unlike Qwen's form.
-        if (form_.nemo_tools() && tools.is_array()) {
-            json wrapped = json::array();
-            for (const auto& t : tools)
-                wrapped.push_back(t.contains("function") ? t : json{{"type", "function"}, {"function", t}});
-            return run_template(*prog_, source_, msgs, wrapped, add_generation_prompt, kwargs);
-        }
-        return run_template(*prog_, source_, msgs, tools, add_generation_prompt, kwargs);
+        if (form_.template_tokens().empty())
+            return run_template(*prog_, source_, msgs, tools, add_generation_prompt, kwargs);
+        return run_llama_template(*prog_, source_, msgs, tools, add_generation_prompt, kwargs, form_);
     } catch (const std::exception& e) {
         // the template refused the request (raise_exception, e.g. "No messages provided."): a 400 with its message;
         // any other error is the template's own (the server's 500)
@@ -220,25 +241,6 @@ json ChatTemplate::detect_caps() const {
         }
         messages.push_back(user);
         const std::string prompt = render_probe(messages, tools);
-        if (form_.nemo_tools()) {
-            size_t at = 0;
-            for (const auto& call : calls) {
-                const auto head = std::string(kNemoCalls) + jstr(call, "name") + std::string(kNemoArgs);
-                at = prompt.find(head, at);
-                if (at == std::string::npos) return false;
-                at += head.size();
-                // The probe always uses a flat object with a single string value.
-                const size_t end = prompt.find('}', at);
-                json args;
-                if (end == std::string::npos || !py_loads(prompt.substr(at, end + 1 - at), args) ||
-                    args != call["arguments"])
-                    return false;
-                at = end + 1;
-            }
-            for (const auto& r : replies)
-                if (prompt.find(r) == std::string::npos) return false;
-            return true;
-        }
         if (const BlockTags* b = form_.blocks()) {   // a block form: each call's JSON after its header
             for (int i = 0; i < count; ++i) {
                 const std::string head = b->model + jstr(calls[(size_t) i], "name") + b->call;
@@ -298,10 +300,9 @@ json ChatTemplate::detect_caps() const {
          {{"role", "assistant"}, {"content", "lamina_caps_answer"}, {"reasoning_content", "lamina_caps_reasoning"}},
          user});
     auto has = [&](const std::string& s, std::string_view x) { return s.find(x) != std::string::npos; };
-    return {{"supports_tools",
-             has(tool_prompt, "lamina_caps_call_0") && has(tool_prompt, "lamina_caps_description") &&
-                 (form_.blocks() != nullptr || (form_.nemo_tools() && has(tool_prompt, "[AVAILABLE_TOOLS]")) ||
-                  (has(tool_prompt, kCallStart) && has(tool_prompt, kFuncStart)))},
+    const bool calls_unseen = form_.blocks() != nullptr || form_.gemma4() || form_.mistral();   // (in their prompt)
+    return {{"supports_tools", has(tool_prompt, "lamina_caps_call_0") && has(tool_prompt, "lamina_caps_description") &&
+                                   (calls_unseen || (has(tool_prompt, kCallStart) && has(tool_prompt, kFuncStart)))},
             {"supports_tool_calls", calls_supported(1)},
             {"supports_system_role",
              has(render_probe(json::array({{{"role", "system"}, {"content", "lamina_caps_system"}}, user})),
@@ -1233,25 +1234,25 @@ public:
         if (token.empty()) return {};
         if (first_) {
             first_ = false;
-            if (token == "[THINK]") {
+            if (token == nemochonk::kThink) {
                 state_ = ParseState::kReasoning;
                 return {};
             }
             state_ = ParseState::kContent;
         }
-        if (token == "[/THINK]" && state_ != ParseState::kCall) {
+        if (token == nemochonk::kThinkEnd && state_ != ParseState::kCall) {
             state_ = ParseState::kContent;
             return {};
         }
         if (state_ == ParseState::kReasoning)
             return {{EventKind::kReasoning, std::string(token), nullptr}};
-        if (token == kNemoCalls && !schemas_.empty()) {
+        if (token == nemochonk::kCalls && !schemas_.empty()) {
             auto previous = close_call();
             state_ = ParseState::kCall;
             return previous;
         }
         if (state_ != ParseState::kCall) return {{EventKind::kContent, std::string(token), nullptr}};
-        if (!in_args_ && token == kNemoArgs) {
+        if (!in_args_ && token == nemochonk::kArgs) {
             in_args_ = true;
         } else {
             (in_args_ ? args_ : name_).append(token);
@@ -1280,8 +1281,8 @@ private:
             call->arguments = std::move(args);
             events.push_back({EventKind::kToolCall, "", std::move(call)});
         } else if (recover_) {
-            events.push_back({EventKind::kContent, std::string(kNemoCalls) + name_ +
-                                                       (in_args_ ? std::string(kNemoArgs) + args_ : ""), nullptr});
+            events.push_back({EventKind::kContent, std::string(nemochonk::kCalls) + name_ +
+                                                       (in_args_ ? std::string(nemochonk::kArgs) + args_ : ""), nullptr});
         } else {
             throw ToolCallError(known ? "NemoChonk returned invalid tool arguments (expected a JSON object)"
                                       : "NemoChonk requested an undeclared tool");
@@ -1299,7 +1300,7 @@ private:
 
 std::unique_ptr<OutputParser> make_output_parser(const ChatForm& form, bool thinking, const json& tools,
                                                  bool stream_tools, bool recover) {
-    if (form.nemo_tools()) return std::make_unique<NemoParser>(thinking, tools, stream_tools, recover);
+    if (form.mistral()) return std::make_unique<NemoParser>(thinking, tools, stream_tools, recover);
     return make_output_parser(form.blocks() != nullptr, thinking, tools, stream_tools, recover, form.compact_think());
 }
 

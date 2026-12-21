@@ -33,22 +33,14 @@ static_assert(sizeof(block_q8_0) == lamina::kQ8_0Bytes && sizeof(block_q8_1) == 
 namespace lamina::kernels {
 namespace {
 
-/// silu(g) * u, with the clamp (swiglu_limit > 0: silu(min(g, L)) * clamp(u, -L, L)); without it the expression as the
-/// kernels had it.  ggml-cuda's SiLU (this file compiles without fast math, for the exact kernels' IEEE arithmetic).
-__device__ __forceinline__ float swiglu_l(float g, float u, float lim) {
-    if (lim > 0.f) {
-        g = fminf(g, lim);
-        u = fminf(fmaxf(u, -lim), lim);
-    }
-    return silu_fast(g) * u;
-}
-
-/// A layout's activation of a gate and an up value: SwiGLU, or (act 1, Inkling 2's) the gate capped at beta and up at
-/// lbeta, beta tanh(g / beta) sigmoid(g) * lbeta tanh(u / lbeta)
+/// A layout's activation of a gate and an up value (ExpertAct): SwiGLU, Inkling 2's (the gate capped at beta and up
+/// at lbeta), ggml's tanh GELU of the gate times up, or NemoChonk's clamped relu^2 of the up value alone
 __device__ __forceinline__ float expert_act(float g, float u, const NativeExpertLayout& L) {
-    if (L.act == 1)
+    if (L.act == ExpertAct::relu2) return relu2_soft(u, L.act_beta);
+    if (L.act == ExpertAct::inkling)
         return L.act_beta * tanhf(g / L.act_beta) / (1.0f + __expf(-g)) * (L.act_lbeta * tanhf(u / L.act_lbeta));
-    return swiglu_l(g, u, L.swiglu_limit);
+    if (L.act == ExpertAct::gelu) return gelu_tanh(g) * u;
+    return swiglu_clamped(g, u, L.swiglu_limit);
 }
 /// A blob's two scales (its gate/up rows' products, its down rows'), or 1: `which` 0 or 1
 __device__ __forceinline__ float blob_scale(unsigned long long blob, const NativeExpertLayout& L, int which) {
@@ -499,6 +491,7 @@ native_gus_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t*
     const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32), hb = (int) (L.n_ff / 32);
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const float sc = blob_scale(grp_ptr[g], L, 0);
+    const bool gate = L.act != ExpertAct::relu2;   // (an ungated blob: its up rows alone, wu == wg)
     for (int b0 = e0; b0 < e1; b0 += GUS_BATCH) {
         const int b1 = min(e1, b0 + GUS_BATCH);
         for (int e = b0; e < b1; ++e) {
@@ -506,15 +499,23 @@ native_gus_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t*
             float sg[GUS_ROWS], su[GUS_ROWS];
 #pragma unroll
             for (int i = 0; i < GUS_ROWS; ++i) sg[i] = su[i] = 0.0f;
-            for (int k = lane; k < nb * F::ipb; k += 32) {
-                const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                const block_q8_1* xk = x + kbx * (F::qk / 32);
+            if (gate)
+                for (int k = lane; k < nb * F::ipb; k += 32) {
+                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                    const block_q8_1* xk = x + kbx * (F::qk / 32);
 #pragma unroll
-                for (int i = 0; i < GUS_ROWS; ++i) {
-                    sg[i] += F::dot(wg + (size_t) i * L.gu_row, xk, kbx, iqs);
-                    su[i] += F::dot(wu + (size_t) i * L.gu_row, xk, kbx, iqs);
+                    for (int i = 0; i < GUS_ROWS; ++i) {
+                        sg[i] += F::dot(wg + (size_t) i * L.gu_row, xk, kbx, iqs);
+                        su[i] += F::dot(wu + (size_t) i * L.gu_row, xk, kbx, iqs);
+                    }
                 }
-            }
+            else
+                for (int k = lane; k < nb * F::ipb; k += 32) {
+                    const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+                    const block_q8_1* xk = x + kbx * (F::qk / 32);
+#pragma unroll
+                    for (int i = 0; i < GUS_ROWS; ++i) su[i] += F::dot(wu + (size_t) i * L.gu_row, xk, kbx, iqs);
+                }
 #pragma unroll
             for (int i = 0; i < GUS_ROWS; ++i) {
                 const float gv = warp_sum(sg[i]) * sc, uv = warp_sum(su[i]) * sc;
@@ -641,7 +642,7 @@ __device__ __forceinline__ void gus_sub_pass(const uint8_t* wg, const uint8_t* w
     rows_sub<TG, 16, NS, 2, NE>(w, x, t, lut, v);
     if (t == 0)
 #pragma unroll
-        for (int c = 0; c < NE; ++c) sh[c][col] = swiglu_l(v[0][c], v[1][c], lim);
+        for (int c = 0; c < NE; ++c) sh[c][col] = swiglu_clamped(v[0][c], v[1][c], lim);
 }
 
 // native_gus_kernel for gate/up rows of NS calls (n_embd 2560: 80, 2048: 64): a half-warp takes a column of h (its gate
@@ -885,7 +886,7 @@ __device__ __forceinline__ void gu_h_pass(const uint8_t* wg, const uint8_t* wu, 
     rows_sub<TG, 16, kHadGuCalls, 2, NE>(w, x, t, lut, v);
     if (t == 0)
 #pragma unroll
-        for (int c = 0; c < NE; ++c) h[(size_t) c * n_ff] = swiglu_l(v[0][c], v[1][c], lim);
+        for (int c = 0; c < NE; ++c) h[(size_t) c * n_ff] = swiglu_clamped(v[0][c], v[1][c], lim);
 }
 
 template <int TG>
@@ -970,7 +971,7 @@ __global__ void __launch_bounds__(kHadRows * 32) hadamard_rows_kernel(const T* x
 // clang-format on
 /// a layout's gate/up rows' calls for native_gus_sub_kernel (80 or 64), or 0: the generic kernel
 int gu_sub_ns(const NativeExpertLayout& L) {
-    if (L.act != 0 || L.scale_off != 0) return 0;
+    if (L.act != ExpertAct::swiglu || L.scale_off != 0) return 0;
     switch (L.gu_type) {
         // clang-format off
 #define LAMINA_GU_SUB(T) case T:
@@ -1380,6 +1381,9 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case GgmlType::Q2_0: dq_shared<GgmlType::Q2_0>(vx, ibs, y, tid); break;
         case GgmlType::Q4_K: dq_shared<GgmlType::Q4_K>(vx, ibs, y, tid); break;
         case GgmlType::Q5_K: dq_shared<GgmlType::Q5_K>(vx, ibs, y, tid); break;
+        case GgmlType::Q4_0: dq_shared<GgmlType::Q4_0>(vx, ibs, y, tid); break;
+        case GgmlType::Q4_1: dq_shared<GgmlType::Q4_1>(vx, ibs, y, tid); break;
+        case GgmlType::Q2_K: dq_shared<GgmlType::Q2_K>(vx, ibs, y, tid); break;
         case GgmlType::Q5_0: dq_shared<GgmlType::Q5_0>(vx, ibs, y, tid); break;
         case GgmlType::Q5_1: dq_q5_1(vx, ibs, y, tid); break;
         case GgmlType::Q8_0: dq_shared<GgmlType::Q8_0>(vx, ibs, y, tid); break;
@@ -1419,8 +1423,9 @@ bool is_iq(int t) {
     return t == GgmlType::IQ2_XXS || t == GgmlType::IQ2_XS || t == GgmlType::IQ3_XXS || t == GgmlType::IQ4_NL ||
            t == GgmlType::IQ3_S || t == GgmlType::IQ2_S || t == GgmlType::IQ4_XS || t == GgmlType::IQ1_M ||
            t == GgmlType::Q2_0 || t == GgmlType::Q3_K || t == GgmlType::Q4_K || t == GgmlType::Q5_K ||
-           t == GgmlType::Q6_K || t == GgmlType::IQ1_S || t == GgmlType::Q5_0 || t == GgmlType::Q5_1 ||
-           t == GgmlType::Q8_0 || t == GgmlType::BF16 || t == GgmlType::MXFP4 || t == GgmlType::NVFP4 ||
+           t == GgmlType::Q6_K || t == GgmlType::IQ1_S || t == GgmlType::Q4_0 || t == GgmlType::Q5_0 ||
+           t == GgmlType::Q5_1 || t == GgmlType::Q8_0 || t == GgmlType::BF16 || t == GgmlType::MXFP4 ||
+           t == GgmlType::Q4_1 || t == GgmlType::Q2_K || t == GgmlType::NVFP4 ||
            (t >= GgmlType::TQP5 && t <= GgmlType::TQP7);
 }
 
@@ -1429,32 +1434,8 @@ bool is_iq(int t) {
 bool iq_supported(int t) noexcept { return is_iq(t); }
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
-    switch (t) {
-        case GgmlType::IQ2_XXS: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
-        case GgmlType::IQ2_XS: return (size_t) (n / 256) * sizeof(block_iq2_xs);
-        case GgmlType::IQ3_XXS: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
-        case GgmlType::IQ4_NL: return (size_t) (n / 32) * sizeof(block_iq4_nl);
-        case GgmlType::IQ3_S: return (size_t) (n / 256) * sizeof(block_iq3_s);
-        case GgmlType::IQ2_S: return (size_t) (n / 256) * sizeof(block_iq2_s);
-        case GgmlType::IQ1_M: return (size_t) (n / 256) * sizeof(block_iq1_m);
-        case GgmlType::IQ4_XS: return (size_t) (n / 256) * sizeof(block_iq4_xs);
-        case GgmlType::Q3_K: return (size_t) (n / 256) * sizeof(block_q3_K);
-        case GgmlType::Q2_0: return (size_t) (n / 64) * sizeof(block_q2_0);
-        case GgmlType::Q4_K: return (size_t) (n / 256) * sizeof(block_q4_K);
-        case GgmlType::Q5_K: return (size_t) (n / 256) * sizeof(block_q5_K);
-        case GgmlType::Q6_K: return (size_t) (n / 256) * sizeof(block_q6_K);
-        case GgmlType::IQ1_S: return (size_t) (n / 256) * sizeof(block_iq1_s);
-        case GgmlType::Q5_0: return (size_t) (n / 32) * sizeof(block_q5_0);
-        case GgmlType::Q5_1: return (size_t) (n / 32) * sizeof(block_q5_1);
-        case GgmlType::Q8_0: return (size_t) (n / 32) * sizeof(block_q8_0);
-        case GgmlType::BF16: return (size_t) n * 2;
-        case GgmlType::MXFP4: return (size_t) (n / 32) * sizeof(block_mxfp4);
-        case GgmlType::NVFP4: return (size_t) (n / 64) * sizeof(block_nvfp4);
-        case GgmlType::TQP5: return (size_t) (n / 128) * sizeof(block_tqp5);
-        case GgmlType::TQP6: return (size_t) (n / 128) * sizeof(block_tqp6);
-        case GgmlType::TQP7: return (size_t) (n / 128) * sizeof(block_tqp7);
-        default: return 0;
-    }
+    int elems = 0, bytes = 0;
+    return is_iq(t) && lamina::block_geometry((uint32_t) t, elems, bytes) ? (size_t) (n / elems) * (size_t) bytes : 0;
 }
 
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
@@ -1472,7 +1453,8 @@ void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y,
 /// dense products)
 #define LAMINA_IQ_MMVQ_FMTS(X)                                                                                         \
     X(GgmlType::Q5_1) X(GgmlType::IQ2_XXS) X(GgmlType::IQ2_XS) X(GgmlType::IQ3_XXS) X(GgmlType::IQ1_S)                 \
-    X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ1_M) X(GgmlType::MXFP4) X(GgmlType::NVFP4) LAMINA_TQP_FMTS(X)
+    X(GgmlType::IQ3_S) X(GgmlType::IQ2_S) X(GgmlType::IQ1_M) X(GgmlType::MXFP4) X(GgmlType::NVFP4) X(GgmlType::Q4_1)   \
+    X(GgmlType::Q2_K) LAMINA_TQP_FMTS(X)
 // clang-format on
 void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     const int qk = fmt_qk(t);
@@ -1736,10 +1718,10 @@ struct Grouped {
     void validate() const {
         // the activations: q8_1 throughout, or a pair of --expert-math exact's kernels (SwiGLU, no per-expert scales)
         const bool q8_1 = L.gu_act == GgmlType::Q8_1 && L.d_act == GgmlType::Q8_1;
-        if (!q8_1 && (!native_expert_exact_supported(L.gu_type, L.d_type, L.gu_act, L.d_act) || L.act != 0 ||
-                      L.scale_off != 0)) {
+        if (!q8_1 && (!native_expert_exact_supported(L.gu_type, L.d_type, L.gu_act, L.d_act) ||
+                      L.act != ExpertAct::swiglu || L.scale_off != 0)) {
             refuse("native_expert_grouped: activations %d / %d over types %d / %d (act %d) have no kernels", L.gu_act,
-                   L.d_act, L.gu_type, L.d_type, L.act);
+                   L.d_act, L.gu_type, L.d_type, (int) L.act);
         }
         if (L.n_ff % 32 != 0 || L.n_embd % (DOWN_WARPS * DOWN_ROWS) != 0) {
             refuse("native_expert_grouped: n_ff %lld / n_embd %lld do not divide into the kernels' rows",
@@ -1780,10 +1762,10 @@ struct Grouped {
                    L.had_block, (long long) L.n_embd, (long long) L.n_ff, cpu::kHadamardBlock,
                    (long long) kSubWide.n_embd, (long long) kSubWide.n_ff);
         }
-        if (L.act != 0 || L.scale_off != 0)
+        if (L.act != ExpertAct::swiglu || L.scale_off != 0)
             refuse("native_expert_grouped: the folded kernels take SwiGLU without per-expert scales (act %d, scales "
                    "at %zu)",
-                   L.act, L.scale_off);
+                   (int) L.act, L.scale_off);
         auto* hf = (float*) ((uint8_t*) scratch + native_expert_scratch_bytes(cap_entries, L.n_ff));
         const unsigned parts = (unsigned) (L.n_ff / cpu::kHadamardBlock);
         const dim3 gs((unsigned) (L.n_embd / (DOWN_WARPS * 32 / kHadDownG)), (unsigned) cap_groups);

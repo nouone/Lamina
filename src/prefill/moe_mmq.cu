@@ -91,13 +91,13 @@ __global__ void copy1_kernel(const uint8_t* __restrict__ a, int64_t na, const ui
 }
 
 __global__ void swiglu_kernel(const float* __restrict__ gu, float* __restrict__ h, int64_t rows, int64_t n_ff,
-                              bool interleaved) {
+                              bool interleaved, float limit) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * n_ff) return;
     const int64_t r = i / n_ff, k = i % n_ff;
     const float* row = gu + r * 2 * n_ff;
     const float g = interleaved ? row[2 * k] : row[k], u = interleaved ? row[2 * k + 1] : row[n_ff + k];
-    h[i] = lamina::kernels::silu_fast(g) * u;
+    h[i] = lamina::kernels::swiglu_clamped(g, u, limit);
 }
 
 __global__ void iota_kernel(int32_t* dst, int64_t n) {
@@ -271,6 +271,9 @@ bool supported(int t) {
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q5_1:   // unsloth's files
         case GGML_TYPE_Q3_K:   // AngelSlim's Hy4-flash Q3_K
+        case GGML_TYPE_Q4_0:   // Gemma 4's quantization-aware files
+        case GGML_TYPE_Q4_1:   // in unsloth's Q4_0 and Q4_1 files of Gemma 4
+        case GGML_TYPE_Q2_K:   // unsloth's UD-Q2_K_XL and UD-IQ2_XXS of Gemma 4
         case GGML_TYPE_Q5_0:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_MXFP4:
@@ -343,6 +346,9 @@ void run_type(ggml_backend_cuda_context& ctx, ggml_type t, const mmq_args& a, gg
         case GGML_TYPE_Q4_K: run_case<GGML_TYPE_Q4_K>(ctx, a, prec, s); break;
         case GGML_TYPE_Q5_K: run_case<GGML_TYPE_Q5_K>(ctx, a, prec, s); break;
         case GGML_TYPE_Q6_K: run_case<GGML_TYPE_Q6_K>(ctx, a, prec, s); break;
+        case GGML_TYPE_Q4_0: run_case<GGML_TYPE_Q4_0>(ctx, a, prec, s); break;
+        case GGML_TYPE_Q4_1: run_case<GGML_TYPE_Q4_1>(ctx, a, prec, s); break;
+        case GGML_TYPE_Q2_K: run_case<GGML_TYPE_Q2_K>(ctx, a, prec, s); break;
         case GGML_TYPE_Q5_0: run_case<GGML_TYPE_Q5_0>(ctx, a, prec, s); break;
         case GGML_TYPE_Q5_1: run_case<GGML_TYPE_Q5_1>(ctx, a, prec, s); break;
         case GGML_TYPE_MXFP4: run_case<GGML_TYPE_MXFP4>(ctx, a, prec, s); break;
@@ -475,6 +481,7 @@ bool run_tab(ggml_backend_cuda_context* ctx, ggml_type t, const mmq_args& a, con
         LAMINA_TAB_CASE(GGML_TYPE_Q5_K);
         LAMINA_TAB_CASE(GGML_TYPE_Q2_0);
         LAMINA_TAB_CASE(GGML_TYPE_IQ4_NL);
+        LAMINA_TAB_CASE(GGML_TYPE_Q4_0);
         LAMINA_TAB_CASE(GGML_TYPE_Q5_0);
         LAMINA_TAB_CASE(GGML_TYPE_Q5_1);
         LAMINA_TAB_CASE(GGML_TYPE_Q8_0);
@@ -616,6 +623,22 @@ void Context::run(const Product& p, void* stream) {
     ck(cudaGetLastError(), "mul_mat_q");
 }
 
+void Context::run_down(const Product& up, size_t down_off, int down_type, const float* h, void* hq, float* dst,
+                       void* stream, bool gated) {
+    if (up.tab) lamina::kernels::refuse("prefill mmq: run_down reads down matrices at w, not through a table");
+    const int64_t n_ff = gated ? up.w_rows / 2 : up.w_rows;
+    quantize(h, nullptr, hq, down_type, n_ff, n_ff, up.total_rows, stream);
+    Product down = up;
+    down.w = (const uint8_t*) up.w + down_off;
+    down.type = down_type;
+    down.w_rows = up.w_cols;
+    down.w_cols = n_ff;
+    down.xq = hq;
+    down.dst = dst;
+    down.ld_dst = up.w_cols;
+    run(down, stream);
+}
+
 void Context::run_dense(const void* w, int type, int64_t rows, int64_t cols, const void* xq, int64_t T, float* dst,
                         int64_t ld_dst, void* stream) {
     if (T <= 0) return;
@@ -698,9 +721,9 @@ bool gather_native_group(const uint8_t* const* blob, int n, size_t up_off, size_
     return true;
 }
 
-void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream) {
+void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, float limit) {
     if (rows <= 0) return;
-    swiglu_kernel<<<blocks(rows * n_ff), 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, interleaved);
+    swiglu_kernel<<<blocks(rows * n_ff), 256, 0, (cudaStream_t) stream>>>(gu, h, rows, n_ff, interleaved, limit);
     ck(cudaGetLastError(), "swiglu");
 }
 

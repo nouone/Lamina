@@ -365,8 +365,7 @@ bool ServeLoop::next_line(std::string& out) {
 void ServeLoop::pp_line(int64_t done) {
     if (pp_total <= 0) return;
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
-    serve_print("PP %lld %lld %.0f %.1f\n", (long long) (done - pp_from), (long long) pp_total, ms,
-                ms > 0 ? 1000.0 * (double) (done - pp_from) / ms : 0.0);
+    lamina::program::print_progress(done - pp_from, pp_total, ms);
 }
 
 void ServeLoop::land_moves() {
@@ -467,13 +466,8 @@ bool ServeLoop::loan_line(const std::string& line) {
     if (proto::has_fields(line, proto::kLend)) {
         long long dev = -1;
         unsigned long long bytes = 0;
-        std::string why;
-        if (std::sscanf(line.c_str() + 5, "%lld %llu", &dev, &bytes) != 2 || bytes == 0) {
-            why = "expected LEND <device> <bytes>";
-        } else if (!io.in_process) {
-            why = "a loan is memory of the engine's own process";
-        } else if (enc_loan.cache != nullptr) {
-            why = "a loan is out already";
+        std::string why = lamina::program::lend_refusal(line, io.in_process, enc_loan.cache != nullptr, dev, bytes);
+        if (!why.empty()) {
         } else if (srcp == nullptr) {
             why = "the experts have no arena to come back from";
         } else {
@@ -512,9 +506,9 @@ bool ServeLoop::loan_line(const std::string& line) {
             }
         }
         if (why.empty())
-            serve_print("LENT %llu %llu %lld %zu\n", (unsigned long long) (uintptr_t) enc_loan.base(),
-                        (unsigned long long) enc_loan.bytes(), (long long) enc_loan.slots(), enc_loan.lent.size());
-        else serve_print("ERR no loan: %s\n", why.c_str());
+            lamina::program::print_lent(enc_loan.base(), (unsigned long long) enc_loan.bytes(),
+                                        (long long) enc_loan.slots(), (long long) enc_loan.lent.size());
+        else lamina::program::print_no_loan(why);
         return true;
     }
     if (line == proto::kUnlend) {
@@ -572,7 +566,7 @@ int ServeLoop::request(const std::string& line) {
     err.clear();           // a stopped request's "cancelled" is stale
     const bool geni = proto::has_fields(line, proto::kGenI);
     if (!geni && !proto::has_fields(line, proto::kGen)) {
-        serve_print("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,id,...>\n");
+        serve_print("ERR %.*s\n", (int) proto::kExpectedGen.size(), proto::kExpectedGen.data());
         return 0;
     }
     // optional keys between max_new and the ids: the sampler's (temperature=F, top_p=F, top_k=N, min_p=F,
@@ -583,12 +577,10 @@ int ServeLoop::request(const std::string& line) {
     // prompt, before the first `T`); unknown keys are skipped.  Absent keys: greedy, no penalties.
     lamina::program::GenRequest gq;
     rq.spec_min_p = o.spec_min_p;
-    std::string bad =
-        lamina::program::parse_gen(line.c_str() + (geni ? 5 : 4), geni, gq, [&](const std::string& key, const char* v) {
-            if (key == "spec_min_p") rq.spec_min_p = std::clamp((double) std::strtof(v, nullptr), 0.0, 1.0);
-            else if (key == "lamina_conversation_id")
-                rq.chat_label = v;   // the client's own id, for the tier's file names
-        });
+    std::string bad = lamina::program::parse_gen_line(line, geni, gq, [&](const std::string& key, const char* v) {
+        if (key == "spec_min_p") rq.spec_min_p = std::clamp((double) std::strtof(v, nullptr), 0.0, 1.0);
+        else if (key == "lamina_conversation_id") rq.chat_label = v;   // the client's own id, for the tier's file names
+    });
     // the room: before a cell's position is written (the image path's table holds max_context + 64 of them)
     if (bad.empty()) bad = lamina::program::gen_fits(gq, n_vocab, rv.max_context - 8);
     if (!bad.empty()) {
@@ -1192,7 +1184,7 @@ void ServeLoop::answer(Request& rq) {
     clocks.release_after(o.clocks_hold);
     lamina::program::print_request_line((size_t) rq.n, (size_t) rq.reuse, rq.prompt_ms, (long long) rq.dr.produced,
                                         decode_ms, rq.finish, "");
-    if (pcache->enabled()) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", pcache->summary().c_str());
+    if (pcache->enabled()) pcache->log_summary();
     pcache->spare();   // (the next run's checkpoint buffers, pinned, after the answer)
     if (pcache->spill_enabled()) pcache->recapture_grown();   // (the tier's copy of a grown conversation)
     check_stack_limit(rv.main_gpu);

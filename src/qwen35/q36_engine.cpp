@@ -3,6 +3,7 @@
 // the drafts' host part, the conversation cache's state; the experts' placement (place_experts).
 #include "q36_engine.hpp"
 #include "lamina/core/device_memory.hpp"
+#include "lamina/core/state_copy.hpp"
 
 namespace lamina::qwen35 {
 
@@ -1141,22 +1142,14 @@ bool Engine::kv_copy(int64_t cells, int64_t held, uint8_t* host, bool to_host) {
 }
 
 bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) {
-    const size_t H = (size_t) m->g.n_head_kv, kr = m->kv_row(), w = (size_t) (hi - lo) * kr,
-                 mine = (size_t) (held - lo) * kr;
+    const size_t H = (size_t) m->g.n_head_kv, kr = m->kv_row();
     bool ok = true;
     for (Engine* e = this; e != nullptr; e = e->nxt) {
         e->on();
-        const size_t row = (size_t) e->ctx * kr;   // a KV head's cells on the device
         for (size_t l = 0; l < e->kc.size(); ++l) {
             if (!e->kc[l]) continue;
-            for (__half* d : {e->kc[l], e->vc[l]}) {
-                uint8_t* const at = reinterpret_cast<uint8_t*>(d) + (size_t) lo * kr;
-                if (w > 0)
-                    ok = ok &&
-                         soft(to_host ? cudaMemcpy2DAsync(host, mine, at, row, w, H, cudaMemcpyDeviceToHost, e->st)
-                                      : cudaMemcpy2DAsync(at, row, host, mine, w, H, cudaMemcpyHostToDevice, e->st));
-                host += H * mine;
-            }
+            for (__half* d : {e->kc[l], e->vc[l]})
+                ok = ok && lamina::core::kv_rows_copy(d, H, (size_t) e->ctx, kr, lo, hi, held, host, to_host, e->st);
         }
         ok = soft(cudaStreamSynchronize(e->st)) && ok;
     }
@@ -1165,12 +1158,11 @@ bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool 
 }
 
 void Engine::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const {
-    const size_t kr = m->kv_row(), w = (size_t) (hi - lo) * kr, mine = (size_t) held * kr;
     size_t rows = 0;   // a KV head's cells of a layer's K or V
     for (const Engine* e = this; e != nullptr; e = e->nxt)
         for (size_t l = 0; l < e->kc.size(); ++l)
             if (e->kc[l]) rows += 2 * (size_t) m->g.n_head_kv;
-    for (size_t r = 0; r < rows; ++r) std::memcpy(out + r * w, copy + r * mine + (size_t) lo * kr, w);
+    lamina::core::kv_rows_pack(copy, rows, m->kv_row(), lo, hi, held, out);
 }
 
 bool Engine::kv_from(int src, int64_t cells) {
@@ -1204,7 +1196,7 @@ int Engine::spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::ve
     const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
     sync_all();
     L.on();
-    L.draft_wide = since_out < kWideSpan;   // (the text's last tokens left the draft head's subset)
+    L.draft_wide = vocab.wide();   // (the text's last tokens left the draft head's subset)
     float* seeds = L.mtp_seed();
     if (mtp) {
         // rows of the first MTP call: (hmain row i, fix[i]) at positions pos - fix.size() + i, then (hlast, x) at
@@ -1280,8 +1272,8 @@ int Engine::spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::ve
     if (cancel != nullptr && cancel->load()) a = 0;
     for (int i = 0; i <= a; ++i) picks[i] = L.hpin[2 + i];
     on();
-    note_token(x_tok);   // the rows kept join the text
-    for (int i = 0; i < a; ++i) note_token(drafts[(size_t) i]);
+    vocab.note(x_tok);   // the rows kept join the text
+    for (int i = 0; i < a; ++i) vocab.note(drafts[(size_t) i]);
     commit(a + 1);
     if (mtp) {   // (the seed of the block's next call)
         L.on();

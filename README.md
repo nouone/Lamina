@@ -12,6 +12,8 @@ Supported models:
 - [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) (unsloth)
 - [Hy4-flash](https://huggingface.co/AngelSlim/Hy4-flash-GGUF) (AngelSlim)
 - [Inkling 2 Mini](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (unsloth)
+- Gemma 4 QAT [E2B](https://huggingface.co/unsloth/gemma-4-E2B-it-qat-GGUF), [E4B](https://huggingface.co/unsloth/gemma-4-E4B-it-qat-GGUF), [12B](https://huggingface.co/unsloth/gemma-4-12B-it-qat-GGUF), [26B-A4B](https://huggingface.co/unsloth/gemma-4-26B-A4B-it-qat-GGUF) and [31B](https://huggingface.co/unsloth/gemma-4-31B-it-qat-GGUF) (unsloth, Google) (pending release)
+- [Mistral 5 Nano Preview](https://huggingface.co/lmstudio-community/NemoChonk-Nano-95B-A7B-Preview-GGUF) (lmstudio-community's MXFP4_MOE, unsloth) (pending release)
 
 Speeds against llama.cpp and Strata on one PC are in [docs/COMPARISON.md](docs/COMPARISON.md).
 
@@ -20,16 +22,7 @@ Support for other quants may be added upon request.
 ## Requirements
 
 - **An NVIDIA GPU**, RTX 30, 40 or 50 series, or the workstation cards of those generations, with a driver for CUDA 13.
-- **RAM** for the experts:
-
-  | Model file | RAM taken |
-  | --- | --- |
-  | Qwen3.8-Flash-Next, [ISTA-DASLab's GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF) | ~53 GB |
-  | Qwen3.8-Flash-Next, [unsloth's UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF) | ~81 GB |
-  | Qwen3.6-35B-A3B, [unsloth's UD-Q4_K_XL](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF) | ~22 GB on one GPU, ~2 GB split over GPUs that hold it |
-  | Qwen3.8-27B, [unsloth's UD-Q6_K_M](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | ~2 GB |
-  | Inkling 2 Mini, [unsloth's UD-IQ4_XS](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) | ~1 GB (the model in ~16 GB of VRAM); ~14 GB on a smaller card |
-
+- **RAM** for the experts and prompt cache, see model requirements.
 - **An SSD**.
 - **A 64-bit x86 CPU with AVX2**. 64-bit Arm support is built but not tested with a GPU. The CPU computes the experts no GPU holds, so its cores and the RAM's bandwidth set much of the speed.
 - **Windows 10 / 11 or Linux** - no Apple hardware to test on, sorry.
@@ -51,11 +44,9 @@ download-draft-layer.bat MODEL_FOLDER      (Windows)
 Load with `--drafter <file>` or the configuration line:
 `"--drafter", "<folder>/Lamina-Qwen3.8-Flash-Next-MTP.gguf"`
 
-For Flash-Next, `--drafter` does not accept other MTP formats.
+For Flash-Next, `--drafter` also takes unsloth's [MTP heads](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/MTP) (`mtp-Qwen3.8-Flash-Next-*.gguf`), and the server uses one beside the model when Lamina's layer is not found. Lamina's layer is faster and takes less VRAM.
 
-Qwen4-35B-A3B drafts with its file's MTP block. RadixArk's DFlash2 drafter, `dflash-Qwen4-35B-A3B-Q8_0.gguf` in
-[unsloth's repository](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), can take its place (`--drafter <file>`): up
-to 7 drafts a block, windows of 6 tokens by default.
+Mistral 5 Nano drafts with its MTP block: lmstudio-community's MXFP4_MOE holds it; with unsloth's or ggml-org's files, put the repository's `mtp-*.gguf` beside the model (or name it with `--drafter`).
 
 ### Video pi extension
 
@@ -106,7 +97,7 @@ keeps the placement the model file has, for native-template compatibility.
 ## Documentation
 
 - [docs/SETUP.md](docs/SETUP.md): the build, a model file, the release binaries, the configs, choosing the GPUs,
-  Qwen3.6 and Qwen3.8-27B.
+  Qwen3.6 and Qwen3.8-27B, Inkling 2 Mini, Gemma 4, Mistral 5 Nano.
 - [docs/USING.md](docs/USING.md): the server, its API and web app, clients, pictures, image generation, MCP tools.
 - [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md): conversations that survive a restart, their ids, titles
   and deletion.

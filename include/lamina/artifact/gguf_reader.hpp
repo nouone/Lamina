@@ -67,6 +67,12 @@ struct TensorInfo {
         for (auto d : shape) n *= d;
         return n;
     }
+    /// its rows: the dimensions after the first, multiplied (a matrix's outputs)
+    uint64_t rows() const {
+        uint64_t n = 1;
+        for (size_t i = 1; i < shape.size(); ++i) n *= shape[i];
+        return n;
+    }
     /// Its dimensions as ggml counts them (ggml_n_dims): up to the last that is not 1, one at least
     uint32_t n_dims() const {
         uint32_t n = (uint32_t) shape.size();
@@ -487,6 +493,16 @@ public:
     /// A numeric array's every element, read from the mapping (MetaValue keeps short arrays' alone): integers
     /// sign-extended to 64 bits as MetaValue::u holds them, BOOL as 0 / 1, floats converted.  False when the key is
     /// missing or not an array of numbers.
+    /// A per-layer key's `n` values: an array of n numbers, or one number for every layer; "" or what is wrong
+    std::string numbers_or_one(const std::string& key, size_t n, std::vector<uint64_t>& out) const {
+        if (const MetaValue* v = get(key); v && v->is_num()) {
+            out.assign(n, v->u);
+            return {};
+        }
+        if (!numbers(key, &out)) return key + " is missing, or not a number or an array of numbers";
+        if (out.size() != n) return key + " has " + std::to_string(out.size()) + " values, not " + std::to_string(n);
+        return {};
+    }
     bool numbers(const std::string& key, std::vector<uint64_t>* ints, std::vector<double>* reals = nullptr) const {
         const MetaValue* v = get(key);
         if (v == nullptr || v->type != MetaType::ARRAY) return false;
@@ -1180,6 +1196,26 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     return {};
 }
 
+namespace detail {
+/// `ints`, then `reals`, under `a` (the architecture and a dot): present, integers and numbers; "" or the first that
+/// is not
+template <size_t NI, size_t NR>
+std::string check_keys(const GgufFile& f, const std::string& a, const char* const (&ints)[NI],
+                       const char* const (&reals)[NR]) {
+    for (const char* k : ints) {
+        const MetaValue* v = f.get(a + k);
+        if (!v) return "missing " + a + k;
+        if (!v->is_int()) return a + k + " is not an integer";
+    }
+    for (const char* k : reals) {
+        const MetaValue* v = f.get(a + k);
+        if (!v) return "missing " + a + k;
+        if (!v->is_num()) return a + k + " is not a number";
+    }
+    return {};
+}
+}   // namespace detail
+
 /// Hy4-flash's keys, present and of their types (integers, reals; arrays: per-layer arrays of `block_count`); the
 /// shapes and the rest are lamina/hy4/geometry.hpp's (hy4::read_geometry), which the engine path reads.
 inline std::string check_architecture_hy4(const GgufFile& g) {
@@ -1203,16 +1239,7 @@ inline std::string check_architecture_hy4(const GgufFile& g) {
         "attention.sliding_window",
     };
     static const char* const reals[] = {"rope.freq_base", "rope.freq_base_swa", "attention.layer_norm_rms_epsilon"};
-    for (const char* k : nums) {
-        const MetaValue* v = g.get(a + k);
-        if (!v) return "missing " + a + k;
-        if (!v->is_int()) return a + k + " is not an integer";
-    }
-    for (const char* k : reals) {
-        const MetaValue* v = g.get(a + k);
-        if (!v) return "missing " + a + k;
-        if (!v->is_num()) return a + k + " is not a number";
-    }
+    if (std::string e = detail::check_keys(g, a, nums, reals); !e.empty()) return e;
     const uint64_t n = g.get(a + "block_count")->u;
     for (const char* k : {"attention.head_count", "attention.sliding_window_pattern"}) {
         const MetaValue* v = g.get(a + k);
@@ -1249,26 +1276,65 @@ inline std::string check_architecture_inkling2(const GgufFile& f) {
         "attention.layer_norm_rms_epsilon", "attention.qk_clip",    "attention.relative_clip",
         "attention.log_scale_alpha",        "activation.situ_beta", "activation.situ_linear_beta",
     };
-    for (const char* k : nums) {
-        const MetaValue* v = f.get(a + k);
-        if (!v) return "missing " + a + k;
-        if (!v->is_int()) return a + k + " is not an integer";
-    }
-    for (const char* k : reals) {
-        const MetaValue* v = f.get(a + k);
-        if (!v) return "missing " + a + k;
-        if (!v->is_num()) return a + k + " is not a number";
-    }
+    if (std::string e = detail::check_keys(f, a, nums, reals); !e.empty()) return e;
     const MetaValue* p = f.get(a + "attention.sliding_window_pattern");
     if (!p || p->type != MetaType::ARRAY) return "missing " + a + "attention.sliding_window_pattern";
+    return {};
+}
+
+/// Gemma 4's keys, present and of their types; the shapes and the rest are lamina/gemma4/geometry.hpp's
+/// (gemma4::read_geometry).
+inline std::string check_architecture_gemma4(const GgufFile& f) {
+    const std::string a = "gemma4.";
+    static const char* const nums[] = {
+        "block_count",          "embedding_length",         "context_length",
+        "attention.head_count", "attention.key_length",     "attention.key_length_swa",
+        "rope.dimension_count", "rope.dimension_count_swa", "attention.sliding_window",
+    };
+    static const char* const reals[] = {"attention.layer_norm_rms_epsilon", "rope.freq_base", "rope.freq_base_swa"};
+    if (std::string e = detail::check_keys(f, a, nums, reals); !e.empty()) return e;
+    for (const char* k : {"attention.sliding_window_pattern", "attention.head_count_kv", "feed_forward_length"})
+        if (!f.get(a + k)) return "missing " + a + k;
+    return {};
+}
+
+/// NemoChonk's keys, present and of their types; the shapes and the rest are lamina/nemochonk/geometry.hpp's
+/// (nemochonk::read_geometry).
+inline std::string check_architecture_nemochonk(const GgufFile& f) {
+    const std::string a = "nemochonk.";
+    static const char* const nums[] = {
+        "block_count",
+        "embedding_length",
+        "context_length",
+        "attention.head_count",
+        "attention.key_length",
+        "attention.value_length",
+        "attention.indexer.head_count",
+        "attention.indexer.key_length",
+        "attention.indexer.top_k",
+        "ssm.group_count",
+        "ssm.state_size",
+        "ssm.inner_size",
+        "ssm.conv_kernel",
+        "hyper_connection.count",
+        "expert_count",
+        "expert_used_count",
+        "moe_latent_size",
+    };
+    static const char* const reals[] = {"attention.layer_norm_rms_epsilon", "attention.layer_norm_epsilon",
+                                        "expert_weights_scale"};
+    if (std::string e = detail::check_keys(f, a, nums, reals); !e.empty()) return e;
+    for (const char* k : {"attention.head_count_kv", "feed_forward_length", "expert_feed_forward_length"})
+        if (!f.get(a + k)) return "missing " + a + k;
     return {};
 }
 
 /// The architecture guard: "" when the engine can read the model whose metadata shard is `f`, else the first problem.
 /// Qwen3.8-Flash-Next (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B
 /// (qwen35moe) and Qwen3.8-27B (qwen35) must carry every key their geometry is read from (core::geometry_from_gguf),
-/// Hy4-flash and Inkling 2 the keys their paths read (check_architecture_hy4, check_architecture_inkling2); in every
-/// family an end-of-text token id is an integer.
+/// Hy4-flash, Inkling 2, Gemma 4 and NemoChonk the keys their paths read (check_architecture_hy4,
+/// check_architecture_inkling2, check_architecture_gemma4, check_architecture_nemochonk); in every family an
+/// end-of-text token id is an integer.
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
@@ -1280,7 +1346,8 @@ inline std::string check_architecture(const GgufFile& f) {
     if (family == ModelFamily::Qwen35) return check_architecture_qwen35(f, "qwen35", false);
     if (family == ModelFamily::HyV4Flash) return check_architecture_hy4(f);
     if (family == ModelFamily::Inkling2) return check_architecture_inkling2(f);
-    if (family == ModelFamily::NemoChonk) return {};
+    if (family == ModelFamily::Gemma4) return check_architecture_gemma4(f);
+    if (family == ModelFamily::NemoChonk) return check_architecture_nemochonk(f);
     core::ModelGeometry g;   // anything else is refused by name by read_geometry
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);

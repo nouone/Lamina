@@ -8,6 +8,7 @@
 #include "lamina/program/sampling.hpp"
 #include "lamina/program/serve_protocol.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -135,6 +136,25 @@ private:
     std::optional<platform::ConsoleQuit> console_quit_;
 };
 
+/// A LEND line's device and bytes, and the refusals every path's loan starts with (a malformed line, a loan out of the
+/// engine's process - `in_process` - or one while another is out - `out`): "" where the path's own checks come next,
+/// else why not
+std::string lend_refusal(const std::string& line, bool in_process, bool out, long long& dev, unsigned long long& bytes);
+/// A loan's answer: "LENT <address> <bytes> <a> <b>[ <words>]" (the path's counts: kLent's), or a refusal's ERR
+void print_lent(const void* base, unsigned long long bytes, long long a, long long b, const std::string& words = {});
+void print_no_loan(const std::string& why);
+
+/// A single-request serve loop's lines (the Gemma 4, Hy4-flash and Inkling 2 paths'), each as it comes: GEN and GENI
+/// to request(line, geni), LEND to lend(line), UNLEND to unlend() (where set) and its UNLENT, QUIT the input's end (the
+/// lines behind it dropped), another line an ERR; idle() while none is queued (true: work left).  0 at the input's end.
+struct ServeLines {
+    std::function<void(const std::string& line, bool geni)> request;
+    std::function<void(const std::string& line)> lend;
+    std::function<void()> unlend;
+    std::function<bool()> idle;
+};
+int serve_lines(ServeInput& in, const ServeLines& h);
+
 /// A picture of a GENI request's embeddings file: its rows (n = nx x ny) and where they start in the rows read.
 struct VisionImage {
     int64_t n, nx, ny;
@@ -187,6 +207,11 @@ struct GenRequest {
 /// GENI's file, then the ids (parse_id_list's rule)
 std::string parse_gen(const char* p, bool geni, GenRequest& r,
                       const std::function<void(const std::string& key, const char* value)>& own = nullptr);
+/// parse_gen over a GEN line's fields (`geni`: a GENI line's)
+inline std::string parse_gen_line(const std::string& line, bool geni, GenRequest& r,
+                                  const std::function<void(const std::string& key, const char* value)>& own = nullptr) {
+    return parse_gen(proto::fields_of(line, geni ? proto::kGenI : proto::kGen).data(), geni, r, own);
+}
 /// The request's ids and its logit_bias inside the vocabulary (bias_problem), and its prompt with max_new inside `room`
 /// tokens of context (the room left, not the sum, which overflows for a huge max_new): "" or the ERR text
 std::string gen_fits(const GenRequest& r, int64_t n_vocab, int64_t room);
@@ -199,8 +224,23 @@ std::string gen_inputs(const std::string& tokens, const std::string& force, int6
 /// --tokens-file: the file's text in `text`, read as --tokens' list (a prompt past a command line's length): "" or the
 /// message (a file that cannot be read, or one holding a NUL byte, where the list would end unseen)
 std::string read_tokens_file(const std::string& path, std::string& text);
+/// A flag's value, the argument after argv[i] (`i` moved to it): where none follows, "lamina: <flag> needs a value"
+/// and core::Fatal{2}
+const char* flag_value(int argc, char** argv, int& i);
+/// Generate mode's flags, every engine path's: --tokens and --tokens-file (the last of the two is the prompt), --n,
+/// --force, --dump-full-logits, --emb (the pictures' rows, the image encoder's file)
+struct GenModeArgs {
+    std::string tokens, force, dump_full, emb;
+    int n_gen = 64;
+    /// `a` with its value from next(), where it is one of these: true (a --tokens-file that cannot be read: its
+    /// message and core::Fatal{2})
+    bool parse(const std::string& a, const std::function<std::string()>& next);
+};
 /// Generate mode's answer: "gen: <id> <id> ..." on the serve output (stdout)
 void print_gen(const std::vector<int32_t>& gen);
+/// Generate mode's numbers on stderr, the line scripts read: "lamina: prompt N tokens in X ms (R tok/s), G generated in
+/// Y ms (S tok/s)" and the path's own `tail`
+void print_gen_times(size_t prompt, double pp_ms, size_t generated, double gen_ms, const std::string& tail = {});
 /// score='s answer, before the request's first `T`: "LP <id>:<log-probability> ..." of the ids in `row`, the logits
 /// right after the prompt (each logit less the log-sum-exp of the row's finite ones; -inf for an id outside it or a
 /// non-finite logit), or "LP" alone where the row could not be read (null): the request fails, the engine goes on
@@ -227,11 +267,46 @@ struct DoneLine {
     long long hits = 0, lookups = 0, read = 0, offloaded = 0;
 };
 void print_done(const DoneLine& d);
+/// A PP line: `read` of `of` prompt tokens read in `ms`, and their rate
+void print_progress(int64_t read, int64_t of, double ms);
+/// A prompt read's PP lines, the milliseconds since `t0`: one each kEveryMs at most, and the read's last
+class ProgressLines {
+public:
+    static constexpr double kEveryMs = 250;
+    ProgressLines(int64_t of, std::chrono::steady_clock::time_point t0) : of_(of), t0_(t0) {}
+    void at(int64_t read);
+
+private:
+    int64_t of_;
+    std::chrono::steady_clock::time_point t0_, last_ = std::chrono::steady_clock::now();
+};
+/// The DONE of a request whose prompt's read ended it (a STOP; `finish`): no answer, `read` of the prompt's tokens read
+inline void print_read_ended(size_t prompt, size_t reused, double prompt_ms, long long read,
+                             const char* finish = proto::kFinishCancel) {
+    print_done({0, prompt, prompt_ms, 0.0, finish, 0, 0, reused, 0, 0, read, 0});
+}
 /// A request's line on stderr, the one the tools that follow a server's log read: "lamina serve: N prompt tokens (R
 /// reused) in X ms (S tok/s), G generated in Z ms (W tok/s), <finish><tail>" - the prompt's rate over the tokens read
 /// (N - R); `tail` the path's own facts, each after ", " or "; "
 void print_request_line(size_t prompt, size_t reused, double prompt_ms, long long generated, double gen_ms,
                         const char* finish, const std::string& tail);
+/// print_request_line's tail for a request's drafts: ", drafts <kept> of <offered>" ("" where none were offered)
+std::string drafts_tail(long long kept, long long offered);
+/// The note of a request ended by non-finite logits: the state is not continued
+void log_nonfinite();
+
+/// The length of `a`'s and `b`'s common start, `limit` at most
+inline size_t same_start(const std::vector<int32_t>& a, const std::vector<int32_t>& b, size_t limit = SIZE_MAX) {
+    const size_t end = std::min({a.size(), b.size(), limit});
+    size_t n = 0;
+    while (n < end && a[n] == b[n]) ++n;
+    return n;
+}
+/// Without the prompt cache, where a prompt resumes the held tokens: all of them where the prompt goes on past them,
+/// else none (read from the start)
+inline size_t held_extends(const std::vector<int32_t>& held, const std::vector<int32_t>& ids) {
+    return !held.empty() && held.size() < ids.size() && same_start(held, ids) == held.size() ? held.size() : 0;
+}
 
 /// Reads the image encoder's file (read_vision_records) and lays the pictures over the prompt's runs of a pad (`pads`:
 /// a picture's, a video group's), a record a run, a row a cell, the ids as they are; `keys`: the server's for each

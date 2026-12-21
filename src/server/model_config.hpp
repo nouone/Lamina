@@ -43,8 +43,27 @@ struct ModelFacts {
     std::vector<uint64_t> layer_bytes;
     std::vector<int> layer_full;
     uint64_t cell_pair_bytes = 0;
-    /// Qwen3.6, Qwen3.8-27B: a cell's K and V in FP16, of every attention layer and the MTP block
+    /// Qwen3.6, Qwen3.8-27B: a cell's K and V in FP16, of every attention layer and the MTP block; Gemma 4: of its
+    /// full layers, NemoChonk: of its attention layers (the indexer's keys too); their layers' states of a fixed
+    /// size (`state_bytes`: Gemma 4's window layers' K and V over their window, NemoChonk's DeltaProduct layers'
+    /// recurrences) and a card's bytes a cell beside its layers' (Gemma 4's decode attention's partial sums,
+    /// NemoChonk's indexer scores)
     uint64_t cell_bytes_fp16 = 0;
+    uint64_t state_bytes = 0, card_cell_bytes = 0;
+    /// what the engine keeps in pinned RAM (Gemma 4 E2B's and E4B's per-layer inputs' table, NemoChonk's embedding),
+    /// and what of the file it does not read (NemoChonk's MTP block)
+    uint64_t host_bytes = 0, unread_bytes = 0;
+    /// Gemma 4, NemoChonk (`layer_bytes` too): a layer's own cells' bytes a cell and its state's, the first layer
+    /// whose cells Gemma 4's drafter reads (a layer split's last card takes it and those after it), and whether its
+    /// layers stay on one GPU (E2B, E4B: gemma4::one_card)
+    std::vector<uint64_t> layer_cell_bytes, layer_state_bytes;
+    /// NemoChonk: a layer's routed experts' bytes (in layer_bytes too), which the engine keeps in pinned RAM where its
+    /// cards do not hold the model, and a window's stage of them on a card where any does (a window's routed blobs:
+    /// nemochonk::ram_stage_bytes over a layer's blob of the experts' bytes / n_expert)
+    std::vector<uint64_t> layer_expert_bytes;
+    int64_t n_expert = 0, expert_window = 0;
+    int64_t draft_from = -1;
+    bool one_card = false;
     int loop_first = -1, loop_last = -1;
     std::string unsupported;   ///< why the engine refuses the file ("" when it reads it)
 };
@@ -55,7 +74,7 @@ ModelFacts read_model(const std::string& path, bool table_apart = false);
 /// The preset a model's config is built from (examples/<name>.json, built in), by the header's family (family_key) and
 /// quantizer: ISTA-DASLab's Qwen3.8-Flash-Next files take iq3_s, the family's others ud-q4_k_xl, Qwen4-35B-A3B's
 /// qwen4-35b-a3b-ud-q4_k_xl, Qwen3.6-35B-A3B's qwen36-ud-q4_k_xl, Qwen3.8-27B's qwen38-27b-ud-q6_k_m, Hy4-flash's
-/// hy4-flash-q4_k_m, Inkling 2's inkling2-mini-ud-iq4_xs; "" for another architecture.
+/// hy4-flash-q4_k_m, Inkling 2's inkling2-mini-ud-iq4_xs, Gemma 4's gemma4-qat; "" for another architecture.
 std::string preset_name(const std::string& family, const std::string& quantized_by);
 /// that preset's config; std::runtime_error when the build holds no such file
 json preset(const std::string& name);
@@ -75,7 +94,10 @@ std::string gpu_spec(const GpuInfo& g, const std::vector<GpuInfo>& gpus);
 std::string projector_check(const std::string& path, int64_t* width = nullptr);
 /// "" when `path` is an image projector made for `m` (projector_check, and its width m's), else why not
 std::string projector_problem(const std::string& path, const ModelFacts& m);
-/// The projectors made for `m` in its folder (mmproj*.gguf), the smallest first: the CPU encodes a Q8_0 one sooner
+/// A file name an image projector may have: a GGUF whose name holds "mmproj", any case (unsloth's mmproj-F16.gguf,
+/// Google's gemma-4-31B-it-mmproj.gguf), as llama.cpp finds one
+bool projector_name(const std::string& name);
+/// The projectors made for `m` in its folder (projector_name), the smallest first: the CPU encodes a Q8_0 one sooner
 /// than an F16 one, and that one sooner than F32
 std::vector<std::string> projectors_beside(const ModelFacts& m);
 

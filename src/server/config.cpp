@@ -6,6 +6,7 @@
 #include "lamina/artifact/drafter.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/gpu_select.hpp"
+#include "lamina/gemma4/geometry.hpp"
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/kernels/verify_kernels.hpp"
 #include "lamina/platform/env.hpp"
@@ -25,6 +26,7 @@
 #include <iterator>
 #include <regex>
 #include <set>
+#include <tuple>
 
 namespace lamina {
 namespace {
@@ -307,6 +309,97 @@ std::filesystem::path find_dfly(const std::filesystem::path& model_dir) {
     return {};
 }
 
+/// Gemma 4's drafter beside the model: the smallest gemma4-assistant GGUF in its folder made for the model's width
+/// (embedding_length_out: unsloth's mtp-*.gguf); empty where none is
+std::filesystem::path find_assistant(const std::filesystem::path& model_dir, const std::string& model) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    int64_t width = -1;
+    try {
+        const GgufFile f(model);
+        if (const MetaValue* n = f.get(std::string(gemma4::kArch) + ".embedding_length"); n != nullptr && n->is_int())
+            width = (int64_t) n->u;
+    } catch (const std::exception&) {
+        return {};
+    }
+    fs::path best;
+    std::uintmax_t best_size = 0;
+    for (const fs::directory_entry& e : fs::directory_iterator(model_dir, ec)) {
+        if (!e.is_regular_file(ec) || e.path().extension() != ".gguf") continue;
+        const std::uintmax_t size = e.file_size(ec);
+        if (!best.empty() && size >= best_size) continue;
+        try {
+            const GgufFile d(u8_str(e.path()));
+            const MetaValue* a = d.get("general.architecture");
+            const MetaValue* out = d.get(std::string(gemma4::kDraftArch) + ".embedding_length_out");
+            if (a == nullptr || a->s != gemma4::kDraftArch || out == nullptr || !out->is_int() ||
+                (int64_t) out->u != width)
+                continue;
+        } catch (const std::exception&) {
+            continue;
+        }
+        best = e.path();
+        best_size = size;
+    }
+    return best;
+}
+
+/// What a file's MTP block must share with its model's trunk: the width, the experts, the trunk's layers (block_count
+/// less the next-token layers) and their experts' widths (one for all: qwen4exp's; one a layer: nemochonk's); empty
+/// where one is missing
+std::vector<uint64_t> trunk_facts(const GgufFile& f, const std::string& arch) {
+    std::vector<uint64_t> out;
+    for (const char* k : {".embedding_length", ".expert_count", ".block_count"}) {
+        const MetaValue* v = f.get(arch + k);
+        if (v == nullptr || !v->is_int()) return {};
+        out.push_back(v->u);
+    }
+    const uint64_t blocks = out.back();
+    const MetaValue* n = f.get(arch + ".nextn_predict_layers");
+    const uint64_t own = n != nullptr && n->is_int() ? n->u : 0;
+    if (own >= blocks) return {};
+    out.back() -= own;
+    std::vector<uint64_t> widths;
+    if (!f.numbers_or_one(arch + ".expert_feed_forward_length", (size_t) blocks, widths).empty()) return {};
+    out.insert(out.end(), widths.begin(), widths.begin() + (ptrdiff_t) (blocks - own));
+    return out;
+}
+
+/// An MTP head beside the model `model` of architecture `arch`, whose files hold no block of their own: of the GGUF
+/// files in its folder holding a block alone (gguf_mtp_head: unsloth's mtp-*.gguf) that follows the model's trunk, the
+/// one of the fewest bytes in VRAM (its block's: a head's copies of the embedding and the head are not read, the
+/// model's are); empty where none is
+std::filesystem::path find_mtp_head(const std::filesystem::path& model_dir, const std::string& model,
+                                    const std::string& arch) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::vector<uint64_t> trunk;
+    try {
+        trunk = trunk_facts(GgufFile(gguf_split_paths(model, true).front()), arch);
+    } catch (const std::exception&) {
+        return {};
+    }
+    if (trunk.empty()) return {};
+    std::tuple<uint64_t, std::uintmax_t, fs::path> best;   // the block's bytes, the file's, its path
+    for (const fs::directory_entry& e : fs::directory_iterator(model_dir, ec)) {
+        if (!e.is_regular_file(ec) || e.path().extension() != ".gguf") continue;
+        uint64_t block = 0;
+        try {
+            const GgufFile f(u8_str(e.path()));
+            const MetaValue* a = f.get("general.architecture");
+            if (a == nullptr || a->s != arch || !lamina::gguf_mtp_head(f, arch) || trunk_facts(f, arch) != trunk)
+                continue;
+            for (const TensorInfo& t : f.tensors())
+                if (block_layer(t.name) >= 0) block += tensor_payload_bytes(t);
+        } catch (const std::exception&) {
+            continue;
+        }
+        auto key = std::make_tuple(block, e.file_size(ec), e.path());
+        if (std::get<2>(best).empty() || key < best) best = std::move(key);
+    }
+    return std::get<2>(best);
+}
+
 /// Whether the model file `path` (any of its shards) has an MTP block of its own (`arch`.nextn_predict_layers:
 /// Qwen4-35B-A3B's), which the engine drafts with where no --drafter names a layer
 bool own_mtp_block(const std::string& path, const std::string& arch) {
@@ -375,22 +468,47 @@ std::string resolve_draft_layer(json& cfg, const std::string& arch) {
               " beside the model or the program, and the config's \"args\" name no "
               "--drafter";
     }
+    if (const fs::path head = find_mtp_head(model_dir, model_file(cfg), arch); !head.empty()) {
+        args.push_back(lamina::kDrafterFlag);
+        args.push_back(u8_str(head));
+        return "[lamina] draft layer: " + u8_str(head) + ", an MTP head (" + why + ")";
+    }
     return "[lamina] WARNING: no draft layer (" + why +
            "): generation runs without its drafts, a verify window a "
            "token, and is slower.\n         Download it (0.8 GB) with  " +
            draft_layer_script(cfg) + " " + into + "  (or from\n         " + kDraftLayerUrl + ")" + then;
 }
 
+namespace {
+/// the drafter file of a family's drafts' `source` beside the model in `model_dir`; empty where none is (or the source
+/// is no file: an MTP head where the model's file has its own block)
+std::filesystem::path drafter_beside(DraftSource source, const std::filesystem::path& model_dir,
+                                     const std::string& model, const std::string& arch) {
+    switch (source) {
+        case DraftSource::kDSpark: return find_dspark(model_dir);
+        case DraftSource::kDFly2: return find_dfly(model_dir);
+        case DraftSource::kAssistant: return find_assistant(model_dir, model);
+        case DraftSource::kMtpHead:
+            return own_mtp_block(model, arch) ? std::filesystem::path() : find_mtp_head(model_dir, model, arch);
+        default: return {};
+    }
+}
+}   // namespace
+
 std::string resolve_drafter(json& cfg, const std::string& arch) {
     const lamina::DraftSource source = lamina::family_facts(arch).drafts;
-    const bool dspark = source == lamina::DraftSource::kDSpark, dfly = source == lamina::DraftSource::kDFly2;
-    if ((!dspark && !dfly) || !jget(cfg, "args").is_array()) return "";
+    const bool dfly = source == lamina::DraftSource::kDFly2;
+    if ((source != lamina::DraftSource::kDSpark && !dfly && source != lamina::DraftSource::kAssistant &&
+         source != lamina::DraftSource::kMtpHead) ||
+        !jget(cfg, "args").is_array())
+        return "";
     namespace fs = std::filesystem;
     json& args = cfg["args"];
     std::error_code ec;
     const std::string per_step = EngineArgs(args_of(cfg)).value("--drafts-per-step").value_or("");
-    // drafts asked for: Inkling 2's 7 by default, Hy4-flash's none (its preset's 4)
-    const bool drafts = per_step.empty() ? dspark : per_step != "0";
+    // drafts asked for: Inkling 2's 7, Gemma 4's 3 and Mistral 5 Nano's 2 by default, Hy4-flash's none (its preset's
+    // 4)
+    const bool drafts = per_step.empty() ? !dfly : per_step != "0";
     if (const ptrdiff_t i = last_drafter(args); i >= 0) {
         const std::string flag = arg_str(args[i]), name = arg_str(args[i + 1]);
         if (fs::is_regular_file(fs::absolute(u8_path(here_path(cfg, name)), ec), ec)) return "";
@@ -399,11 +517,13 @@ std::string resolve_drafter(json& cfg, const std::string& arch) {
         if (!drafts) return "";
         return "[lamina] WARNING: no drafter (" + flag + " " + name + " is not there): " +
                (dfly ? "the model file's MTP block drafts instead (none with --no-mtp)"
-                     : "generation runs without its drafts");
+                : source == lamina::DraftSource::kMtpHead && own_mtp_block(model_file(cfg), arch)
+                    ? "the model file's MTP block drafts instead"
+                    : "generation runs without its drafts");
     }
     if (!drafts) return "";
     const fs::path model_dir = fs::absolute(u8_path(model_file(cfg)), ec).parent_path().lexically_normal();
-    const fs::path found = dspark ? find_dspark(model_dir) : find_dfly(model_dir);
+    const fs::path found = drafter_beside(source, model_dir, model_file(cfg), arch);
     if (found.empty()) return "";
     args.push_back(lamina::kDrafterFlag);
     args.push_back(u8_str(found.lexically_normal()));

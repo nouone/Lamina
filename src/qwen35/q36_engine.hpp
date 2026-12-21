@@ -31,6 +31,7 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/draft_tail.hpp"
 #include "lamina/core/family_layout.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
@@ -56,6 +57,7 @@
 #include "lamina/program/sampling.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/qwen35/engine.hpp"
+#include "lamina/spec/draft_vocab.hpp"
 #include "lamina/spec/suffix_drafter.hpp"
 
 #include <cuda_fp16.h>
@@ -98,7 +100,6 @@ using lamina::core::dmalloc;
 using lamina::core::dzero;
 using lamina::core::event_new;
 using lamina::core::Fatal;
-using lamina::core::graph_capture;
 using lamina::core::heap_new;
 using lamina::core::hmalloc;
 using lamina::core::soft;
@@ -554,27 +555,14 @@ struct Engine {
     /// logits [n][V] = W_out hn rows, and each row's greedy pick.
     void head_rows(const float* hn, int n, float* lg, int32_t* pk);
 
-    /// The draft head: the MTP block's pick over a subset of the vocabulary - the first `draft_n` rows of the output
-    /// matrix (the lowest token ids are the most frequent ones) and the special tokens past them (the chat's turns,
-    /// thinking and tool-call tags, which an agent's answers write: dtail, their rows gathered) - while none of the
-    /// text's last kWideSpan tokens lies outside it; else (a text in another script: Korean holds about half its tokens
-    /// past 98,304), and with draft_n 0, over the whole vocabulary.  A draft only proposes: the verify window decides,
-    /// so a token outside the subset is a rejected draft and nothing else - the answer is the plain greedy answer
-    /// whatever the head drafts over.
-    int draft_n = 0;
-    Mat dtail;                      // the special tokens' rows past draft_n (the last stage's; d null: none)
+    /// The draft head: the MTP block's pick over --draft-vocab's subset of the vocabulary (the text's window on stage
+    /// 0, the subset's head on the last stage) or over the whole of it
+    lamina::spec::DraftVocab vocab;
+    Mat dtail;                      // the special tokens' rows past vocab.n (the last stage's; d null: none)
     int32_t* dtail_ids = nullptr;   // their ids
-    static constexpr int kWideSpan = 32;
-    int since_out = kWideSpan;   // the text's tokens since the last one outside the subset (stage 0's)
-    bool draft_wide = false;     // this step's drafts over the whole vocabulary (the last stage's)
-    /// The subset's tail on the last stage: the model's special tokens past draft_n, their rows of the head gathered
+    bool draft_wide = false;        // this step's drafts over the whole vocabulary (the last stage's)
+    /// The subset's tail on the last stage: the model's special tokens past vocab.n, their rows of the head gathered
     void draft_tail();
-    /// Whether token t is in the draft head's subset
-    bool in_drafts(int32_t t) const;
-    /// Token t joins the text: the subset's window moves (stage 0)
-    void note_token(int32_t t) { since_out = in_drafts(t) ? std::min(since_out + 1, kWideSpan) : 0; }
-    /// A request's text, the window from its last tokens (stage 0)
-    void note_text(const std::vector<int32_t>& text);
     // --spec-min-p: a draft whose probability under the draft head (p_draft, from head_draft) is below this ends the
     // step's drafts before it (0: every step makes --drafts-per-step drafts)
     float draft_min_p = 0.f;
@@ -616,8 +604,7 @@ struct Engine {
             body();
             return;
         }
-        if (!gx) gx = graph_capture(st, body);
-        CK(cudaGraphLaunch(gx, st));
+        lamina::core::graph_launch(st, gx, body);
     }
 
     // ---- pictures (--vision).  A request with pictures hands the engine its rows (the encoder's, in prompt order),

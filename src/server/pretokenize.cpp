@@ -52,13 +52,16 @@ enum : uint16_t {
     kSym = 0x020,
     kUp = 0x040,   ///< A-Z
     kLo = 0x080,   ///< a-z
+    kCu = 0x100,   ///< a letter of Lu or Lt
+    kCl = 0x200,   ///< a letter of Ll
 };
 
 uint16_t classes(uint32_t c) {
     const uint16_t u = cp_class(c);
     return (uint16_t) ((u & kCpWhitespace ? kWs : 0) | (u & kCpLetter ? kLet : 0) | (u & kCpNumber ? kNum : 0) |
                        (u & kCpMark ? kMrk : 0) | (u & kCpPunctuation ? kPun : 0) | (u & kCpSymbol ? kSym : 0) |
-                       (c >= 'A' && c <= 'Z' ? kUp : 0) | (c >= 'a' && c <= 'z' ? kLo : 0));
+                       (c >= 'A' && c <= 'Z' ? kUp : 0) | (c >= 'a' && c <= 'z' ? kLo : 0) | (u & kCpUpper ? kCu : 0) |
+                       (u & kCpLower ? kCl : 0));
 }
 
 /// a text as code points: each one's value, classes and byte offset (then the text's size)
@@ -241,13 +244,19 @@ size_t match_hy4_words(const Text& t, size_t p, size_t e) {
 /// '[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|
 /// '[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
 /// Over the collapsed text a letter above 0x7F is both of its cases (not a-z, not A-Z), as is a mark.
-size_t match_gpt4o(const Text& t, size_t p, size_t e) {
+/// `tekken`: Mistral's tekken-num3 in its place, which llama.cpp matches over the code points:
+/// [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}
+/// \p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|
+/// \s*[\r\n]+|\s+(?!\S)|\s+
+/// (the same words by Unicode's cases, without contractions, a run of digits in threes from its end)
+size_t match_cased(const Text& t, size_t p, size_t e, bool tekken) {
     auto at = [&](size_t i) -> uint16_t { return i < e ? t.cls[i] : 0; };
-    auto upper = [&](size_t i) { return (at(i) & (kLet | kMrk)) && !(at(i) & kLo); };
-    auto lower = [&](size_t i) { return (at(i) & (kLet | kMrk)) && !(at(i) & kUp); };
+    const uint16_t not_upper = tekken ? kCl : kLo, not_lower = tekken ? kCu : kUp;
+    auto upper = [&](size_t i) { return (at(i) & (kLet | kMrk)) && !(at(i) & not_upper); };
+    auto lower = [&](size_t i) { return (at(i) & (kLet | kMrk)) && !(at(i) & not_lower); };
     auto is = [&](size_t i, uint32_t c) { return i < e && (t.cp[i] == c || t.cp[i] == c - 32); };   // either case
     auto contraction = [&](size_t w) -> size_t {
-        if (w >= e || t.cp[w] != '\'') return 0;
+        if (tekken || w >= e || t.cp[w] != '\'') return 0;
         if (is(w + 1, 's') || is(w + 1, 't') || is(w + 1, 'm') || is(w + 1, 'd')) return 2;
         const bool e2 = is(w + 2, 'e');
         if ((is(w + 1, 'r') && e2) || (is(w + 1, 'v') && e2) || (is(w + 1, 'l') && is(w + 2, 'l'))) return 3;
@@ -282,6 +291,10 @@ size_t match_gpt4o(const Text& t, size_t p, size_t e) {
     if (q != 0) return q;
     if (t.cls[p] & kNum) {
         q = p + 1;
+        if (tekken) {   // the run's first digits up to its length's remainder of three (else three)
+            while (q < e && (t.cls[q] & kNum)) ++q;
+            return p + (q - p - 1) % 3 + 1;
+        }
         while (q < e && q - p < 3 && (t.cls[q] & kNum)) ++q;
         return q;
     }
@@ -296,87 +309,29 @@ size_t match_gpt4o(const Text& t, size_t p, size_t e) {
     return match_spaces(t, p, e);
 }
 
-// Tekken-num3 (Mistral 5 / NemoChonk): cased words without English contractions, right-aligned 3-digit numbers.
-Cuts split_tekken(const Text& t) {
-    Cuts cuts{0};
-    const size_t e = t.size();
-    auto upper = [&](size_t i) { return i < e && (t.cls[i] & kUp) != 0; };
-    auto lower = [&](size_t i) { return i < e && ((t.cls[i] & kLet) != 0) && !upper(i); };
-    auto other = [&](size_t i) { return i < e && !(t.cls[i] & (kWs | kLet | kNum)); };
-    auto upper_lower = [&](size_t r) -> size_t {
-        size_t u = r;
-        while (upper(u)) ++u;
-        for (size_t s = u + 1; s-- > r;) {
-            if (!lower(s)) continue;
-            size_t w = s + 1;
-            while (lower(w)) ++w;
-            return w;
-        }
-        return 0;
-    };
-    auto upper_then = [&](size_t r) -> size_t {
-        if (!upper(r)) return 0;
-        size_t w = r + 1;
-        while (upper(w)) ++w;
-        while (lower(w)) ++w;
-        return w;
-    };
-    for (size_t p = 0; p < e;) {
-        // Right-aligned 3-digit groups for numbers
-        if (t.cls[p] & kNum) {
-            size_t end = p + 1;
-            while (end < e && (t.cls[end] & kNum)) ++end;
-            const size_t rem = (end - p) % 3;
-            size_t cur = p;
-            if (rem > 0) {
-                cur += rem;
-                cuts.push_back(cur);
-            }
-            while (cur < end) {
-                cur += 3;
-                cuts.push_back(cur);
-            }
-            p = end;
-            continue;
-        }
-        const bool lead = !t.nl(p) && !(t.cls[p] & (kLet | kNum));
-        size_t q = lead ? upper_lower(p + 1) : 0;
-        if (q == 0) q = upper_lower(p);
-        if (q == 0 && lead) q = upper_then(p + 1);
-        if (q == 0) q = upper_then(p);
-        if (q != 0) {
-            cuts.push_back(q);
-            p = q;
-            continue;
-        }
-        const size_t r = t.cp[p] == ' ' && other(p + 1) ? p + 1 : p;
-        if (other(r)) {
-            q = r + 1;
-            while (other(q)) ++q;
-            while (q < e && (t.nl(q) || t.cp[q] == '/')) ++q;
-            cuts.push_back(q);
-            p = q;
-            continue;
-        }
-        q = match_spaces(t, p, e);
-        if (q <= p) q = p + 1;
-        cuts.push_back(q);
-        p = q;
-    }
-    return cuts;
-}
-
 }   // namespace
 
 std::optional<PreTokenizer> pre_tokenizer(std::string_view pre) {
     if (pre == "qwen35" || pre == "qwen2" || pre == "qwen3" || pre == "qwen4") return PreTokenizer::Qwen35;
     if (pre == "hy_v4") return PreTokenizer::HyV4;
     if (pre == "inkling2") return PreTokenizer::Gpt4o;
-    if (pre == "tekken-num3" || pre == "tekken") return PreTokenizer::Tekken;
+    if (pre == "tekken-num3") return PreTokenizer::Tekken3;
+    if (pre == "gemma4") return PreTokenizer::Lines;
     return std::nullopt;
 }
 
 std::vector<std::string_view> pretokenize(PreTokenizer kind, std::string_view text) {
+    if (kind == PreTokenizer::Lines) {   // a line break is one byte of its own in UTF-8: no decoding
+        std::vector<std::string_view> out;
+        for (size_t a = 0; a < text.size();) {
+            const bool breaks = text[a] == '\n';
+            size_t b = a + 1;
+            while (b < text.size() && (text[b] == '\n') == breaks) ++b;
+            out.push_back(text.substr(a, b - a));
+            a = b;
+        }
+        return out;
+    }
     const Text t = decode(text);
     Cuts cuts;
     switch (kind) {
@@ -386,8 +341,14 @@ std::vector<std::string_view> pretokenize(PreTokenizer kind, std::string_view te
             cuts = regex_pass(t, cuts, match_hy4_cjk);
             cuts = regex_pass(t, cuts, match_hy4_words);
             break;
-        case PreTokenizer::Gpt4o: cuts = regex_pass(t, Cuts{0, t.size()}, match_gpt4o); break;
-        case PreTokenizer::Tekken: cuts = split_tekken(t); break;
+        case PreTokenizer::Gpt4o:
+        case PreTokenizer::Tekken3: {
+            const bool tekken = kind == PreTokenizer::Tekken3;
+            cuts = regex_pass(t, Cuts{0, t.size()},
+                              [tekken](const Text& x, size_t p, size_t e) { return match_cased(x, p, e, tekken); });
+            break;
+        }
+        case PreTokenizer::Lines: break;   // (above)
     }
     std::vector<std::string_view> out;
     out.reserve(cuts.size());

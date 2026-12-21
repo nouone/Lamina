@@ -29,6 +29,7 @@
 #include "video.hpp"
 
 #include "lamina/platform/spill.hpp"
+#include "lamina/vision/projector_types.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -303,9 +304,6 @@ bool vision_built();
 const char* vision_not_built();
 /// a projector file's type (clip.projector_type; "" for a file that names none or cannot be read)
 std::string projector_type(const std::string& mmproj);
-/// the types the encoder reads: qwen3vl_merger (Qwen3.8-Flash-Next, Qwen3.6-35B-A3B, Qwen3.8-27B), hy_v4_flash and
-/// inkling2v (Inkling 2 Mini)
-bool projector_type_read(const std::string& type);
 /// why the image encoder would refuse the projector file, from its header as its load reads it (vision::Projector's
 /// open: its type, its tower's shape, tensors the encoder does not read); "" where it reads it, or in a build without
 /// the encoder

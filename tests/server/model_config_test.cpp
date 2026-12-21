@@ -1,9 +1,9 @@
 // The pieces of -m's config that need no model and no GPU (src/server/model_config.hpp): the preset by the
 // header's architecture and quantizer, the main GPU and the image encoder's, a GPU's name in a config, the cards a
 // config's --main-gpu and --second-gpu name (none for a --main-gpu the engine would not find), the command
-// line's engine options in place of the config's, image projectors told apart by their width, a config written
-// over an earlier one, an earlier config's GPU flags as cards, and the Settings view's
-// reserve on the main card.  The projectors are small GGUF headers written here.  (CPU only.)
+// line's engine options in place of the config's, image projectors by their file name and told apart by their width,
+// a config written over an earlier one, an earlier config's GPU flags as cards, and the Settings view's reserve on
+// the main card.  The projectors are small GGUF headers written here.  (CPU only.)
 #include "config.hpp"
 #include "family.hpp"
 #include "log.hpp"
@@ -192,6 +192,20 @@ int main() {
     CHECK(lamina::family_key("qwen4exp", 2048) == "qwen4");
     CHECK(lamina::family_key("qwen4exp", 2560) == "qwen4exp" && lamina::family_key("qwen4exp", 0) == "qwen4exp");
     CHECK(lamina::family_key("qwen35moe", 2048) == "qwen35moe" && lamina::family_key("llama", 2048) == "llama");
+    // Gemma 4's sizes by their width, each its own name, one preset, the files' sampling and drafter
+    CHECK(lamina::family_key("gemma4", 1536) == "gemma4-e2b" && lamina::family_key("gemma4", 2560) == "gemma4-e4b" &&
+          lamina::family_key("gemma4", 3840) == "gemma4-12b" &&
+          lamina::family_key("gemma4", 2816) == "gemma4-26b-a4b" &&
+          lamina::family_key("gemma4", 5376) == "gemma4-31b" && lamina::family_key("gemma4", 1024) == "gemma4");
+    CHECK(lamina::default_model_name(json::object(), "gemma4-26b-a4b") == "gemma-4-26b-a4b" &&
+          lamina::default_model_name(json::object(), "gemma4-31b") == "gemma-4-31b" &&
+          lamina::default_model_name(json::object(), "gemma4-e2b") == "gemma-4-e2b" &&
+          lamina::default_model_name(json::object(), "gemma4") == "gemma-4");
+    for (const char* key : {"gemma4-e2b", "gemma4-e4b", "gemma4-12b", "gemma4-26b-a4b", "gemma4-31b", "gemma4"}) {
+        CHECK(lamina::preset_name(key, "unsloth") == "gemma4-qat");
+        CHECK(lamina::model_card_sampling(key, false).dump() == R"({"temperature":1.0,"top_p":0.95,"top_k":64})");
+        CHECK(lamina::family_facts(key).drafts == lamina::DraftSource::kAssistant);
+    }
     // each family's served name and model card sampling (family.cpp)
     CHECK(lamina::default_model_name(json::object(), "qwen4exp") == "qwen3.8-flash-next");
     CHECK(lamina::default_model_name(json::object(), "qwen4") == "qwen4-35b-a3b");
@@ -221,18 +235,19 @@ int main() {
     CHECK(lamina::model_card_sampling("llama", false).dump() == "{}");
     CHECK(lamina::preset_name("llama", "Unsloth").empty());
     for (const char* name : {"iq3_s", "ud-q4_k_xl", "qwen4-35b-a3b-ud-q4_k_xl", "qwen36-ud-q4_k_xl",
-                             "qwen38-27b-ud-q6_k_m", "hy4-flash-q4_k_m", "inkling2-mini-ud-iq4_xs"}) {
+                             "qwen38-27b-ud-q6_k_m", "hy4-flash-q4_k_m", "inkling2-mini-ud-iq4_xs", "gemma4-qat"}) {
         const json p = lamina::preset(name);                                         // built in from examples/
         CHECK(!lamina::model_file(p).empty() && lamina::gpu_cards(p).has_value());   // "model", the "gpu" cards
         const std::vector<std::string> a = lamina::engine_args(p);
         CHECK(std::find(a.begin(), a.end(), "--native") != a.end() &&
               std::find(a.begin(), a.end(), "--gpu") != a.end());
         CHECK(p["port"].is_number_integer());
-        // its pictures: on a GPU, in VRAM borrowed from the engine, on the card the PC's choice gives it (none named),
-        // the CPU path's threads the encoder's default (none named)
+        // its pictures: on a GPU, in VRAM borrowed from the engine (Gemma 4's lends none: its own), on the card the
+        // PC's choice gives it (none named), the CPU path's threads the encoder's default (none named)
         const json v = p.value("vision", json::object());
-        CHECK(v.value("gpu", json()) == true && v.value("lend", json()) == true && !v.contains("cuda_device") &&
-              !v.contains("threads"));
+        const bool lends = std::string(name) != "gemma4-qat";
+        CHECK(v.value("gpu", json()) == true && v.contains("lend") == lends &&
+              (!lends || v.value("lend", json()) == true) && !v.contains("cuda_device") && !v.contains("threads"));
     }
 
     // the main GPU: no display first, then the most VRAM, then the lower number; compute capability 8.0 or newer
@@ -322,6 +337,14 @@ int main() {
     lamina::apply_engine_options(dr_block, {{"--no-mtp"}});
     CHECK((args(dr_block) == std::vector<std::string>{"--dfly", "b", "--no-mtp"}));
 
+    // a projector's file name beside a model: "mmproj" anywhere in it and the .gguf extension, either in any case
+    for (const char* name : {"mmproj-F16.gguf", "MMPROJ-other.gguf", "mmproj.gguf", "gemma-4-12b-it-mmproj-bf16.gguf",
+                             "Model.MMProj.GGUF"})
+        CHECK(lamina::projector_name(name));
+    for (const char* name : {"vision.gguf", "mmproj-F16.bin", "mmproj-F16.gguf.part", "mm-proj.gguf", "mmproj", ".gguf",
+                             "mmproj-F16.gguf_file", ""})
+        CHECK(!lamina::projector_name(name));
+
     // projectors: for the model's width only, the smallest first; not one: another architecture, not a GGUF
     std::error_code ec;
     const fs::path dir = fs::temp_directory_path() / ("lamina-model-config-test-" + std::to_string(std::rand()));
@@ -359,8 +382,11 @@ int main() {
     }
     CHECK(lamina::projector_problem(lamina::u8_str(dir / "mmproj-Q8_0.gguf"), m).empty());
     CHECK(!lamina::projector_problem(lamina::u8_str(dir / "MMPROJ-other.gguf"), m).empty());
-    CHECK(lamina::projector_problem(lamina::u8_str(dir / "mmproj-other-type.gguf"), m).find("llava_mlp") !=
-          std::string::npos);
+    {   // the type named, and the encoder's types listed
+        const std::string other = lamina::projector_problem(lamina::u8_str(dir / "mmproj-other-type.gguf"), m);
+        CHECK(other.find("llava_mlp") != std::string::npos);
+        CHECK(other.find("qwen3vl_merger, hy_v4_flash, inkling2v, gemma4v, gemma4uv and pixtral") != std::string::npos);
+    }
     CHECK(!lamina::projector_problem(lamina::u8_str(dir / "model.gguf"), m).empty());
     CHECK(!lamina::projector_problem(lamina::u8_str(dir / "mmproj-broken.gguf"), m).empty());
     const std::vector<std::string> found = lamina::projectors_beside(m);
@@ -777,6 +803,68 @@ int main() {
         CHECK(lamina::resolve_draft_layer(g5, "qwen4exp").find("is not there: the model file's MTP block drafts") !=
                   std::string::npos &&
               args(g5).empty());
+        // an MTP head beside a model without a block of its own (unsloth's mtp-*.gguf), where no layer's file is found
+        // or in place of a named one that is not there: of several the one of the fewest bytes in VRAM (its block's;
+        // its copies of the embedding and the head are not read); another trunk's not taken, nor one in a folder
+        const fs::path un = dir / "unsloth";
+        fs::create_directories(un / "MTP", ec);
+        auto flash = [](uint64_t blocks, uint64_t nextn, uint64_t width) {
+            return std::vector<fixture::Kv>{fixture::str("general.architecture", "qwen4exp"),
+                                            fixture::u32("qwen4exp.block_count", blocks),
+                                            fixture::u32("qwen4exp.nextn_predict_layers", nextn),
+                                            fixture::u32("qwen4exp.embedding_length", width),
+                                            fixture::u32("qwen4exp.expert_count", 512),
+                                            fixture::u32("qwen4exp.expert_feed_forward_length", 640)};
+        };
+        fixture::write(un / "m.gguf", flash(48, 0, 2560), {{"blk.0.attn_q.weight", {32}, 0, 1}});
+        const fs::path whole = (un / "mtp-m-Q8_0.gguf").lexically_normal();
+        fixture::write(whole, flash(49, 1, 2560),
+                       {{"blk.48.ffn_gate_exps.weight", {64}, 0, 1}, {"token_embd.weight", {1024}, 0, 2}});
+        fixture::write(un / "mtp-m-shared-BF16.gguf", flash(49, 1, 2560),
+                       {{"blk.48.ffn_gate_exps.weight", {128}, 0, 1}});
+        fixture::write(un / "mtp-other.gguf", flash(41, 1, 2048), {{"blk.40.ffn_gate_exps.weight", {8}, 0, 1}});
+        fixture::write(un / "MTP" / "mtp-m-Q4_K_M.gguf", flash(49, 1, 2560),
+                       {{"blk.48.ffn_gate_exps.weight", {8}, 0, 1}});
+        json g6 = {{"model", (un / "m.gguf").string()}, {"args", json::array()}};
+        CHECK(lamina::resolve_draft_layer(g6, "qwen4exp") ==
+                  "[lamina] draft layer: " + whole.string() + ", an MTP head (no " + lamina::kDraftLayerFile +
+                      " beside the model or the program, and the config's \"args\" name no --drafter)" &&
+              (args(g6) == std::vector<std::string>{"--drafter", whole.string()}));
+        json g7 = {{"model", (un / "m.gguf").string()}, {"args", {"--drafter", gone.string()}}};
+        CHECK(lamina::resolve_draft_layer(g7, "qwen4exp") == "[lamina] draft layer: " + whole.string() +
+                                                                 ", an MTP head (--drafter " + gone.string() +
+                                                                 " is not there)" &&
+              (args(g7) == std::vector<std::string>{"--drafter", whole.string()}));
+        // Mistral 5 Nano's (an expert width a layer): its own head beside a model without a block, not another
+        // model's; none where the model's file has its block
+        const fs::path nm = dir / "nemochonk";
+        fs::create_directories(nm, ec);
+        auto nemo = [](uint64_t blocks, uint64_t nextn, uint64_t ff) {
+            std::vector<uint64_t> widths(blocks, ff);
+            widths[0] = 0;   // (a dense layer)
+            return std::vector<fixture::Kv>{fixture::str("general.architecture", "nemochonk"),
+                                            fixture::u32("nemochonk.block_count", blocks),
+                                            fixture::u32("nemochonk.nextn_predict_layers", nextn),
+                                            fixture::u32("nemochonk.embedding_length", 3072),
+                                            fixture::u32("nemochonk.expert_count", 512),
+                                            fixture::u32s("nemochonk.expert_feed_forward_length", widths)};
+        };
+        fixture::write(nm / "n.gguf", nemo(40, 0, 4096), {{"blk.0.attn_q.weight", {32}, 0, 1}});
+        const fs::path nhead = (nm / "mtp-n-Q8_0.gguf").lexically_normal();
+        fixture::write(nhead, nemo(41, 1, 4096), {{"blk.40.ffn_up_exps.weight", {64}, 0, 1}});
+        fixture::write(nm / "mtp-other.gguf", nemo(41, 1, 2048), {{"blk.40.ffn_up_exps.weight", {8}, 0, 1}});
+        json n1 = {{"model", (nm / "n.gguf").string()}, {"args", json::array()}};
+        // the engine here drafts with the file's own MTP block alone: a head beside the model is not named to it
+        CHECK(lamina::resolve_drafter(n1, "nemochonk").empty() && args(n1).empty());
+        fixture::write(nm / "own.gguf", nemo(41, 1, 4096), {{"blk.40.ffn_up_exps.weight", {64}, 0, 1}});
+        json n2 = {{"model", (nm / "own.gguf").string()}, {"args", json::array()}};
+        CHECK(lamina::resolve_drafter(n2, "nemochonk").empty() && args(n2).empty());
+        // the layer's file comes first
+        fs::copy_file(layer, un / lamina::kDraftLayerFile, ec);
+        json g8 = {{"model", (un / "m.gguf").string()}, {"args", json::array()}};
+        CHECK(lamina::resolve_draft_layer(g8, "qwen4exp").find(lamina::kDraftLayerFile) != std::string::npos &&
+              (args(g8) ==
+               std::vector<std::string>{"--drafter", (un / lamina::kDraftLayerFile).lexically_normal().string()}));
 
         // Hy4-flash's DFly2: a shard of model.dfly_layers.* with the checkpoint's config.json beside it, found beside
         // the model, else in a folder inside the model's (not a
@@ -824,6 +912,133 @@ int main() {
         std::ofstream(hidden / "config.json") << "{\"dfly_target_kv_layers\": [25]}";
         json h7 = {{"model", (hy2 / "h.gguf").string()}, {"args", {"--drafts-per-step", "4"}}};
         CHECK(lamina::resolve_drafter(h7, "hy_v4_flash").empty() && args(h7).size() == 2);
+
+        // Gemma 4's drafter: the smallest gemma4-assistant GGUF beside the model made for its width, found unless no
+        // drafts are asked for
+        const fs::path gd = dir / "gemma4";
+        fs::create_directories(gd, ec);
+        fixture::write(gd / "g.gguf",
+                       {fixture::str("general.architecture", "gemma4"), fixture::u32("gemma4.embedding_length", 2816)},
+                       {});
+        auto assistant = [&](const char* name, uint64_t width, uint64_t pad) {
+            fixture::write(gd / name,
+                           {fixture::str("general.architecture", "gemma4-assistant"),
+                            fixture::u32("gemma4-assistant.embedding_length_out", width),
+                            fixture::str("general.pad", std::string(pad, 'x'))},
+                           {});
+        };
+        assistant("mtp-g-Q8_0.gguf", 2816, 4096);
+        assistant("mtp-g-Q4_0.gguf", 2816, 1024);
+        assistant("mtp-other-Q4_0.gguf", 3840, 0);   // (another size's: smaller, not taken)
+        auto g4_cfg = [&](json a) { return json{{"model", (gd / "g.gguf").string()}, {"args", std::move(a)}}; };
+        json a0 = g4_cfg(json::array());
+        const std::string small = (gd / "mtp-g-Q4_0.gguf").lexically_normal().string();
+        CHECK(lamina::resolve_drafter(a0, "gemma4-26b-a4b") == "[lamina] drafter: " + small &&
+              (args(a0) == std::vector<std::string>{"--drafter", small}));
+        json a1 = g4_cfg({"--drafts-per-step", "0"});
+        CHECK(lamina::resolve_drafter(a1, "gemma4-26b-a4b").empty() && args(a1).size() == 2);
+    }
+
+    {   // lamina check on Gemma 4: the drafts line by --drafts-per-step, a drafter beside the model or none
+        const fs::path gd = dir / "gemma4-report";
+        fs::create_directories(gd, ec);
+        fixture::write(gd / "g.gguf",
+                       {fixture::str("general.architecture", "gemma4"), fixture::u32("gemma4.embedding_length", 2816)},
+                       {});
+        lamina::ModelFacts g4;
+        g4.path = (gd / "g.gguf").string();
+        g4.arch = "gemma4";
+        g4.name = "g";
+        g4.context = 262144;
+        g4.card_cell_bytes = 1024;   // (a query width of 8,192)
+        g4.draft_from = 4;
+        for (int l = 0; l < 6; ++l) {   // a full layer after five window layers
+            g4.layer_bytes.push_back(1ull << 30);
+            g4.layer_cell_bytes.push_back(l == 5 ? 8192 : 0);
+            g4.layer_state_bytes.push_back(l == 5 ? 0 : 1ull << 20);
+        }
+        g4.bytes = 7ull << 30;
+        g4.cell_bytes_fp16 = 8192;
+        g4.state_bytes = 5ull << 20;
+        const std::vector<lamina::GpuInfo> one = {gpu(1, "RTX 3090", "GPU-a", 24576, 86, false)};
+        auto drafts = [&](json a) {
+            const json c{
+                {"model", g4.path}, {"gpu", json::array({"GPU-a"})}, {"args", std::move(a)}, {"vision", false}};
+            const std::string out = report_lines(c, one, g4, 100ull << 30);
+            const size_t at = out.find("  drafts:");
+            return at == std::string::npos ? out : out.substr(at, out.find('\n', at) - at);
+        };
+        CHECK(drafts(json::array()) ==
+              "  drafts: none (no gemma4-assistant drafter, unsloth's mtp-*.gguf, beside the model)");
+        fixture::write(gd / "mtp-g-Q4_0.gguf",
+                       {fixture::str("general.architecture", "gemma4-assistant"),
+                        fixture::u32("gemma4-assistant.embedding_length_out", 2816)},
+                       {});
+        CHECK(drafts(json::array()) == "  drafts: up to 3 a window");
+        CHECK(drafts({"--drafts-per-step", "2"}) == "  drafts: up to 2 a window");
+        CHECK(drafts({"--drafts-per-step", "0"}) == "  drafts: none (--drafts-per-step 0)");
+
+        // where the model goes: its card, a split over the cards, none; E2B and E4B on one card; --max-context
+        const std::vector<lamina::GpuInfo> two = {gpu(0, "RTX 5070 Ti", "GPU-b", 16303, 120, true),
+                                                  gpu(1, "RTX 3090", "GPU-a", 24576, 86, false)};
+        auto report = [&](const lamina::ModelFacts& f, json a, std::vector<std::string>& stops) {
+            const json c{
+                {"model", f.path}, {"gpu", json::array({"GPU-a", "GPU-b"})}, {"args", std::move(a)}, {"vision", false}};
+            return report_lines(c, two, f, 100ull << 30, &stops);
+        };
+        auto sized = [&](uint64_t layer) {   // g4 with layers of `layer` bytes
+            lamina::ModelFacts f = g4;
+            f.layer_bytes.assign(6, layer);
+            f.bytes = 6 * layer + (1ull << 30);
+            return f;
+        };
+        std::vector<std::string> st;
+        std::string out = report(sized(1ull << 30), json::array(), st);
+        CHECK(out.find("GPU 1 holds the model (7.0 GiB), its drafter and K and V for about") != std::string::npos &&
+              st.empty());
+        out = report(sized(5ull << 30), json::array(), st);
+        CHECK(out.find("  VRAM: layers 0-") != std::string::npos && out.find("on GPU 1") != std::string::npos &&
+              out.find("on GPU 0") != std::string::npos &&
+              out.find("the last with the embedding and the drafter") != std::string::npos && st.empty());
+        out = report(sized(8ull << 30), json::array(), st);
+        CHECK(out.find("are more than GPU 1 and GPU 0 hold") != std::string::npos && st.size() == 1 &&
+              st[0].find("do not hold the model at 32,768 cells") != std::string::npos);
+        lamina::ModelFacts e2b = sized(5ull << 30);
+        e2b.one_card = true;
+        out = report(e2b, json::array(), st);
+        CHECK(out.find("GPU 1 holds the model") != std::string::npos && st.size() == 1 &&
+              st[0].find("GPU 1 does not hold the model with room for its context") != std::string::npos);
+        lamina::ModelFacts small = sized(1ull << 30);
+        small.one_card = true;   // (on its card, the context past what the card's room holds)
+        out = report(small, {"--max-context", "2000000"}, st);
+        CHECK(st.size() == 1 && st[0].rfind("--max-context 2000000 is past the about", 0) == 0);
+
+        // NemoChonk: the dense weights on the first GPU, the experts used most over the GPUs, the others in RAM
+        lamina::ModelFacts nc = sized(12ull << 30);
+        nc.arch = "nemochonk";
+        nc.context = 1048576;
+        nc.expert_bytes = 60ull << 30;
+        out = report(nc, json::array(), st);
+        CHECK(out.find("GPU 1 holds the dense weights and the context, the GPUs' other memory the experts used most") !=
+              std::string::npos);
+        CHECK(out.find("  RAM: up to 60.0 GiB of experts, those the GPUs do not hold") != std::string::npos);
+        CHECK(out.find("layers 0-") == std::string::npos);   // (no layer split)
+        if (fails) std::fprintf(stderr, "%s", out.c_str());
+    }
+
+    {   // the tensor an engine keeps in pinned RAM, read from a split file's later shard (unsloth's UD-Q8_K_XL of
+        // Mistral 5 Nano keeps its embedding in the second): Gemma 4's per-layer table, NemoChonk's embedding
+        const fs::path sd = dir / "split";
+        fs::create_directories(sd);
+        for (const auto& [arch, name] : {std::pair<std::string, std::string>{"gemma4", "per_layer_token_embd.weight"},
+                                         {"nemochonk", "token_embd.weight"}}) {
+            const fs::path shard1 = sd / (arch + "-00001-of-00002.gguf");
+            fixture::write(shard1, {fixture::str("general.architecture", arch), fixture::u16("split.count", 2)}, {});
+            fixture::write(sd / (arch + "-00002-of-00002.gguf"),
+                           {fixture::str("general.architecture", arch), fixture::u16("split.count", 2)},
+                           {{name, {256, 8}, lamina::GgmlType::F32, 1}});
+            CHECK(lamina::read_model(lamina::u8_str(shard1)).host_bytes == 256 * 8 * sizeof(float));
+        }
     }
 
     {   // lamina check on Inkling 2: a made-up file's facts (no file: nothing beside it is found) on made-up cards

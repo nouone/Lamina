@@ -4,10 +4,14 @@
 //   qwen35  llama.cpp's own splitter for Qwen3.5's expression, which runs in place of the expression;
 //   hy_v4 (Hy4-flash)  three expressions in turn, each over the pieces of the one before: \p{N}{1,3}, then the kana
 //       and CJK runs [一-龥぀-ゟ゠-ヿ]+, then words, punctuation and white space;
-//   GPT-4o's (Inkling 2: inkling2)  cased words with an English contraction, numbers in threes.
-// The last two take llama.cpp's std::regex path. It matches over a "collapsed" text, where each code point above 0x7F
-// stands as one byte for its class (a letter 0xD2, a number 0xD1, punctuation 0xD3, a mark 0xD4, a symbol 0xD5,
-// White_Space \v, any other 0xD0), so an expression's \p{L} and its like are classes of those bytes and of their
+//   GPT-4o's (Inkling 2: inkling2)  cased words with an English contraction, numbers in threes;
+//   gemma4  lines and runs of line breaks ([^\n]+|[\n]+);
+//   tekken-num3 (Mistral 5 Nano)  GPT-4o's words by Unicode's letter cases (Lu and Lt upper, Ll lower, Lm and Lo
+//       either), without contractions, a run of digits in threes from its end: llama.cpp matches it over the code
+//       points (its expression engine), not over the collapsed text below.
+// GPT-4o's and gemma4's take llama.cpp's std::regex path. It matches over a "collapsed" text, where each code point
+// above 0x7F stands as one byte for its class (a letter 0xD2, a number 0xD1, punctuation 0xD3, a mark 0xD4, a symbol
+// 0xD5, White_Space \v, any other 0xD0), so an expression's \p{L} and its like are classes of those bytes and of their
 // ASCII members. A match is the one ECMAScript finds at the earliest position (the alternatives in order, quantifiers
 // greedy and backtracking), and the text between two matches is a piece of its own. The kana and CJK expression
 // matches code points: std::wregex on Windows, whose 16-bit wchar_t cuts a code point above 0xFFFF to its low bits,
@@ -25,10 +29,11 @@
 namespace lamina {
 
 enum class PreTokenizer {
-    Qwen35,   ///< qwen35 (and qwen2, qwen3, qwen4): letters with their marks, each digit alone
-    HyV4,     ///< hy_v4
-    Gpt4o,    ///< inkling2
-    Tekken,   ///< tekken-num3 / tekken (Mistral 5 / NemoChonk): cased words without contractions, right-aligned 3-digit numbers
+    Qwen35,    ///< qwen35 (and qwen2, qwen3, qwen4): letters with their marks, each digit alone
+    HyV4,      ///< hy_v4
+    Gpt4o,     ///< inkling2
+    Lines,     ///< gemma4
+    Tekken3,   ///< tekken-num3 (NemoChonk: Mistral 5 Nano)
 };
 
 /// the pre-tokenizer of a GGUF's tokenizer.ggml.pre, or nothing for one this server does not run

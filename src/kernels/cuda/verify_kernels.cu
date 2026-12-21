@@ -276,6 +276,10 @@ __global__ void map_ids_kernel(int32_t* ids, const int32_t* __restrict__ table, 
     for (int i = threadIdx.x; i < n; i += blockDim.x) ids[i] = table[ids[i]];
 }
 
+__global__ void pick_tail_kernel(int32_t* pick, int n0, const int32_t* __restrict__ ids) {
+    if (*pick >= n0) *pick = ids[*pick - n0];
+}
+
 constexpr int kTopProbThreads = 1024;
 __global__ void __launch_bounds__(kTopProbThreads) row_top_prob_kernel(const float* __restrict__ logits, int n_vocab,
                                                                        const int32_t* __restrict__ ids,
@@ -401,6 +405,11 @@ void gather_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int6
 void map_ids(int32_t* ids, const int32_t* table, int n, void* stream) {
     map_ids_kernel<<<1, 64, 0, (cudaStream_t) stream>>>(ids, table, n);
     check("map_ids");
+}
+
+void pick_tail(int32_t* pick, int n0, const int32_t* ids, void* stream) {
+    pick_tail_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(pick, n0, ids);
+    check("pick_tail");
 }
 
 void row_top_prob(const float* logits, int n_rows, int n_vocab, const int32_t* ids, float* probs, void* stream) {

@@ -18,6 +18,7 @@
 #include "lamina/kernels/order_key.cuh"
 #include "lamina/kernels/q8_1_finite.hpp"
 #include "lamina/kernels/q8_halves.cuh"
+#include "lamina/kernels/route.cuh"
 #include "lamina/kernels/warp.cuh"
 
 #include <cuda_fp16.h>
@@ -34,11 +35,15 @@ using lamina::kernels::order_key;
 using lamina::kQ8_0Bytes;
 using lamina::kQ8_1Bytes;
 
+using lamina::kernels::k_gemv_f32;   // (the router's kernels the MoE paths share: route.cuh)
+using lamina::kernels::k_moe_sum;
+using lamina::kernels::k_route_w;
+using lamina::kernels::kRoutePer;
 using lamina::kernels::q8_1_warp_block;
 using lamina::kernels::q8_widen4;
 using lamina::kernels::sigmoid_fast;
 using lamina::kernels::silu_fast;
-using lamina::kernels::warp_dot_f32;
+static_assert(kThreads == lamina::kernels::kRouteBlock, "k_route_w's launches take kThreads");
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
 
@@ -653,15 +658,6 @@ __global__ void k_add(float* y, const float* a, int64_t n) {
     if (i < n) y[i] = y[i] + a[i];
 }
 constexpr int kGemvRows = kThreads / 32;   // k_gemv_f32's rows a block of kThreads: a warp a row
-/// y[t][i] = W[i] . x[t] for an F32 W [n_out][n_in] (n_in a multiple of 4), a warp a row (grid (ceil(n_out /
-/// kGemvRows), T)),
-/// times `mul`.
-__global__ void k_gemv_f32(const float* W, const float* x, float* y, int n_in, int n_out, float mul) {
-    const int o = blockIdx.x * kGemvRows + (threadIdx.x >> 5);
-    if (o >= n_out) return;
-    const float acc = warp_dot_f32(W + (size_t) o * n_in, x + (size_t) blockIdx.y * n_in, n_in);
-    if ((threadIdx.x & 31) == 0) y[(size_t) blockIdx.y * n_out + o] = acc * mul;
-}
 
 /// The router of row t (a block of n_expert <= 1024 threads): p = sigmoid(logit); the top k of p + bias (ties: the
 /// lower expert); their p normalized by their sum (clamped to 2^-14 from below) when `norm`, then * scale.
@@ -716,91 +712,6 @@ __global__ void k_route(const float* logits, const float* bias, int n_expert, in
     }
 }
 
-/// The routed experts' rows combined: y[t] = sum_j w[t][j] * parts[t * k + j] (each product rounded, summed in pick
-/// order: ggml_mul then the add chain). Grid (ceil(n / 256), T), a thread a column.
-__global__ void k_moe_sum(const float* parts, const float* w, float* y, int k, int n) {
-    const int t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= n) return;
-    float acc = parts[((size_t) t * k) * n + c] * w[(size_t) t * k];
-    for (int j = 1; j < k; ++j) {
-        const float p = parts[((size_t) t * k + j) * n + c] * w[(size_t) t * k + j];
-        acc = acc + p;
-    }
-    y[(size_t) t * n + c] = acc;
-}
-
-constexpr int kRoutePer = 32;   // k_route_w's candidates a lane: n_expert <= 32 kRoutePer
-
-/// k_route as a warp a row (grid ceil(T / 8) of 256, n_expert <= 1024): each lane holds n_expert / 32 of the row's
-/// candidates; k rounds of a warp-wide pick (the largest p + bias, ties to the lower expert), no block syncs.  The same
-/// picks, order and weights as k_route.
-__global__ void __launch_bounds__(kThreads) k_route_w(const float* logits, const float* bias, int n_expert, int k,
-                                                      bool norm, float scale, int T, int32_t* ids, float* w) {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int t = blockIdx.x * kRowWarps + warp;
-    if (t >= T) return;
-    const float* lg = logits + (size_t) t * n_expert;
-    constexpr int kPer = kRoutePer;
-    float sel[kPer], prob[kPer];
-    const int per = (n_expert + 31) / 32;
-#pragma unroll
-    for (int i = 0; i < kPer; ++i) {
-        const int e = lane + 32 * i;
-        if (i < per && e < n_expert) {
-            const float p = sigmoid_fast(lg[e]);
-            prob[i] = p;
-            sel[i] = p + (bias ? bias[e] : 0.f);
-        } else {
-            prob[i] = 0.f;
-            sel[i] = -INFINITY;
-        }
-    }
-    float sum = 0.f;
-    int my_pick = -1;
-    float my_p = 0.f;
-    for (int j = 0; j < k; ++j) {
-        // the lane's best (ties: the lower expert: its lower i)
-        float v = -INFINITY;
-        int bi = 0;
-#pragma unroll
-        for (int i = 0; i < kPer; ++i)
-            if (i < per && sel[i] > v) {
-                v = sel[i];
-                bi = i;
-            }
-        int id = lane + 32 * bi;
-        if (v == -INFINITY) id = 0x7fffffff;
-        lamina::kernels::warp_argmax(v, id);
-        // the owner takes it out; its p to every lane (the sum in pick order, as k_route's)
-        float pp = 0.f;
-        if ((id & 31) == lane) {
-            const int i = id >> 5;
-#pragma unroll
-            for (int q = 0; q < kPer; ++q)
-                if (q == i) {
-                    pp = prob[q];
-                    sel[q] = -INFINITY;
-                }
-        }
-        pp = __shfl_sync(0xffffffffu, pp, id & 31);
-        sum += pp;
-        if (lane == j) {
-            my_pick = id;
-            my_p = pp;
-        }
-    }
-    sum = fmaxf(sum, lamina::kernels::kF16MinNormal);
-    if (lane < k) {
-        float v = my_p;
-        if (norm) v = v / sum;
-        ids[(size_t) t * k + lane] = my_pick;
-        w[(size_t) t * k + lane] = v * scale;
-    }
-}
-
-/// A draft's pick from one row of logits (n values): out[0] its argmax (the first of equal ones, as std::max_element),
-/// out[1] (a float's bits) sum exp(l - max), the probability's denominator.  One block of 1024; an online max and sum a
-/// thread, then the block's.
 constexpr int kPickThreads = 1024;   // k_pick's one block
 __global__ void __launch_bounds__(kPickThreads) k_pick(const float* __restrict__ lg, int n, int32_t* __restrict__ out) {
     __shared__ float sm_m[32], sm_s[32];

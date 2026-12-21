@@ -1,4 +1,5 @@
 #include "lamina/program/serve_io.hpp"
+#include "lamina/core/fatal.hpp"
 #include "lamina/core/hash.hpp"
 #include "lamina/program/serve_protocol.hpp"
 
@@ -410,6 +411,98 @@ void print_request_line(size_t prompt, size_t reused, double prompt_ms, long lon
                  "(%.2f tok/s), %s%s\n",
                  prompt, reused, prompt_ms, prompt_ms > 0 ? 1000.0 * read / prompt_ms : 0.0, generated, gen_ms,
                  gen_ms > 0 ? 1000.0 * (double) generated / gen_ms : 0.0, finish, tail.c_str());
+}
+
+void print_progress(int64_t read, int64_t of, double ms) {
+    serve_print("PP %lld %lld %.0f %.1f\n", (long long) read, (long long) of, ms,
+                ms > 0 ? 1000.0 * (double) read / ms : 0.0);
+}
+
+void ProgressLines::at(int64_t read) {
+    const auto now = std::chrono::steady_clock::now();
+    if (read != of_ && std::chrono::duration<double, std::milli>(now - last_).count() <= kEveryMs) return;
+    print_progress(read, of_, std::chrono::duration<double, std::milli>(now - t0_).count());
+    last_ = now;
+}
+
+const char* flag_value(int argc, char** argv, int& i) {
+    if (i + 1 >= argc) {
+        std::fprintf(stderr, "lamina: %s needs a value\n", argv[i]);
+        throw core::Fatal{2};
+    }
+    return argv[++i];
+}
+
+bool GenModeArgs::parse(const std::string& a, const std::function<std::string()>& next) {
+    if (a == "--tokens") tokens = next();
+    else if (a == "--tokens-file") {
+        if (const std::string e = read_tokens_file(next(), tokens); !e.empty()) {
+            std::fprintf(stderr, "lamina: %s\n", e.c_str());
+            throw core::Fatal{2};
+        }
+    } else if (a == "--n") n_gen = std::atoi(next().c_str());
+    else if (a == "--force") force = next();
+    else if (a == "--dump-full-logits") dump_full = next();
+    else if (a == "--emb") emb = next();
+    else return false;
+    return true;
+}
+
+void print_gen_times(size_t prompt, double pp_ms, size_t generated, double gen_ms, const std::string& tail) {
+    std::fprintf(stderr, "lamina: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.2f tok/s)%s\n",
+                 prompt, pp_ms, (double) prompt / (pp_ms / 1000.0), generated, gen_ms,
+                 (double) generated / (gen_ms / 1000.0), tail.c_str());
+}
+
+std::string lend_refusal(const std::string& line, bool in_process, bool out, long long& dev,
+                         unsigned long long& bytes) {
+    if (std::sscanf(std::string(proto::fields_of(line, proto::kLend)).c_str(), "%lld %llu", &dev, &bytes) != 2 ||
+        bytes == 0)
+        return "expected LEND <device> <bytes>";
+    if (!in_process) return "a loan is memory of the engine's own process";
+    if (out) return "a loan is out already";
+    return {};
+}
+
+void print_lent(const void* base, unsigned long long bytes, long long a, long long b, const std::string& words) {
+    serve_print("%.*s %llu %llu %lld %lld%s%s\n", (int) proto::kLent.size(), proto::kLent.data(),
+                (unsigned long long) (uintptr_t) base, bytes, a, b, words.empty() ? "" : " ", words.c_str());
+}
+
+void print_no_loan(const std::string& why) {
+    serve_print("%.*s %.*s%s\n", (int) proto::kErr.size(), proto::kErr.data(), (int) proto::kNoLoan.size(),
+                proto::kNoLoan.data(), why.c_str());
+}
+
+int serve_lines(ServeInput& in, const ServeLines& h) {
+    for (;;) {
+        std::string line;
+        if (!in.next(line, h.idle)) return 0;
+        if (line.empty()) continue;
+        const bool geni = proto::has_fields(line, proto::kGenI);
+        if (geni || proto::has_fields(line, proto::kGen)) {
+            h.request(line, geni);
+        } else if (proto::has_fields(line, proto::kLend)) {
+            h.lend(line);
+        } else if (line == proto::kUnlend) {
+            if (h.unlend) h.unlend();
+            serve_print("%.*s\n", (int) proto::kUnlent.size(), proto::kUnlent.data());
+        } else if (line == proto::kQuit) {
+            in.quit();
+        } else {
+            serve_print("ERR %.*s\n", (int) proto::kExpectedGen.size(), proto::kExpectedGen.data());
+        }
+    }
+}
+
+std::string drafts_tail(long long kept, long long offered) {
+    return offered > 0 ? ", drafts " + std::to_string(kept) + " of " + std::to_string(offered) : std::string();
+}
+
+void log_nonfinite() {
+    std::fprintf(stderr,
+                 "lamina serve: non-finite logits: the request ends, and the next one reads its prompt from the "
+                 "start\n");
 }
 
 std::string picture_cells(const std::string& path, const std::vector<int32_t>& ids, const std::vector<int32_t>& pads,

@@ -5,6 +5,7 @@
 #include "lamina/core/device_memory.hpp"
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
+#include "lamina/spec/accept_drafts.hpp"
 
 #include <algorithm>
 
@@ -177,27 +178,20 @@ const char* run_windows(Engine& E, Drafts& dr, std::vector<int32_t>& seq, std::v
             }
             std::fflush(dump);
         }
-        int rows = 1;   // the window's rows that stay
-        bool ended = false;
-        int32_t next = picks[0];
-        for (int k = 0; k < (int) drafts.size(); ++k) {
-            if (picks[k] != drafts[(size_t) k]) break;   // (a non-finite row's -1 is no draft: the run ends on it)
-            // draft k is the token picked: emitted, and its row gives the next one
-            ++dr.kept;
+        // a draft that is its row's pick: emitted, and its row gives the next one (a non-finite row's -1 is next: the
+        // run ends on it)
+        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, drafts, [&](int32_t t, int) {
             ++produced;
-            hist.push_back(drafts[(size_t) k]);
-            if (!emit(drafts[(size_t) k])) {
-                ended = true;
-                break;
-            }
-            seq.push_back(drafts[(size_t) k]);
-            if (stays) stays(drafts[(size_t) k]);
-            ++rows;
-            next = picks[k + 1];
-        }
-        E.keep(rows);
-        if (ended) return "";
-        x = next;
+            hist.push_back(t);
+            if (!emit(t)) return false;
+            seq.push_back(t);
+            if (stays) stays(t);
+            return true;
+        });
+        dr.kept += a.kept;
+        E.keep(1 + a.kept - (a.stopped ? 1 : 0));   // (x's row, and the kept drafts' but one that ended the answer)
+        if (a.stopped) return "";
+        x = a.next;
     }
 }
 
@@ -276,9 +270,7 @@ struct Serve {
 
     Serve(Engine& e, int32_t eos_id, const CacheOpts& co, Drafts& d) : E(e), eos(eos_id), copt(co), dr(d) {
         if (E.snap == nullptr) {
-            std::fprintf(stderr,
-                         "lamina serve: prompt cache: off (the held conversation continues when a request extends "
-                         "it)\n");
+            lamina::core::log_cache_off();
             return;
         }
         cache = std::make_unique<Cache>(E, copt);
@@ -287,9 +279,7 @@ struct Serve {
         // (a conversation that comes back finds its memory in Engine::kv_copy: its own lot's, or the live lot's as it
         // is written - mapped here it would be the lot's the live sequence is in before the return)
         cache->ensure_kv = [this](int64_t cells) { return cells <= E.ctx; };
-        char per_token[64];
-        std::snprintf(per_token, sizeof per_token, " (%.1f KiB a token)", (double) E.kv_bytes(1) / 1024.0);
-        cache->open(copt, "", per_token);
+        cache->open(copt, "", lamina::core::kib_a_token((double) E.kv_bytes(1)));
     }
 
     // The server's image encoder runs in this process and, where the server has it borrow (its "vision" section's
@@ -312,14 +302,9 @@ struct Serve {
     void lend(const std::string& line, bool in_process) {
         long long dev = -1;
         unsigned long long bytes = 0;
-        std::string why;
         const int64_t before = E.n_held;
-        if (std::sscanf(line.c_str() + 5, "%lld %llu", &dev, &bytes) != 2 || bytes == 0) {
-            why = "expected LEND <device> <bytes>";
-        } else if (!in_process) {
-            why = "a loan is memory of the engine's own process";
-        } else if (enc_vm) {
-            why = "a loan is out already";
+        std::string why = lamina::program::lend_refusal(line, in_process, enc_vm != nullptr, dev, bytes);
+        if (!why.empty()) {
         } else if (dev != E.main_dev) {
             why = "Inkling 2's engine lends on its own GPU alone (GPU " + std::to_string(E.main_dev) + ")";
         } else if (!lamina::core::vmm_available()) {
@@ -340,10 +325,10 @@ struct Serve {
         }
         if (why.empty()) {
             const long long out = (long long) (before - E.n_held);
-            serve_print("LENT %llu %llu %lld %lld\n", (unsigned long long) (uintptr_t) enc_vm->base(),
-                        (unsigned long long) enc_vm->chunks() * lamina::core::vmm_granularity(), out, out);
+            lamina::program::print_lent(
+                enc_vm->base(), (unsigned long long) enc_vm->chunks() * lamina::core::vmm_granularity(), out, out);
         } else {
-            serve_print("ERR no loan: %s\n", why.c_str());
+            lamina::program::print_no_loan(why);
         }
     }
 
@@ -398,7 +383,7 @@ struct Serve {
     /// The line into `r` and its pictures' rows: false, the ERR line sent, where the line or a picture is bad
     bool parse(const std::string& line, bool geni, Request& r) {
         const Geometry& g = E.m->g;
-        std::string bad = lamina::program::parse_gen(line.c_str() + (geni ? 5 : 4), geni, r.rq);
+        std::string bad = lamina::program::parse_gen_line(line, geni, r.rq);
         if (bad.empty()) bad = lamina::program::gen_fits(r.rq, g.n_vocab, E.ctx);
         if (bad.empty()) (void) E.sampling(r.rq.smp, bad);   // the request's chain (decode's)
         if (!bad.empty()) {
@@ -443,14 +428,11 @@ struct Serve {
             }
             r.begin_ms = ms_since(tb);
         } else {
-            size_t common = 0;
-            while (common < live.size() && common < ids.size() && live[common] == ids[common]) ++common;
-            if (common > 0 && common == live.size() && common < ids.size()) r.reuse = common;
-            else E.reset();
+            r.reuse = lamina::program::held_extends(live, ids);
+            if (r.reuse == 0) E.reset();
         }
         {   // (the lookup's history follows the state's tokens: right as far as the last ones go on in these)
-            size_t same = 0;
-            while (same < live.size() && same < r.reuse && live[same] == ids[same]) ++same;
+            const size_t same = lamina::program::same_start(live, ids, r.reuse);
             dr.rewound(same);
             if (same != live.size() || r.reuse != live.size())
                 E.spark_cut((int64_t) same);   // (else the state goes on as it is)
@@ -528,7 +510,7 @@ struct Serve {
                 cache->checkpoint(here, h, end);
             }
         };
-        auto last_pp = Clock::now();
+        lamina::program::ProgressLines pp(r.fresh, t0);
         // (a checkpoint follows the part's first d tokens at a chunk's end: at a mark no chunk takes, or `every` tokens
         // past the last one where no mark comes within a chunk)
         const std::function<bool(int64_t)> settles = [&](int64_t d) {
@@ -546,11 +528,7 @@ struct Serve {
                 r.done = d;
                 if (cache) take_inside((int64_t) r.reuse + r.done);
                 if (settles(r.done)) checkpoint((int64_t) r.reuse + r.done, false);
-                if (r.done == r.fresh || ms_since(last_pp) > 250) {
-                    serve_print("PP %lld %lld %.0f %.1f\n", (long long) r.done, (long long) r.fresh, ms_since(t0),
-                                (double) r.done / std::max(1e-9, ms_since(t0) / 1000.0));
-                    last_pp = Clock::now();
-                }
+                pp.at(r.done);
                 return !in->stop.load();
             },
             &part_marks, cache ? &take : nullptr, &settles);
@@ -566,9 +544,8 @@ struct Serve {
                 cache->shed();
             }
             print_cache();
-            lamina::program::print_done({0, ids.size(), r.prompt_ms, 0.0,
-                                         fed == -1 ? proto::kFinishCancel : proto::kFinishLength, 0, 0, r.reuse, 0, 0,
-                                         (long long) r.done, 0});
+            lamina::program::print_read_ended(ids.size(), r.reuse, r.prompt_ms, (long long) r.done,
+                                              fed == -1 ? proto::kFinishCancel : proto::kFinishLength);
             if (cache) cache->spare();
             E.relax();
             return false;
@@ -585,9 +562,7 @@ struct Serve {
         const long long max_new = r.rq.max_new;
         const std::vector<int32_t>& ids = r.rq.ids;
         dr.begin();
-        std::vector<int32_t> hist;   // the penalties' history: the prompt's text (not a picture's cells)
-        for (const int32_t t : ids)
-            if (t >= 0) hist.push_back(t);
+        std::vector<int32_t> hist = lamina::program::penalty_history(ids);
         if (!r.rq.score.empty()) {   // score=: the ids' log-probabilities from the logits the read left (row 0)
             std::vector<float> row;
             E.host_logits(0, row);
@@ -615,9 +590,7 @@ struct Serve {
                                                                      // continued
             live.clear();
             if (cache) cache->poison(0);   // (nor is anything else the cache holds: forgotten at the next request)
-            std::fprintf(stderr,
-                         "lamina serve: non-finite logits: the request ends, and the next one reads its prompt from "
-                         "the start\n");
+            lamina::program::log_nonfinite();
         }
         r.decode_ms = ms_since(d0);
         E.prof_print("generation");
@@ -637,7 +610,7 @@ struct Serve {
         lamina::program::print_request_line(ids.size(), r.reuse, r.prompt_ms, r.produced, r.decode_ms, r.finish,
                                             dr.summary() + E.ram_summary() + "; MiB of VRAM free: " + E.vram_free());
         if (cache) {
-            std::fprintf(stderr, "lamina serve: prompt cache: %s\n", cache->summary().c_str());
+            cache->log_summary();
             cache->spare();
         }
         E.relax();
@@ -651,36 +624,20 @@ struct Serve {
         // next token).  In-process the host handles it.
         lamina::program::ServeInput input(true);
         in = &input;
-        for (;;) {
-            std::string line;
-            if (!in->next(line, [this] { return cache && cache->write_ahead(); })) return 0;
-            if (line.empty()) continue;
-            if (proto::has_fields(line, proto::kGen)) {
-                request(line, false);
-            } else if (proto::has_fields(line, proto::kGenI)) {
-                request(line, true);
-            } else if (proto::has_fields(line, proto::kLend)) {
-                lend(line, io.in_process);
-            } else if (line == proto::kUnlend) {
-                enc_back();
-                serve_print("UNLENT\n");
-            } else if (line == proto::kQuit) {
-                in->quit();
-            } else {
-                serve_print(
-                    "ERR expected: GEN <max_new> [key=value ...] <id,id,...>, or GENI <max_new> [key=value ...] "
-                    "<file> <id,id,...>\n");
-            }
-        }
+        return lamina::program::serve_lines(input,
+                                            {[this](const std::string& line, bool geni) { request(line, geni); },
+                                             [&](const std::string& line) { lend(line, io.in_process); },
+                                             [this] { enc_back(); }, [this] { return cache && cache->write_ahead(); }});
     }
 };
 
 /// The engine's command line (run_engine's parse: lamina-engine's flag names where they mean the same thing)
 struct Args {
-    std::string model, tokens, force, dump_full, emb_file, kv = "fp16";
+    std::string model, kv = "fp16";
+    lamina::program::GenModeArgs gen;
     bool vision = false;
     int64_t max_ctx = 0;
-    int n_gen = 64, threads = 8;
+    int threads = 8;
     bool serve = false, file_cache = true, kv_grow = true, graphs = true;
     int prefill = 1024, prefill_max = -1, park_vram = -1;
     std::optional<uint64_t> reserve;
@@ -707,13 +664,7 @@ struct Args {
 int parse_args(int argc, char** argv, Args& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        auto next = [&]() -> const char* {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "lamina: %s needs a value\n", a.c_str());
-                throw Fatal{2};
-            }
-            return argv[++i];
-        };
+        auto next = [&] { return lamina::program::flag_value(argc, argv, i); };
         if (a == "--native" || a == "--model") o.model = next();
         else if (a == "--no-graph") o.graphs = false;   // every launch issued each forward
         else if (a == "--prefill")
@@ -723,19 +674,10 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--park-vram")
             o.park_vram = std::atoi(next()) != 0;   // a parked conversation's cells left in place
         else if (a == "--max-context") o.max_ctx = std::atoll(next());
-        else if (a == "--tokens") o.tokens = next();
-        else if (a == "--tokens-file") {   // (the last of --tokens and --tokens-file is the prompt)
-            if (const std::string e = lamina::program::read_tokens_file(next(), o.tokens); !e.empty()) {
-                std::fprintf(stderr, "lamina: %s\n", e.c_str());
-                return 2;
-            }
-        } else if (a == "--n") o.n_gen = std::atoi(next());
-        else if (a == "--force") o.force = next();
-        else if (a == "--dump-full-logits") o.dump_full = next();
-        else if (a == "--serve") o.serve = true;
-        else if (a == "--vision") o.vision = true;    // pictures: GENI requests (their rows the image encoder's)
-        else if (a == "--emb") o.emb_file = next();   // generate mode: --tokens' pictures, a file of the encoder's rows
-        else if (a == "--kv") o.kv = next();          // the cells: fp16 or q8_0
+        else if (o.gen.parse(a, next)) {
+        } else if (a == "--serve") o.serve = true;
+        else if (a == "--vision") o.vision = true;   // pictures: GENI requests (their rows the image encoder's)
+        else if (a == "--kv") o.kv = next();         // the cells: fp16 or q8_0
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;   // the full visits' cells allocated whole at the start
         else if (a == "--file-cache") o.file_cache = true;
@@ -1010,7 +952,7 @@ int load_all(Args& o, Model& m, Spark& spark, Loaded& ld) {
 /// The engine's settings from the command line and the load, its start (init) and the drafts': 0, else the exit
 /// code with the reason on stderr
 int configure(const Args& o, const Model& m, Spark& spark, const Loaded& ld, Engine& E, Drafts& dr) {
-    E.vision = o.vision || !o.emb_file.empty();
+    E.vision = o.vision || !o.gen.emb.empty();
     if (E.vision && m.image_pad < 0) {
         std::fprintf(stderr,
                      "lamina: the model's chat template names no token for a picture's rows, so --vision has no "
@@ -1056,27 +998,27 @@ int configure(const Args& o, const Model& m, Spark& spark, const Loaded& ld, Eng
 /// Generate mode: --tokens (with --emb's pictures), --n tokens greedy, sampled or drafted, --force's ids fed in
 /// their place, --dump-full-logits
 int generate(Engine& E, Drafts& dr, const Model& m, Args& o) {
-    if (o.tokens.empty()) {
+    if (o.gen.tokens.empty()) {
         std::fprintf(stderr, "lamina: --tokens is required\n");
         return 2;
     }
     std::vector<int32_t> prompt, forced;
     if (const std::string e =
-            lamina::program::gen_inputs(o.tokens, o.force, m.g.n_vocab, E.ctx, prompt, forced, o.n_gen);
+            lamina::program::gen_inputs(o.gen.tokens, o.gen.force, m.g.n_vocab, E.ctx, prompt, forced, o.gen.n_gen);
         !e.empty()) {
         std::fprintf(stderr, "lamina: %s\n", e.c_str());
         return 2;
     }
     ImgReq ir;
-    if (!o.emb_file.empty()) {
-        if (const std::string ve = lamina::program::image_cells(o.emb_file, prompt, {m.image_pad}, m.g.n_embd, {}, ir);
+    if (!o.gen.emb.empty()) {
+        if (const std::string ve = lamina::program::image_cells(o.gen.emb, prompt, {m.image_pad}, m.g.n_embd, {}, ir);
             !ve.empty()) {
             std::fprintf(stderr, "lamina: --emb: %s\n", ve.c_str());
             return 2;
         }
         E.img = &ir;
     }
-    FILE* ff = o.dump_full.empty() ? nullptr : std::fopen(o.dump_full.c_str(), "wb");
+    FILE* ff = o.gen.dump_full.empty() ? nullptr : std::fopen(o.gen.dump_full.c_str(), "wb");
     if (E.sat || E.main_locked) E.clocks.hold();   // (the run is one request)
     const auto t0 = Clock::now();
     if (E.feed(prompt.data(), (int64_t) prompt.size(), nullptr) != 0) {
@@ -1093,11 +1035,11 @@ int generate(Engine& E, Drafts& dr, const Model& m, Args& o) {
                                                                       // at a time, each row's logits kept
         std::vector<float> lg;
         E.host_logits(0, lg);
-        for (int i = 0; i < o.n_gen; ++i) {
+        for (int i = 0; i < o.gen.n_gen; ++i) {
             const int a = argmax_row(lg);
             gen.push_back(a);
             if (ff) std::fwrite(lg.data(), 4, lg.size(), ff);
-            if (i + 1 == o.n_gen) break;
+            if (i + 1 == o.gen.n_gen) break;
             const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : a;
             if (nx < 0) break;
             if (dr.fake > 0) {   // (a test's: the token as a window's first row, its drafts dropped)
@@ -1116,14 +1058,12 @@ int generate(Engine& E, Drafts& dr, const Model& m, Args& o) {
             return 1;
         }
         dr.begin();
-        std::vector<int32_t> seq = prompt, hist;   // (the penalties' history: the prompt's text, not a picture's cells)
-        for (const int32_t t : prompt)
-            if (t >= 0) hist.push_back(t);
+        std::vector<int32_t> seq = prompt, hist = lamina::program::penalty_history(prompt);
         run_windows(
-            E, dr, seq, hist, along ? (long long) forced.size() : o.n_gen,
+            E, dr, seq, hist, along ? (long long) forced.size() : o.gen.n_gen,
             [&](int32_t t) {
                 gen.push_back(t);
-                return (int) gen.size() < (along ? (int) forced.size() : o.n_gen);
+                return (int) gen.size() < (along ? (int) forced.size() : o.gen.n_gen);
             },
             nullptr, along ? &forced : nullptr);
     }
@@ -1131,11 +1071,8 @@ int generate(Engine& E, Drafts& dr, const Model& m, Args& o) {
     E.prof_print("generation");
     if (ff) std::fclose(ff);
     lamina::program::print_gen(gen);
-    std::fprintf(stderr,
-                 "lamina: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.2f tok/s)%s%s; MiB of "
-                 "VRAM free: %s\n",
-                 prompt.size(), pp_ms, prompt.size() / (pp_ms / 1000.0), gen.size(), tg_ms,
-                 gen.size() / (tg_ms / 1000.0), dr.summary().c_str(), E.ram_summary().c_str(), E.vram_free().c_str());
+    lamina::program::print_gen_times(prompt.size(), pp_ms, gen.size(), tg_ms,
+                                     dr.summary() + E.ram_summary() + "; MiB of VRAM free: " + E.vram_free());
     E.profile_write(true);
     return 0;
 }

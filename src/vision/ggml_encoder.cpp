@@ -1,9 +1,11 @@
 // src/vision/ggml_encoder.cpp - the image encoder on the CPU, a ggml graph (include/lamina/vision/encoder.hpp).
 //
-// What llama.cpp's mtmd does for these two projector types at the pinned commit, kept operation for operation and in
-// its order (tools/mtmd/clip.cpp, models/qwen3vl.cpp, models/hunyuanvl.cpp, MIT; Hy4's adapter and limits from pull
-// request 32517's models/hy-v4-flash.cpp): the weights in their GGUF types in ggml's CPU backend, a graph built per
-// picture for its size.  The graph's nodes are added in mtmd's order, so ggml's kernels see the same work and the rows
+// What llama.cpp's mtmd does for these projector types at the pinned commit, kept operation for operation and in
+// its order (tools/mtmd/clip.cpp, models/qwen3vl.cpp, models/hunyuanvl.cpp, models/gemma4v.cpp, models/gemma4uv.cpp,
+// MIT; Hy4's adapter and limits from pull request 32517's models/hy-v4-flash.cpp): the weights in their GGUF types in
+// ggml's CPU backend, a graph built per picture for its size.  (gemma4v's products clamp their inputs and outputs where
+// the file has the limits, E2B's and E4B's towers; mtmd's clamps of the others, to the float range, leave finite
+// values as they are.)  The graph's nodes are added in mtmd's order, so ggml's kernels see the same work and the rows
 // come out the same.
 #include "backends.hpp"
 
@@ -27,6 +29,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -73,6 +76,11 @@ struct Layer {
     ggml_tensor* ff_down_b = nullptr;
     ggml_tensor* ls_1_w = nullptr;   // Inkling 2's: the block's attention and FFN outputs times a learned vector
     ggml_tensor* ls_2_w = nullptr;
+    ggml_tensor* q_norm = nullptr;   // Gemma 4's: its heads' norms, its two outputs' norms, its FFN's gate
+    ggml_tensor* k_norm = nullptr;
+    ggml_tensor* attn_post_norm = nullptr;
+    ggml_tensor* ff_post_norm = nullptr;
+    ggml_tensor* ff_gate_w = nullptr;
 };
 
 struct Model : ProjectorParams {
@@ -93,6 +101,14 @@ struct Model : ProjectorParams {
     ggml_tensor* image_newline = nullptr;
     ggml_tensor* class_embd = nullptr;   // Inkling 2's class token and its position
     ggml_tensor* class_pos_embd = nullptr;
+    ggml_tensor* std_bias = nullptr;   // Gemma 4's: the pooled rows' standardization, the projection to the text width
+    ggml_tensor* std_scale = nullptr;
+    ggml_tensor* input_proj = nullptr;
+    ggml_tensor* patch_norm[3][2] = {};       // gemma4uv's three LayerNorms (weight, bias): patch, embedding, position
+    ggml_tensor* mm_input_norm_w = nullptr;   // Pixtral's patch merger: the rows' RMS norm, the merged rows' matrix
+    ggml_tensor* mm_patch_merger_w = nullptr;
+    ggml_tensor* img_break = nullptr;              // ... and the row break's embedding
+    std::unordered_map<std::string, Clip> clips;   // gemma4v's clipped linears by their matrices' names
 };
 
 constexpr int kMaxNodes = 8192;
@@ -113,8 +129,8 @@ struct Graph {
     ggml_tensor* inp_raw = nullptr;
     ggml_tensor* positions = nullptr;   // Qwen's rotary positions
     ggml_tensor* pos_embd = nullptr;    // Hy4's resampled position table
-    ggml_tensor* pos_w = nullptr;       // Inkling 2's rotary positions: a row's column and its row (the class token 0)
-    ggml_tensor* pos_h = nullptr;
+    ggml_tensor* pos_w = nullptr;       // Inkling 2's rotary positions: a row's column and its row (the class token 0);
+    ggml_tensor* pos_h = nullptr;       // Gemma 4's and Pixtral's: a patch's column and row
     // LAMINA_VISION_DUMP: tensors kept past the graph's run (each an output, so its buffer is not reused)
     bool dump = false;
     std::vector<std::pair<std::string, ggml_tensor*>> taps;
@@ -130,7 +146,7 @@ struct Graph {
         : m(model), ctx0(ctx), gf(ggml_new_graph_custom(ctx, kMaxNodes, false)), img_w(w), img_h(h),
           patch_size(model.patch_size), n_patches_x(w / model.patch_size), n_patches_y(h / model.patch_size),
           n_patches(n_patches_x * n_patches_y), n_embd(model.n_embd), n_head(model.n_head), n_head_kv(model.n_head_kv),
-          d_head(model.d_head()), n_layer(model.n_layer), eps(model.eps), kq_scale(1.0f / sqrtf((float) d_head)),
+          d_head(model.d_head()), n_layer(model.n_layer), eps(model.eps), kq_scale(model.kq_scale()),
           flash(flash_attention), head_pad(pad), n_batch(frames) {}
 
     ggml_tensor* build_inp_raw() {
@@ -138,6 +154,14 @@ struct Graph {
         ggml_set_name(inp_raw, "inp_raw");
         ggml_set_input(inp_raw);
         return inp_raw;
+    }
+
+    // a product (mtmd's build_mm): a clipped linear's input and output clamped to its limits
+    ggml_tensor* mm(ggml_tensor* w, ggml_tensor* x) const {
+        const auto it = m.clips.find(ggml_get_name(w));
+        if (it == m.clips.end()) return ggml_mul_mat(ctx0, w, x);
+        const Clip& c = it->second;
+        return ggml_clamp(ctx0, ggml_mul_mat(ctx0, w, ggml_clamp(ctx0, x, c.in_lo, c.in_hi)), c.out_lo, c.out_hi);
     }
 
     ggml_tensor* build_norm(ggml_tensor* cur, ggml_tensor* mw, ggml_tensor* mb, bool rms, float norm_eps) const {
@@ -196,7 +220,7 @@ struct Graph {
             cur = ggml_cont_2d(ctx0, cur, cur->ne[0] * cur->ne[1], cur->ne[2] * cur->ne[3]);
         }
         if (tap_attn) tap(cur, "fa0");
-        if (wo) cur = ggml_mul_mat(ctx0, wo, cur);
+        if (wo) cur = mm(wo, cur);
         if (wo_b) cur = ggml_add(ctx0, cur, wo_b);
         return cur;
     }
@@ -271,9 +295,9 @@ struct Graph {
                                                  cur->nb[1], ggml_row_size(cur->type, 2 * n_embd));
 
                 Qcur = ggml_rope_multi(ctx0, Qcur, positions, nullptr, d_head / 2, mrope_sections,
-                                       GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
+                                       GGML_ROPE_TYPE_VISION, 32768, m.rope_theta, 1, 0, 1, 32, 1);
                 Kcur = ggml_rope_multi(ctx0, Kcur, positions, nullptr, d_head / 2, mrope_sections,
-                                       GGML_ROPE_TYPE_VISION, 32768, 10000, 1, 0, 1, 32, 1);
+                                       GGML_ROPE_TYPE_VISION, 32768, m.rope_theta, 1, 0, 1, 32, 1);
 
                 cur = build_attn(layer.o_w, layer.o_b, Qcur, Kcur, Vcur);
             }
@@ -327,12 +351,16 @@ struct Graph {
         return inp;
     }
 
-    // clip_graph::build_rope_2d without interleaved frequencies: a head's first half turned by pos_w, its second by
-    // pos_h, each half's pairs over the base rope_theta
-    ggml_tensor* build_rope_2d(ggml_tensor* cur) const {
+    // clip_graph::build_rope_2d: a head's first half turned by `first`'s positions, its second by `second`'s, each
+    // half's pairs over the base rope_theta, the second's angles times `odd` (Pixtral's interleaved frequencies:
+    // rope_theta^(-2 / d_head), the odd ones of a whole head's; 1 without); `mode` 0 a pair's two values side by side
+    // (Inkling 2's, Pixtral's), GGML_ROPE_TYPE_NEOX (i, i + half / 2) (models/gemma4v.cpp's).  Inkling 2's and Gemma
+    // 4's: first pos_w, second pos_h; Pixtral's the other way round.
+    ggml_tensor* build_rope_2d(ggml_tensor* cur, int mode, ggml_tensor* first, ggml_tensor* second,
+                               float odd = 1.0f) const {
         const int n_half = (int) (cur->ne[0] / 2);
-        cur = ggml_rope_ext(ctx0, cur, pos_w, nullptr, n_half, 0, 0, m.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
-        cur = ggml_rope_ext(ctx0, cur, pos_h, nullptr, n_half, 0, 0, m.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        cur = ggml_rope_ext(ctx0, cur, first, nullptr, n_half, mode, 0, m.rope_theta, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+        cur = ggml_rope_ext(ctx0, cur, second, nullptr, n_half, mode, 0, m.rope_theta, odd, 0.0f, 1.0f, 0.0f, 0.0f);
         return ggml_rope_set_offset(cur, n_half);
     }
 
@@ -384,8 +412,8 @@ struct Graph {
                 Kcur = ggml_reshape_4d(ctx0, Kcur, d_head, n_head_kv, n_pos, B);
                 Vcur = ggml_reshape_4d(ctx0, Vcur, d_head, n_head_kv, n_pos, B);
                 if (ink) {
-                    Qcur = build_rope_2d(Qcur);
-                    Kcur = build_rope_2d(Kcur);
+                    Qcur = build_rope_2d(Qcur, 0, pos_w, pos_h);
+                    Kcur = build_rope_2d(Kcur, 0, pos_w, pos_h);
                 }
 
                 cur = build_attn(layer.o_w, layer.o_b, Qcur, Kcur, Vcur);
@@ -483,8 +511,167 @@ struct Graph {
         return gf;
     }
 
+    // Gemma 4's patch positions (column, row) as inputs, and its two position tables' rows added (x first)
+    ggml_tensor* add_gemma4_positions(ggml_tensor* inp) {
+        pos_w = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_patches);
+        ggml_set_name(pos_w, "pos_x");
+        ggml_set_input(pos_w);
+        pos_h = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_patches);
+        ggml_set_name(pos_h, "pos_y");
+        ggml_set_input(pos_h);
+        const int64_t pos_size = m.position_embd->ne[1];
+        const size_t nb1 = ggml_row_size(m.position_embd->type, n_embd);
+        ggml_tensor* tbl_x = ggml_view_2d(ctx0, m.position_embd, n_embd, pos_size, nb1, 0);
+        ggml_tensor* tbl_y = ggml_view_2d(ctx0, m.position_embd, n_embd, pos_size, nb1, pos_size * nb1);
+        inp = ggml_add(ctx0, inp, ggml_get_rows(ctx0, tbl_x, pos_w));
+        return ggml_add(ctx0, inp, ggml_get_rows(ctx0, tbl_y, pos_h));
+    }
+
+    // models/gemma4v.cpp: the patches in [-1, 1], their positions from two tables, blocks of RMS norms (the heads'
+    // and both outputs' too) with an attention unscaled and a gated FFN of GELU (tanh); the rows averaged over 3x3
+    // patches, scaled, standardized, normed and projected to the text model's width
+    ggml_cgraph* build_gemma4v() {
+        build_inp_raw();
+        ggml_tensor* inp = ggml_scale_bias(ctx0, inp_raw, kGemma4PixelScale, kGemma4PixelBias);
+        inp = ggml_conv_2d(ctx0, m.patch_embd_0, inp, patch_size, patch_size, 0, 0, 1, 1);
+        inp = ggml_reshape_3d(ctx0, inp, n_patches, n_embd, n_batch);
+        inp = ggml_cont(ctx0, ggml_transpose(ctx0, inp));
+        ggml_tensor* inpL = add_gemma4_positions(inp);
+        tap(inpL, "embed");
+        for (int il = 0; il < n_layer; il++) {
+            const Layer& layer = m.layers[(size_t) il];
+            ggml_tensor* cur = build_norm(inpL, layer.ln_1_w, nullptr, true, eps);
+            if (il == 0) tap(cur, "ln0");
+            tap_attn = il == 0;
+            ggml_tensor* Qcur = mm(layer.q_w, cur);
+            ggml_tensor* Kcur = mm(layer.k_w, cur);
+            ggml_tensor* Vcur = mm(layer.v_w, cur);
+            Qcur = ggml_reshape_4d(ctx0, Qcur, d_head, n_head, n_patches, 1);
+            Kcur = ggml_reshape_4d(ctx0, Kcur, d_head, n_head_kv, n_patches, 1);
+            Vcur = ggml_reshape_4d(ctx0, Vcur, d_head, n_head_kv, n_patches, 1);
+            Qcur = build_norm(Qcur, layer.q_norm, nullptr, true, eps);
+            Kcur = build_norm(Kcur, layer.k_norm, nullptr, true, eps);
+            Qcur = build_rope_2d(Qcur, GGML_ROPE_TYPE_NEOX, pos_w, pos_h);
+            Kcur = build_rope_2d(Kcur, GGML_ROPE_TYPE_NEOX, pos_w, pos_h);
+            Vcur = ggml_rms_norm(ctx0, Vcur, eps);
+            cur = build_attn(layer.o_w, nullptr, Qcur, Kcur, Vcur);
+            if (il == 0) tap(cur, "attn0");
+            cur = build_norm(cur, layer.attn_post_norm, nullptr, true, eps);
+            cur = ggml_add(ctx0, cur, inpL);
+            inpL = cur;
+            cur = build_norm(cur, layer.ln_2_w, nullptr, true, eps);
+            ggml_tensor* up = mm(layer.ff_up_w, cur);
+            cur = mm(layer.ff_gate_w, cur);
+            cur = ggml_geglu_split(ctx0, cur, up);
+            cur = mm(layer.ff_down_w, cur);
+            cur = build_norm(cur, layer.ff_post_norm, nullptr, true, eps);
+            inpL = ggml_add(ctx0, inpL, cur);
+            if (tap_layer(il)) tap(inpL, "layer" + std::to_string(il));
+        }
+        // the pooler: [n_embd, patches] -> [x, y, n_embd], averaged over k x k, back to [n_embd, tokens]
+        const int k = m.n_merge, out_x = n_patches_x / k, out_y = n_patches_y / k;
+        ggml_tensor* cur = ggml_cont_4d(ctx0, ggml_transpose(ctx0, inpL), n_patches_x, n_patches_y, n_embd, n_batch);
+        cur = ggml_pool_2d(ctx0, cur, GGML_OP_POOL_AVG, k, k, k, k, 0, 0);
+        cur = ggml_reshape_3d(ctx0, cur, out_x * out_y, n_embd, n_batch);
+        cur = ggml_cont(ctx0, ggml_transpose(ctx0, cur));
+        cur = ggml_scale(ctx0, cur, sqrtf((float) n_embd));
+        if (m.std_bias && m.std_scale) {   // (E2B's and E4B's towers have none)
+            cur = ggml_sub(ctx0, cur, m.std_bias);
+            cur = ggml_mul(ctx0, cur, m.std_scale);
+        }
+        cur = ggml_rms_norm(ctx0, cur, eps);
+        cur = mm(m.input_proj, cur);
+        ggml_build_forward_expand(gf, cur);
+        return gf;
+    }
+
+    // models/gemma4uv.cpp: no tower - each patch's pixels LayerNormed, projected, normed, its positions added and
+    // normed (PyTorch's LayerNorm eps), then the RMS norm and the projection to the text model's width
+    ggml_cgraph* build_gemma4uv() {
+        build_inp_raw();
+        ggml_tensor* kernel = ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, patch_size, patch_size, inp_raw->ne[2]);
+        ggml_tensor* inp = ggml_im2col(ctx0, kernel, inp_raw, patch_size, patch_size, 0, 0, 1, 1, true, inp_raw->type);
+        inp = ggml_reshape_2d(ctx0, inp, inp->ne[0], inp->ne[1] * inp->ne[2] * inp->ne[3]);
+        inp = build_norm(inp, m.patch_norm[0][0], m.patch_norm[0][1], false, kGemma4PatchNormEps);
+        inp = ggml_mul_mat(ctx0, m.patch_embd_0, inp);
+        inp = ggml_add(ctx0, inp, m.patch_bias);
+        inp = build_norm(inp, m.patch_norm[1][0], m.patch_norm[1][1], false, kGemma4PatchNormEps);
+        inp = add_gemma4_positions(inp);
+        inp = build_norm(inp, m.patch_norm[2][0], m.patch_norm[2][1], false, kGemma4PatchNormEps);
+        ggml_tensor* cur = ggml_rms_norm(ctx0, inp, eps);
+        cur = ggml_mul_mat(ctx0, m.input_proj, cur);
+        ggml_build_forward_expand(gf, cur);
+        return gf;
+    }
+
+    // models/pixtral.cpp with Mistral Small 3.1's patch merger: no position table, rotary positions in two dimensions
+    // with interleaved frequencies (a head's first half by the patch's row, its second by its column), RMS norms and
+    // gated SiLU FFNs; the rows normed, each 2x2 group's four (channel by channel, ggml_im2col's order) through the
+    // merger's matrix, two matrices with GELU (tanh) between them, then the row break's embedding after each row of
+    // merged patches but the last
+    ggml_cgraph* build_pixtral() {
+        pos_h = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_patches);
+        ggml_set_name(pos_h, "pos_h");
+        ggml_set_input(pos_h);
+        pos_w = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_patches);
+        ggml_set_name(pos_w, "pos_w");
+        ggml_set_input(pos_w);
+        const float odd = std::pow(m.rope_theta, -2.0f / (float) d_head);
+
+        ggml_tensor* inpL = build_inp();
+        tap(inpL, "embed");
+        inpL = build_norm(inpL, m.pre_ln_w, nullptr, true, eps);
+        for (int il = 0; il < n_layer; il++) {
+            const Layer& layer = m.layers[(size_t) il];
+            ggml_tensor* cur = build_norm(inpL, layer.ln_1_w, nullptr, true, eps);
+            if (il == 0) tap(cur, "ln0");
+            tap_attn = il == 0;
+            ggml_tensor* Qcur = ggml_reshape_4d(ctx0, mm(layer.q_w, cur), d_head, n_head, n_patches, 1);
+            ggml_tensor* Kcur = ggml_reshape_4d(ctx0, mm(layer.k_w, cur), d_head, n_head_kv, n_patches, 1);
+            ggml_tensor* Vcur = ggml_reshape_4d(ctx0, mm(layer.v_w, cur), d_head, n_head_kv, n_patches, 1);
+            Qcur = build_rope_2d(Qcur, 0, pos_h, pos_w, odd);
+            Kcur = build_rope_2d(Kcur, 0, pos_h, pos_w, odd);
+            cur = build_attn(layer.o_w, nullptr, Qcur, Kcur, Vcur);
+            if (il == 0) tap(cur, "attn0");
+            inpL = ggml_add(ctx0, cur, inpL);
+            cur = build_norm(inpL, layer.ln_2_w, nullptr, true, eps);
+            ggml_tensor* up = mm(layer.ff_up_w, cur);
+            cur = ggml_swiglu_split(ctx0, mm(layer.ff_gate_w, cur), up);
+            inpL = ggml_add(ctx0, inpL, mm(layer.ff_down_w, cur));
+            if (tap_layer(il)) tap(inpL, "layer" + std::to_string(il));
+        }
+
+        const int k = m.n_merge;
+        ggml_tensor* cur = ggml_mul(ctx0, ggml_rms_norm(ctx0, inpL, eps), m.mm_input_norm_w);
+        cur = ggml_reshape_3d(ctx0, cur, n_embd, n_patches_x, n_patches_y);
+        cur = ggml_cont(ctx0, ggml_permute(ctx0, cur, 2, 0, 1, 3));   // [x, y, n_embd]
+        ggml_tensor* kernel = ggml_view_3d(ctx0, cur, k, k, cur->ne[2], 0, 0, 0);
+        cur = ggml_im2col(ctx0, kernel, cur, k, k, 0, 0, 1, 1, true, GGML_TYPE_F32);
+        cur = ggml_reshape_2d(ctx0, cur, cur->ne[0], cur->ne[1] * cur->ne[2]);
+        cur = mm(m.mm_patch_merger_w, cur);
+        tap(cur, "merged");
+        cur = mm(m.mm_1_w, ggml_gelu(ctx0, mm(m.mm_0_w, cur)));
+
+        const int p_x = n_patches_x / k, p_y = n_patches_y / k;
+        const int64_t width = cur->ne[0];
+        ggml_tensor* grid = ggml_reshape_3d(ctx0, cur, width, p_x, p_y);
+        ggml_tensor* breaks = ggml_repeat_4d(ctx0, m.img_break, width, 1, p_y, 1);
+        grid = ggml_concat(ctx0, grid, breaks, 1);
+        cur = ggml_view_2d(ctx0, grid, width, (int64_t) p_x * p_y + p_y - 1, ggml_row_size(grid->type, width), 0);
+        ggml_build_forward_expand(gf, cur);
+        return gf;
+    }
+
     ggml_cgraph* build() {
-        return m.kind == Kind::qwen3vl ? build_qwen3vl() : m.kind == Kind::hy4 ? build_hy4() : build_inkling2v();
+        switch (m.kind) {
+            case Kind::qwen3vl: return build_qwen3vl();
+            case Kind::hy4: return build_hy4();
+            case Kind::inkling2v: return build_inkling2v();
+            case Kind::gemma4v: return build_gemma4v();
+            case Kind::gemma4uv: return build_gemma4uv();
+            case Kind::pixtral: return build_pixtral();
+        }
+        return nullptr;
     }
 };
 
@@ -535,6 +722,7 @@ public:
 
         proj_.open(p);
         static_cast<ProjectorParams&>(m_) = proj_;
+        m_.clips = proj_.clips();
         load();
         // ggml's fast flash attention kernel takes heads that are whole vectors: 8 floats with AVX2, which this
         // tower's 72 are, 16 with AVX-512, where 72 go to a kernel several times slower.  A build with AVX-512 pads
@@ -610,10 +798,11 @@ private:
         m_.pre_ln_b = get("v.pre_ln.bias", false);
         m_.post_ln_w = get("v.post_ln.weight", false);
         m_.post_ln_b = get("v.post_ln.bias", false);
-        m_.patch_bias = get("v.patch_embd.bias", m_.kind == Kind::qwen3vl);
+        const bool gemma4 = m_.gemma4();
+        m_.patch_bias = get("v.patch_embd.bias", m_.kind == Kind::qwen3vl || m_.kind == Kind::gemma4uv);
         m_.patch_embd_0 = get("v.patch_embd.weight");
         m_.patch_embd_1 = get("v.patch_embd.weight.1", m_.kind == Kind::qwen3vl);
-        m_.position_embd = get("v.position_embd.weight");
+        m_.position_embd = get("v.position_embd.weight", !m_.pixtral());   // (Pixtral's positions are rotary alone)
         m_.layers.resize((size_t) m_.n_layer);
         for (int il = 0; il < m_.n_layer; ++il) {
             Layer& l = m_.layers[(size_t) il];
@@ -640,8 +829,29 @@ private:
             l.ff_down_b = get(blk(il, "ffn_down.bias"), false);
             l.ls_1_w = get(blk(il, "ls1.weight"), m_.kind == Kind::inkling2v);
             l.ls_2_w = get(blk(il, "ls2.weight"), m_.kind == Kind::inkling2v);
+            l.q_norm = get(blk(il, "attn_q_norm.weight"), gemma4);
+            l.k_norm = get(blk(il, "attn_k_norm.weight"), gemma4);
+            l.attn_post_norm = get(blk(il, "attn_post_norm.weight"), gemma4);
+            l.ff_post_norm = get(blk(il, "ffn_post_norm.weight"), gemma4);
+            l.ff_gate_w = get(blk(il, "ffn_gate.weight"), m_.gated_ffn());
         }
-        if (m_.kind == Kind::inkling2v) {   // its projector: two matrices, no biases
+        if (gemma4) {   // its projection to the text width; gemma4v's standardization, gemma4uv's three norms
+            m_.input_proj = get("mm.input_projection.weight");
+            m_.std_bias = get("v.std_bias", false);
+            m_.std_scale = get("v.std_scale", false);
+            for (int i = 0; i < 3 && m_.kind == Kind::gemma4uv; ++i) {
+                const std::string n = "v.patch_norm." + std::to_string(i + 1);
+                m_.patch_norm[i][0] = get(n + ".weight");
+                m_.patch_norm[i][1] = get(n + ".bias");
+            }
+        } else if (m_.pixtral()) {   // its patch merger, two matrices, the row break
+            if (m_.pre_ln_w == nullptr) throw std::runtime_error("its tower has no pre_ln");
+            m_.mm_input_norm_w = get("mm.input_norm.weight");
+            m_.mm_patch_merger_w = get("mm.patch_merger.weight");
+            m_.mm_0_w = get("mm.1.weight");
+            m_.mm_1_w = get("mm.2.weight");
+            m_.img_break = get("v.token_embd.img_break");
+        } else if (m_.kind == Kind::inkling2v) {   // its projector: two matrices, no biases
             m_.mm_0_w = get("mm.1.weight");
             m_.mm_1_w = get("mm.2.weight");
             m_.class_embd = get("v.class_embd");
@@ -663,9 +873,10 @@ private:
                 throw std::runtime_error("its position table is not a square grid of the tower's width");
         }
         // the rows' width is the projection's
-        const int64_t width = m_.kind == Kind::qwen3vl     ? m_.mm_1_b->ne[0]
-                              : m_.kind == Kind::inkling2v ? m_.mm_1_w->ne[1]
-                                                           : m_.mm_1_w->ne[3];
+        const int64_t width = m_.kind == Kind::qwen3vl                     ? m_.mm_1_b->ne[0]
+                              : m_.kind == Kind::inkling2v || m_.pixtral() ? m_.mm_1_w->ne[1]
+                              : gemma4                                     ? m_.input_proj->ne[1]
+                                                                           : m_.mm_1_w->ne[3];
         if (width != m_.projection_dim) throw std::runtime_error("its adapter's output is not its projection_dim wide");
 
         buf_.reset(
@@ -723,12 +934,14 @@ private:
         if (m_.kind == Kind::qwen3vl) {
             const std::vector<int32_t> positions = qwen_positions(pw, ph, m_.n_merge);
             ggml_backend_tensor_set(g->positions, positions.data(), 0, ggml_nbytes(g->positions));
-        } else if (m_.kind == Kind::inkling2v) {
-            std::vector<int32_t> px{0}, py{0};   // the class token at 0, the patches from 1
+        } else if (m_.gemma4() || m_.kind == Kind::inkling2v || m_.pixtral()) {
+            // a patch's column and row; Inkling 2's class token at 0, its patches from 1
+            const int first = m_.kind == Kind::inkling2v ? 1 : 0;
+            std::vector<int32_t> px(first, 0), py(first, 0);
             for (int y = 0; y < ph; ++y)
                 for (int x = 0; x < pw; ++x) {
-                    px.push_back(x + 1);
-                    py.push_back(y + 1);
+                    px.push_back(x + first);
+                    py.push_back(y + first);
                 }
             ggml_backend_tensor_set(g->pos_w, px.data(), 0, ggml_nbytes(g->pos_w));
             ggml_backend_tensor_set(g->pos_h, py.data(), 0, ggml_nbytes(g->pos_h));
@@ -755,7 +968,10 @@ private:
         ggml_tensor* rows = ggml_graph_node(gf, -1);
         const int n = (int) rows->ne[1];
         const int merged_x = pw / m_.n_merge, merged_y = ph / m_.n_merge;
-        const int expected = m_.kind == Kind::hy4 ? (merged_x + 1) * merged_y : merged_x * merged_y;
+        // (Hy4's newline row after each row of cells; Pixtral's row break after each but the last)
+        const int expected = m_.kind == Kind::hy4 ? (merged_x + 1) * merged_y
+                             : m_.pixtral()       ? merged_x * merged_y + merged_y - 1
+                                                  : merged_x * merged_y;
         if (rows->ne[0] != m_.projection_dim || n != expected ||
             ggml_nelements(rows) != (int64_t) n * m_.projection_dim)
             throw std::runtime_error("the encoder gave " + std::to_string(n) + " rows of " +

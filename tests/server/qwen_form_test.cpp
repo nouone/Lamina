@@ -117,7 +117,7 @@ int main() {
     const auto nemo = lamina::ChatForm::of_template("[INST]x[/INST][THINK]y[/THINK]");
     CHECK(nemo.thinks_after("[/INST]") == true);
     CHECK(nemo.to_model("\n</think>\n\n", false) == "[/THINK]");
-    lamina::ChatForm::Pieces pieces(nemo), direct(nemo);
+    lamina::ChatForm::Pieces pieces(nemo, "[/INST]", true), direct(nemo, "[/INST]", true);
     std::string reply;
     for (const char* token : {"[THINK]", "steps", "[/THINK]", "answer"}) reply += pieces.piece(token);
     CHECK(parses(reply, nemo.compact_think(), true, {"steps", "answer", {}}));
@@ -127,7 +127,7 @@ int main() {
     const char* native = R"({% for t in tools or [] %}[AVAILABLE_TOOLS]{{ t.function | tojson }}{% endfor %}
 [INST]x[/INST][THINK]y[/THINK][TOOL_CALLS][ARGS])";
     const auto nf = lamina::ChatForm::of_template(native);
-    CHECK(nf.nemo_tools());
+    CHECK(nf.mistral());
     CHECK(nf.thinks_after("[/TOOL_RESULTS]") == true);
     CHECK(nf.to_model("<tool_call>\n<function=", false) == "[TOOL_CALLS]");
     CHECK(nf.to_model("\n</think>\n\n<tool_call>\n<function=Bash>\n", false) == "[/THINK][TOOL_CALLS]Bash[ARGS]");
@@ -136,7 +136,7 @@ int main() {
     CHECK(rendered.find("Bash") != std::string::npos && rendered.find("command") != std::string::npos);
     auto native_parse = [&](const std::vector<std::string>& tokens, const json& tools, std::string_view reason) {
         auto parser = lamina::make_output_parser(nf, true, tools, true, false);
-        lamina::ChatForm::Pieces detok(nf);
+        lamina::ChatForm::Pieces detok(nf, "[/INST]", true, true);
         Got g;
         auto accept = [&](const std::vector<Event>& events) {
             for (const auto& e : events) {

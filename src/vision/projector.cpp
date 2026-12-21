@@ -7,8 +7,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
+#include <utility>
 
 namespace lamina::vision {
 namespace {
@@ -73,6 +76,108 @@ struct Keys {
     }
 };
 
+/// The type (kProjectorTypes'), the tower's shape and the merge from the header (throws for a type or a shape the
+/// encoders do not read)
+void read_shape(ProjectorParams& pp, const Keys& k) {
+    if (!k.boolean("clip.has_vision_encoder")) throw std::runtime_error("the file has no vision encoder");
+    std::string name;
+    for (const char* key : kProjectorTypeKeys)
+        if (name.empty()) name = k.str(key);
+    const ProjectorType* type = projector_type_named(name);
+    if (type == nullptr)
+        throw std::runtime_error("its projector type is " + (name.empty() ? std::string("not named") : name) +
+                                 ": this encoder reads " + projector_types_text());
+    pp.kind = type->kind;
+    pp.n_embd = k.integer("clip.vision.embedding_length", true);
+    pp.n_head = k.integer("clip.vision.attention.head_count", true);
+    pp.n_embd_head = k.integer("clip.vision.attention.head_dim", false);
+    pp.n_head_kv = k.integer("clip.vision.attention.head_count_kv", false, pp.n_head);
+    pp.n_layer = k.integer("clip.vision.block_count", true);
+    pp.projection_dim = k.integer("clip.vision.projection_dim", true);
+    pp.eps = k.f32("clip.vision.attention.layer_norm_epsilon");
+    pp.patch_size = k.integer("clip.vision.patch_size", true);
+    k.rgb("clip.vision.image_mean", pp.mean);
+    k.rgb("clip.vision.image_std", pp.std);
+    if (type->silu ? !k.boolean("clip.use_silu") : !type->gelu && !k.boolean("clip.use_gelu"))
+        throw std::runtime_error(std::string("its feed-forward activation is not ") + (type->silu ? "SiLU" : "GELU"));
+    // (Gemma 4's encoder-free projector has no blocks, and no heads: Google's file a head count of 0, unsloth's 1)
+    const bool blocks = pp.kind != ProjectorKind::gemma4uv;
+    if (pp.n_embd <= 0 || pp.patch_size <= 0 ||
+        (blocks ? pp.n_layer < 1 || pp.n_head <= 0 || pp.n_embd % pp.n_head != 0 || pp.n_head_kv != pp.n_head
+                : pp.n_layer != 0))
+        throw std::runtime_error("its tower's sizes are not ones this encoder reads");
+    if (pp.gemma4()) {
+        // mtmd's for both types: the blocks' output averaged over 3x3 patches (gemma4v), or patches of 3x3 times
+        // the file's size (gemma4uv) - a token of 48x48 pixels either way; 2-D rotary positions of base 100
+        const int pool = k.integer("clip.vision.projector.scale_factor", false, 3);
+        pp.n_merge = pp.kind == ProjectorKind::gemma4v ? pool : 1;
+        if (pp.kind == ProjectorKind::gemma4uv) pp.patch_size *= pool;
+        pp.rope_theta = 100.0f;
+    } else {
+        // (Pixtral's: mtmd's without the key 1, the first Pixtral's, which has no patch merger: check_tower)
+        pp.n_merge = k.integer("clip.vision.spatial_merge_size", false, pp.pixtral() ? 1 : 2);
+        if (pp.n_merge != 2) throw std::runtime_error("its spatial merge is not 2x2");
+    }
+}
+
+/// How the type's pictures are sized: its tokens a picture (the caller's limits, else the type's), the filter, the
+/// rounding and the padding its processor has
+void size_pictures(ProjectorParams& pp, const Keys& k, const EncoderParams& e) {
+    const ProjectorType& type = projector_type(pp.kind);
+    const int patch_area = pp.patch_size * pp.patch_size * pp.n_merge * pp.n_merge;
+    SizeRule& size = pp.size;
+    size.align = pp.patch_size * pp.n_merge;
+    size.min_pixels = (e.min_tokens > 0 ? e.min_tokens : type.min_tokens) * patch_area;
+    size.max_pixels = (e.max_tokens > 0 ? e.max_tokens : type.max_tokens) * patch_area;
+    pp.filter = Filter::bicubic;
+    pp.letterbox = false;
+    switch (pp.kind) {
+        case ProjectorKind::gemma4v:
+        case ProjectorKind::gemma4uv:
+            // each side to whole tokens with a half rounded up, resized straight to that size: transformers' Gemma 4
+            // processor, as mtmd has it
+            size.min_pixels = std::min(size.max_pixels, size.min_pixels);
+            size.half_even = false;
+            break;
+        case ProjectorKind::qwen3vl: {
+            // resized straight to its size, a side of a whole number of merged patches and a half going to the even
+            // one: what transformers' Qwen2VLImageProcessor does (smart_resize rounds with Python's round(), then
+            // resizes), and so what the model saw in training.  mtmd at the pinned commit instead rounds a half up
+            // and scales the picture to fit inside the size, the rest black (llama.cpp took the processor's way on
+            // 2026-10-19, its #30736): a 16:9 screenshot at 1,024 tokens then has 6 px of black above and below.
+            // LAMINA_VISION_LETTERBOX=1 keeps that, for comparisons with such a build.
+            const char* lb = std::getenv("LAMINA_VISION_LETTERBOX");
+            pp.letterbox = lb != nullptr && std::atoi(lb) != 0;
+            size.half_even = !pp.letterbox;
+            break;
+        }
+        case ProjectorKind::inkling2v:
+            // a picture keeps its size and is padded to whole merged patches; one whose padded area passes the
+            // limit is first resized to fit it
+            size.min_pixels = 0;
+            pp.pad_to_align = true;
+            break;
+        case ProjectorKind::hy4:
+            // the file's own pixel limits over the type's (the caller's too, as the pull request has it); Lanczos
+            size.min_pixels = k.integer("clip.vision.image_min_pixels", false, size.min_pixels);
+            size.max_pixels = k.integer("clip.vision.image_max_pixels", false, size.max_pixels);
+            pp.filter = Filter::lanczos;
+            break;
+        case ProjectorKind::pixtral: {
+            // up to the file's longest edge, by OpenCV's cubic filter (mtmd's for a file that names it; one that
+            // names none is the first Pixtral's, without a longest edge); the caller's token limits, else as many
+            // merged patches as the edge holds a side
+            pp.longest_edge = k.integer("clip.vision.preproc_image_size", false, 0);
+            if (pp.longest_edge <= 0 || k.str("clip.vision.image_resize_algo") != "bicubic_opencv")
+                throw std::runtime_error("its pictures are not sized to a longest edge by OpenCV's cubic filter "
+                                         "(clip.vision.preproc_image_size, image_resize_algo bicubic_opencv)");
+            const int side = (pp.longest_edge + size.align - 1) / size.align;
+            size.max_pixels = (e.max_tokens > 0 ? e.max_tokens : side * side) * patch_area;
+            break;
+        }
+    }
+}
+
 }   // namespace
 
 Projector::~Projector() {
@@ -87,68 +192,8 @@ void Projector::open(const EncoderParams& p) {
     gguf_ = gguf_init_from_file(path_.c_str(), gp);
     if (gguf_ == nullptr) throw std::runtime_error("not a GGUF file that can be read");
     const Keys k{gguf_};
-
-    // the tower's shape and the picture's sizing
-    if (!k.boolean("clip.has_vision_encoder")) throw std::runtime_error("the file has no vision encoder");
-    std::string type = k.str("clip.projector_type");
-    if (type.empty()) type = k.str("clip.vision.projector_type");
-    if (type == "qwen3vl_merger") kind = ProjectorKind::qwen3vl;
-    else if (type == "hy_v4_flash") kind = ProjectorKind::hy4;
-    else if (type == "inkling2v") kind = ProjectorKind::inkling2v;
-    else
-        throw std::runtime_error("its projector type is " + (type.empty() ? std::string("not named") : type) +
-                                 ": this encoder reads qwen3vl_merger, hy_v4_flash and inkling2v");
-    n_embd = k.integer("clip.vision.embedding_length", true);
-    n_head = k.integer("clip.vision.attention.head_count", true);
-    n_embd_head = k.integer("clip.vision.attention.head_dim", false);
-    n_head_kv = k.integer("clip.vision.attention.head_count_kv", false, n_head);
-    n_layer = k.integer("clip.vision.block_count", true);
-    projection_dim = k.integer("clip.vision.projection_dim", true);
-    eps = k.f32("clip.vision.attention.layer_norm_epsilon");
-    patch_size = k.integer("clip.vision.patch_size", true);
-    k.rgb("clip.vision.image_mean", mean);
-    k.rgb("clip.vision.image_std", std);
-    // (Inkling 2's blocks are GELU by the type: its file has no such key)
-    if (kind != ProjectorKind::inkling2v && !k.boolean("clip.use_gelu"))
-        throw std::runtime_error("its feed-forward activation is not GELU");
-    if (n_embd <= 0 || n_head <= 0 || n_layer <= 0 || patch_size <= 0 || n_embd % n_head != 0 || n_head_kv != n_head)
-        throw std::runtime_error("its tower's sizes are not ones this encoder reads");
-    n_merge = k.integer("clip.vision.spatial_merge_size", false, 2);
-    if (n_merge != 2) throw std::runtime_error("its spatial merge is not 2x2");
-    const int patch_area = patch_size * patch_size * n_merge * n_merge;
-    size.align = patch_size * n_merge;
-    if (kind == ProjectorKind::qwen3vl) {
-        // 8 to 4,096 tokens a picture unless the caller says otherwise.  The picture is resized straight to its
-        // size (bicubic), a side of a whole number of merged patches and a half going to the even one: what
-        // transformers' Qwen2VLImageProcessor does (smart_resize rounds with Python's round(), then resizes),
-        // and so what the model saw in training.  mtmd at the pinned commit instead rounds a half up and scales
-        // the picture to fit inside the size, the rest black (llama.cpp took the processor's way on 2026-10-19,
-        // its #30736): a 16:9 screenshot at 1,024 tokens then has 6 px of black above and below.
-        // LAMINA_VISION_LETTERBOX=1 keeps that, for comparisons with such a build.
-        size.min_pixels = (p.min_tokens > 0 ? p.min_tokens : 8) * patch_area;
-        size.max_pixels = (p.max_tokens > 0 ? p.max_tokens : 4096) * patch_area;
-        filter = Filter::bicubic;
-        const char* lb = std::getenv("LAMINA_VISION_LETTERBOX");
-        letterbox = lb != nullptr && std::atoi(lb) != 0;
-        size.half_even = !letterbox;
-    } else if (kind == ProjectorKind::inkling2v) {
-        // up to 4,096 tokens a picture (mtmd's limit for the type; the caller's): a picture keeps its size and is
-        // padded to whole merged patches; one whose padded area passes the limit is first resized to fit it (bicubic)
-        size.min_pixels = 0;
-        size.max_pixels = (p.max_tokens > 0 ? p.max_tokens : 4096) * patch_area;
-        filter = Filter::bicubic;
-        letterbox = false;
-        pad_to_align = true;
-    } else {
-        // the reference processor's 4 to 4,096 tokens, then the file's own pixel limits over them (the caller's
-        // too, as the pull request has it); resized straight to its size, Lanczos
-        size.min_pixels = (p.min_tokens > 0 ? p.min_tokens : 4) * patch_area;
-        size.max_pixels = (p.max_tokens > 0 ? p.max_tokens : 4096) * patch_area;
-        size.min_pixels = k.integer("clip.vision.image_min_pixels", false, size.min_pixels);
-        size.max_pixels = k.integer("clip.vision.image_max_pixels", false, size.max_pixels);
-        filter = Filter::lanczos;
-        letterbox = false;
-    }
+    read_shape(*this, k);
+    size_pictures(*this, k, p);
 
     // where each tensor lies
     const uint64_t data = gguf_get_data_offset(gguf_);
@@ -166,9 +211,52 @@ void Projector::open(const EncoderParams& p) {
     }
     file_ = ggml_fopen(path_.c_str(), "rb");
     if (file_ == nullptr) throw std::runtime_error("the file cannot be opened");
+    read_clips();
+    check_tower();
+}
+
+void Projector::read_clips() {
+    // mtmd's gemma4v products clamp their inputs and outputs where the file has the limits (clipped linears: E2B's
+    // and E4B's towers), each a scalar beside its matrix; another type's tower has none mtmd would read
+    constexpr std::pair<const char*, float Clip::*> kLimits[] = {{".input_min", &Clip::in_lo},
+                                                                 {".input_max", &Clip::in_hi},
+                                                                 {".output_min", &Clip::out_lo},
+                                                                 {".output_max", &Clip::out_hi}};
+    for (const auto& [name, info] : tensors_)
+        for (const auto& [suffix, limit] : kLimits) {
+            if (!name.ends_with(suffix) || name.starts_with("a.")) continue;   // (the audio tower's: not read)
+            if (kind != ProjectorKind::gemma4v)
+                throw std::runtime_error("its tower has clipped linears (" + name +
+                                         "), which this encoder does not read");
+            const std::string weight = name.substr(0, name.size() - std::strlen(suffix)) + ".weight";
+            if (find(weight) == nullptr) throw std::runtime_error(name + " limits no matrix of the projector");
+            const std::vector<float> v = floats(name);
+            if (v.size() != 1) throw std::runtime_error(name + " is not one value");
+            clips_[weight].*limit = v[0];
+        }
+}
+
+void Projector::check_tower() const {
+    if (gemma4()) {   // the column's position table, then the row's, each n_side rows of the tower's width
+        const TensorInfo* pos = find("v.position_embd.weight");
+        if (pos == nullptr || pos->type != GGML_TYPE_F32 || pos->ne[0] != n_embd || pos->ne[1] < 1 || pos->ne[2] != 2)
+            throw std::runtime_error("its position tables are not two F32 tables of the tower's width");
+    }
+    if (kind == ProjectorKind::gemma4v) {   // (the standardization both or neither: E2B's and E4B's have none)
+        if (find("mm.input_projection.weight") == nullptr)
+            throw std::runtime_error("the projector has no tensor mm.input_projection.weight");
+        if ((find("v.std_bias") == nullptr) != (find("v.std_scale") == nullptr))
+            throw std::runtime_error("the projector has one of v.std_bias and v.std_scale without the other");
+    }
+
+    if (pixtral())   // its patch merger, the adapter's two matrices and the row break's embedding
+        for (const char* t :
+             {"mm.input_norm.weight", "mm.patch_merger.weight", "mm.1.weight", "mm.2.weight", "v.token_embd.img_break"})
+            if (find(t) == nullptr) throw std::runtime_error(std::string("the projector has no tensor ") + t);
 
     // what mtmd's tower builder would also apply, and these projectors do not have (Inkling 2's has a class token
-    // and scales each block's two outputs)
+    // and scales each block's two outputs; Gemma 4's norms its heads and its two outputs, and gates its FFN;
+    // Pixtral's gates its FFN)
     const bool inkling = kind == ProjectorKind::inkling2v;
     if ((find("v.class_embd") != nullptr) != inkling)
         throw std::runtime_error(inkling ? "its tower has no class embedding"
@@ -180,9 +268,12 @@ void Projector::open(const EncoderParams& p) {
                 throw std::runtime_error("its tower has " + std::string(inkling ? "no " : "") + blk + scale +
                                          (inkling ? "" : ", which this encoder does not read"));
         for (const char* other : {"attn_q_norm.weight", "attn_k_norm.weight", "ffn_gate.weight",
-                                  "attn_post_norm.weight", "ffn_post_norm.weight"})
-            if (find(blk + other) != nullptr)
-                throw std::runtime_error("its tower has " + blk + other + ", which this encoder does not read");
+                                  "attn_post_norm.weight", "ffn_post_norm.weight"}) {
+            const bool has = std::string_view(other) == "ffn_gate.weight" ? gated_ffn() : gemma4();
+            if ((find(blk + other) != nullptr) != has)
+                throw std::runtime_error("its tower has " + std::string(has ? "no " : "") + blk + other +
+                                         (has ? "" : ", which this encoder does not read"));
+        }
         if (find("v.deepstack." + std::to_string(il) + ".fc1.weight") != nullptr)
             throw std::runtime_error("its tower has deepstack layers, which the engine's models do not take");
     }
@@ -191,6 +282,11 @@ void Projector::open(const EncoderParams& p) {
 const TensorInfo* Projector::find(const std::string& name) const {
     const auto it = tensors_.find(name);
     return it == tensors_.end() ? nullptr : &it->second;
+}
+
+const Clip* Projector::clip(const std::string& weight) const {
+    const auto it = clips_.find(weight);
+    return it == clips_.end() ? nullptr : &it->second;
 }
 
 void Projector::read(const std::string& name, const TensorInfo& info, void* dst) {
@@ -304,6 +400,12 @@ std::vector<float> hy4_position_table(const std::vector<float>& src, int64_t n_e
 
 std::vector<float> projector_planes(const Rgb& picture, const ProjectorParams& p, int& tw, int& th) {
     if (p.pad_to_align) return planes_padded(picture, p.size, p.filter, p.mean, p.std, tw, th);
+    if (p.pixtral()) {
+        longest_edge_size(picture.w, picture.h, p.longest_edge, p.size, tw, th);
+        if (tw <= 0 || th <= 0)
+            throw std::runtime_error("the picture's size cannot be brought to the projector's grid");
+        return planes_cubic(picture, tw, th, p.mean, p.std);
+    }
     target_size(picture.w, picture.h, p.size, tw, th);
     if (tw <= 0 || th <= 0 || tw % p.size.align != 0 || th % p.size.align != 0)
         throw std::runtime_error("the picture's size cannot be brought to the projector's grid");
@@ -311,7 +413,7 @@ std::vector<float> projector_planes(const Rgb& picture, const ProjectorParams& p
 }
 
 std::vector<float> frame_planes(const ProjectorParams& p, const Rgb& first, const Rgb* second) {
-    if (p.kind == ProjectorKind::inkling2v) throw std::runtime_error("this model's projector takes no video");
+    if (!p.video()) throw std::runtime_error("this model's projector takes no video");
     const int a = p.size.align;
     if (first.w <= 0 || first.h <= 0 || first.w % a != 0 || first.h % a != 0 ||
         first.px.size() != (size_t) first.w * (size_t) first.h * 3)

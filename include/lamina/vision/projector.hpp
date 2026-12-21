@@ -4,10 +4,13 @@
 #pragma once
 
 #include "lamina/vision/encoder.hpp"
+#include "lamina/vision/projector_types.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -17,7 +20,10 @@ struct gguf_context;
 
 namespace lamina::vision {
 
-enum class ProjectorKind { qwen3vl, hy4, inkling2v };
+/// gemma4uv's patch LayerNorms' epsilon: PyTorch's default, as mtmd has it
+inline constexpr float kGemma4PatchNormEps = 1e-5f;
+/// gemma4v's pixels brought to [-1, 1] before its patch kernel, v * scale + bias (mtmd's)
+inline constexpr float kGemma4PixelScale = 2.0f, kGemma4PixelBias = -1.0f;
 
 /// What a projector's header says, and how its pictures are sized.
 struct ProjectorParams {
@@ -35,10 +41,22 @@ struct ProjectorParams {
     /// merged patches (planes_padded)
     bool pad_to_align = false;
     /// its tower's rotary positions: the base of the two dimensions' angles (mtmd's; no projector file names one)
-    static constexpr float rope_theta = 10000.0f;
+    float rope_theta = 10000.0f;
+    /// Pixtral's processor: a picture sized to this many pixels on its longest side at most (longest_edge_size),
+    /// resized by OpenCV's cubic filter (planes_cubic)
+    int longest_edge = 0;
+
+    bool gemma4() const { return kind == ProjectorKind::gemma4v || kind == ProjectorKind::gemma4uv; }
+    bool pixtral() const { return kind == ProjectorKind::pixtral; }
+    /// its blocks' FFNs are gated (Gemma 4's GELU, Pixtral's SiLU)
+    bool gated_ffn() const { return gemma4() || pixtral(); }
+    /// the encoder takes videos with it
+    bool video() const { return projector_type(kind).video; }
+    /// the attention's scale of the scores: 1/sqrt(a head's width), Gemma 4's 1 (its heads' norms scale them)
+    float kq_scale() const { return gemma4() ? 1.0f : 1.0f / std::sqrt((float) d_head()); }
 
     /// a head's values
-    int d_head() const { return n_embd_head > 0 ? n_embd_head : n_embd / n_head; }
+    int d_head() const { return n_embd_head > 0 ? n_embd_head : n_head > 0 ? n_embd / n_head : 0; }   // (0: no heads)
 };
 
 /// A picture's planes as projector `p` takes them (its size rule, filter and padding: image.hpp) and their size tw x
@@ -58,6 +76,14 @@ struct TensorInfo {
     size_t bytes = 0;
 };
 
+/// A clipped linear's limits (mtmd's Gemma4ClippableLinear, gemma4v's E2B and E4B towers): its input clamped to [in_lo,
+/// in_hi] before the product, its output to [out_lo, out_hi] after it; a limit the file does not have is the float
+/// range's
+struct Clip {
+    float in_lo = -std::numeric_limits<float>::max(), in_hi = std::numeric_limits<float>::max();
+    float out_lo = -std::numeric_limits<float>::max(), out_hi = std::numeric_limits<float>::max();
+};
+
 class Projector : public ProjectorParams {
 public:
     Projector() = default;
@@ -65,7 +91,7 @@ public:
     Projector(const Projector&) = delete;
     Projector& operator=(const Projector&) = delete;
 
-    /// The header read and checked: one of the projector types above, a tower this code computes (throws
+    /// The header read and checked: one of kProjectorTypes, a tower this code computes (throws
     /// std::runtime_error with what is wrong otherwise).  The caller's token limits go into the sizing.
     void open(const EncoderParams& params);
 
@@ -76,16 +102,26 @@ public:
     void read(const std::string& name, const TensorInfo& info, void* dst);
     /// the tensor as floats, from an F32, F16 or BF16 tensor (throws for another type, or a name that is not there)
     std::vector<float> floats(const std::string& name);
+    /// matrix `weight`'s limits where it is a clipped linear (gemma4v's), else nullptr
+    const Clip* clip(const std::string& weight) const;
+    /// every clipped linear by its matrix's name
+    const std::unordered_map<std::string, Clip>& clips() const { return clips_; }
     /// ggml's description of every tensor (no data): the context gguf_init_from_file fills
     ggml_context* meta() const { return meta_; }
     gguf_context* gguf() const { return gguf_; }
 
 private:
+    /// the clipped linears' limits (gemma4v's), refused in another type's tower
+    void read_clips();
+    /// the tensors the type's tower has and has not, as mtmd's builder reads them
+    void check_tower() const;
+
     std::string path_;
     gguf_context* gguf_ = nullptr;
     ggml_context* meta_ = nullptr;
     std::FILE* file_ = nullptr;
     std::unordered_map<std::string, TensorInfo> tensors_;
+    std::unordered_map<std::string, Clip> clips_;
 };
 
 /// Qwen's learned position table at a grid of width x height patches: bilinear between the table's cells with the

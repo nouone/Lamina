@@ -203,6 +203,9 @@ def check_links(tree: Tree, path: str) -> list[str]:
 
 
 def main() -> int:
+    # a problem's line quotes the source (a test's emoji): a console's code page without the character escapes it
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="backslashreplace")
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], epilog=__doc__.split("\n\n", 1)[1],
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--staged", action="store_true", help="the staged files as the index has them")

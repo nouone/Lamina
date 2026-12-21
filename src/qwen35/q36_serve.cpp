@@ -5,6 +5,7 @@
 #include "lamina/core/peer_link.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/platform/env.hpp"
+#include "lamina/program/gpu_cards.hpp"
 #include "q36_engine.hpp"
 
 using lamina::program::serve_print;   // the --serve protocol's replies (serve_io.hpp)
@@ -641,14 +642,9 @@ struct Serve {
     void lend(const std::string& line) {
         long long dev = -1;
         unsigned long long bytes = 0;
-        std::string why, what;
-        if (std::sscanf(line.c_str() + 5, "%lld %llu", &dev, &bytes) != 2 || bytes == 0) {
-            why = "expected LEND <device> <bytes>";
-        } else if (!in_process) {
-            why = "a loan is memory of the engine's own process";
-        } else if (enc_at != nullptr) {
-            why = "a loan is out already";
-        } else {
+        std::string what;
+        std::string why = lamina::program::lend_refusal(line, in_process, enc_at != nullptr, dev, bytes);
+        if (why.empty()) {
             Engine* S = nullptr;
             for (Engine* e = &E; e != nullptr && S == nullptr; e = e->nxt)
                 if (e->dev == (int) dev) S = e;
@@ -685,9 +681,8 @@ struct Serve {
                 E.on();
             }
         }
-        if (why.empty())
-            serve_print("LENT %llu %llu 0 0 %s\n", (unsigned long long) (uintptr_t) enc_at, bytes, what.c_str());
-        else serve_print("ERR no loan: %s\n", why.c_str());
+        if (why.empty()) lamina::program::print_lent(enc_at, bytes, 0, 0, what);
+        else lamina::program::print_no_loan(why);
     }
     void loan_line(const std::string& line) {   // LEND <device> <bytes>, or UNLEND
         if (line == proto::kUnlend) {
@@ -797,8 +792,7 @@ struct Serve {
         r.adm = line[0] == 'B';
         r.geni = proto::has_fields(line, r.adm ? proto::kBGenI : proto::kGenI);
         if (!r.adm && !r.geni && !proto::has_fields(line, proto::kGen)) {
-            serve_print(
-                "ERR expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>\n");
+            serve_print("ERR %.*s\n", (int) proto::kExpectedGen.size(), proto::kExpectedGen.data());
             return false;
         }
         char* p = const_cast<char*>(line.c_str()) + (r.adm ? (r.geni ? 6 : 5) : (r.geni ? 5 : 4));
@@ -1027,8 +1021,7 @@ struct Serve {
                                        }
                                        if (take) checkpoint(here);
                                    }
-                                   serve_print("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) r.fresh,
-                                               ms_since(t0), (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
+                                   lamina::program::print_progress(done, r.fresh, ms_since(t0));
                                    if (n_active > 0 && done < r.fresh) {
                                        poll_control();
                                        // the slots decoding go on between a read's chunks (the last chunk's
@@ -1075,8 +1068,7 @@ struct Serve {
                 cache->shed();
             }
             print_cache();
-            lamina::program::print_done(
-                {0, ids.size(), r.prompt_ms, 0.0, proto::kFinishCancel, 0, 0, r.reuse, 0, 0, (long long) got, 0});
+            lamina::program::print_read_ended(ids.size(), r.reuse, r.prompt_ms, (long long) got);
             if (r.adm) serve_print("BADM %d 0\n", r.slot);
             cache_idle();
             return false;
@@ -1106,7 +1098,7 @@ struct Serve {
         r.d0 = Clock::now();
         r.looked0 = E.looked;
         if (!r.adm) E.look_start(r.hist);
-        E.note_text(r.hist);         // (the draft head's subset or the whole vocabulary)
+        E.vocab.note_text(r.hist);   // (the draft head's subset or the whole vocabulary)
         if (!r.rq.score.empty()) {   // score=: the ids' log-probabilities from the logits the prompt left
             std::vector<float> row;
             E.host_logits(row);
@@ -1160,7 +1152,7 @@ struct Serve {
                      "%.0f ms (%.1f tok/s)%s\n",
                      r.slot, r.s, ids.size(), r.reuse, (long long) r.fresh, r.prompt_ms,
                      r.prompt_ms > 0 ? 1000.0 * (double) r.fresh / r.prompt_ms : 0.0, cont ? "" : ", done at once");
-        if (cache) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", cache->summary().c_str());
+        if (cache) cache->log_summary();
         cache_idle();
     }
 
@@ -1232,9 +1224,7 @@ struct Serve {
             ss.live.clear();
             ss.imgs.clear();
             if (cache) cache->poison(r.s);   // (nor is anything else the cache holds: forgotten at the next request)
-            std::fprintf(stderr,
-                         "lamina serve: non-finite logits: the request ends, and the next one reads its prompt from "
-                         "the start\n");
+            lamina::program::log_nonfinite();
         } else if (cache && ss.live.size() > ids.size()) {   // the tokens the state took while it decoded
             cache->set((int64_t) ids.size(), ss.live.data() + ids.size(), (int64_t) (ss.live.size() - ids.size()));
         }
@@ -1256,7 +1246,7 @@ struct Serve {
                                             "; session " + std::to_string(r.s) + ", drafts accepted " +
                                                 std::to_string(r.accepted) + " of " + std::to_string(r.offered) + ", " +
                                                 std::to_string(E.looked - r.looked0) + " windows looked up");
-        if (cache) std::fprintf(stderr, "lamina serve: prompt cache: %s\n", cache->summary().c_str());
+        if (cache) cache->log_summary();
         cache_idle();
     }
 
@@ -1322,49 +1312,33 @@ int serve(Engine& E, const CacheOpts& cache) {
 /// The engine's run, or with `check_only` its command line's parse alone (no CUDA call, nothing loaded).
 /// The engine's command line (run_engine's parse: lamina-engine's flag names where they mean the same thing)
 struct Args {
-    std::string model, tokens, force, dump_full, emb_file, kv = "fp16";
+    std::string model, kv = "fp16";
+    lamina::program::GenModeArgs gen;
     std::string follow;   // --spec-follow: generate mode's drafts judged against these ids (a file's text)
-    int ctx = kCtxDefault, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0,
-        hybrid_rows = 128;
+    int ctx = kCtxDefault, chunk = 0, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     bool ctx_auto = false;   // --max-context auto: the trained context, or the longest the GPUs hold (plan_stages)
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = 0;
     float spec_min_p = 0.f;
-    int spec_lookup = 16;                       // --spec-lookup: prompt lookup's match (0: none)
-    std::vector<int> stage_gpus, layer_split;   // the layer split: the GPUs (the first
-                                                // the main one) and their layer counts
-    std::vector<std::string> stage_reserve;     // --stage-reserve-mib: each GPU's reserve= in MiB ("-": by its use)
-    std::vector<LoraSpec> lora_specs;           // --lora / --lora-scaled, in their order
-    bool lora_no_apply = false;                 // --lora-init-without-apply: every adapter at scale 0 to start
+    int spec_lookup = 16;                                 // --spec-lookup: prompt lookup's match (0: none)
+    std::vector<int> stage_gpus, layer_split;             // the layer split: the GPUs (the first
+                                                          // the main one) and their layer counts
+    std::vector<std::optional<uint64_t>> stage_reserve;   // --stage-reserve-mib: each GPU's reserve= (none: by its use)
+    std::vector<LoraSpec> lora_specs;                     // --lora / --lora-scaled, in their order
+    bool lora_no_apply = false;   // --lora-init-without-apply: every adapter at scale 0 to start
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     CacheOpts cache_opts;
 };
 
 /// The command line into `o`, the adapters' headers read now: 0, else the exit code with the reason on stderr
 int parse_args(int argc, char** argv, Args& o) {
-    auto int_list = [](const std::string& v) {
-        std::vector<int> out;
-        for (size_t i = 0; i < v.size();) {
-            const size_t j = v.find(',', i);
-            out.push_back(std::atoi(v.substr(i, j == std::string::npos ? std::string::npos : j - i).c_str()));
-            if (j == std::string::npos) break;
-            i = j + 1;
-        }
-        return out;
-    };
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        auto next = [&]() -> std::string {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "lamina: %s needs a value\n", a.c_str());
-                throw Fatal{2};
-            }
-            return argv[++i];
-        };
+        auto next = [&]() -> std::string { return lamina::program::flag_value(argc, argv, i); };
         // lamina-engine's names where they mean the same thing (the family switch passes its command line on)
         if (a == "--model" || a == "--native") o.model = next();
-        else if (a == "--max-new") o.n_gen = std::atoi(next().c_str());
+        else if (a == "--max-new") o.gen.n_gen = std::atoi(next().c_str());
         else if (a == "--no-token-graph") o.graph = false;
         else if (a == "--pool-workers") o.cpu_threads = std::atoi(next().c_str());
         else if (a == "--gpu") (void) next();   // applied by lamina-engine before the switch (CUDA/HIP_VISIBLE_DEVICES)
@@ -1379,23 +1353,13 @@ int parse_args(int argc, char** argv, Args& o) {
         } else if (a == "--chunk" || a == "--prefill") {
             const std::string v = next();
             o.chunk = v == "auto" ? 0 : std::atoi(v.c_str());
-        } else if (a == "--tokens") o.tokens = next();
-        else if (a == "--tokens-file") {
-            if (const std::string e = lamina::program::read_tokens_file(next(), o.tokens); !e.empty()) {
-                std::fprintf(stderr, "lamina: %s\n", e.c_str());
-                return 2;
-            }
-        } else if (a == "--n") o.n_gen = std::atoi(next().c_str());
-        else if (a == "--force") o.force = next();
-        else if (a == "--spec-follow") {
+        } else if (o.gen.parse(a, next)) {
+        } else if (a == "--spec-follow") {
             if (const std::string e = lamina::program::read_tokens_file(next(), o.follow); !e.empty()) {
                 std::fprintf(stderr, "lamina: --spec-follow: %s\n", e.c_str());
                 return 2;
             }
-        } else if (a == "--emb")
-            o.emb_file = next();   // --tokens with pictures: a lamina-vision file (the ids carry <|image_pad|> runs)
-        else if (a == "--dump-full-logits") o.dump_full = next();
-        else if (a == "--bench-pp") o.bench_pp = std::atoi(next().c_str());
+        } else if (a == "--bench-pp") o.bench_pp = std::atoi(next().c_str());
         else if (a == "--bench-tg") o.bench_tg = std::atoi(next().c_str());
         else if (a == "--no-graph") o.graph = false;
         else if (a == "--no-warmup") o.warm = false;
@@ -1431,19 +1395,13 @@ int parse_args(int argc, char** argv, Args& o) {
         else if (a == "--expert-vram") o.expert_vram = std::atof(next().c_str());   // GiB for the routed experts
         else if (a == "--cpu-threads") o.cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") o.expert_slots = std::atoi(next().c_str());
-        else if (a == "--stage-gpus")
-            o.stage_gpus = int_list(next());   // CUDA ordinals: the family switch's --second-gpu
-        else if (a == "--layer-split")
-            o.layer_split = int_list(next());    // a layer count per GPU (default: fill the first)
-        else if (a == "--stage-reserve-mib") {   // the cards' reserve=, in --stage-gpus' order
-            o.stage_reserve.clear();
-            const std::string v = next();
-            for (size_t at = 0; at <= v.size();) {
-                const size_t j = std::min(v.find(',', at), v.size());
-                o.stage_reserve.push_back(v.substr(at, j - at));
-                at = j + 1;
-            }
-        } else if (a == "--hybrid-rows") o.hybrid_rows = std::atoi(next().c_str());
+        else if (a == "--stage-gpus")   // CUDA ordinals: the family switch's --second-gpu
+            o.stage_gpus = lamina::program::number_list_flag(a, next());
+        else if (a == "--layer-split")   // a layer count per GPU (default: fill the first)
+            o.layer_split = lamina::program::number_list_flag(a, next());
+        else if (a == "--stage-reserve-mib")   // the cards' reserve=, in --stage-gpus' order
+            o.stage_reserve = lamina::program::mib_list_flag(a, next());
+        else if (a == "--hybrid-rows") o.hybrid_rows = std::atoi(next().c_str());
         else if (a == "--lora" || a == "--lora-scaled") {
             // llama.cpp's: --lora F[,F] at scale 1, --lora-scaled F:S[,F:S] (the scale after the last ':', so that a
             // drive's colon stays the path's)
@@ -1529,8 +1487,7 @@ int setup(Args& o, Model& m, std::vector<std::unique_ptr<Engine>>& stages) {
         o.stage_gpus.push_back(cur);
     }
     for (size_t i = 0; i < o.stage_reserve.size() && i < o.stage_gpus.size(); ++i)
-        if (const std::string& r = o.stage_reserve[i]; !r.empty() && r != "-")
-            set_vram_reserve(o.stage_gpus[i], (size_t) std::max(0LL, std::atoll(r.c_str())) << 20);
+        if (o.stage_reserve[i]) set_vram_reserve(o.stage_gpus[i], (size_t) *o.stage_reserve[i]);
     // the split's cards' peer copies checked before the model fills their memory (a process of its own)
     if (o.stage_gpus.size() > 1) lamina::core::PeerLinks::get().check(o.stage_gpus);
     if (o.stage_gpus.size() > 1 && o.batch > 1) {
@@ -1681,7 +1638,7 @@ void start(Args& o, const Model& m, std::vector<std::unique_ptr<Engine>>& stages
     E.reset();
     for (auto& S : stages) {
         S->mtp_d = m.has_mtp ? o.mtp_d : 0;
-        S->draft_n = std::max(0, o.draft_vocab);
+        S->vocab.set(o.draft_vocab, m.g.n_vocab, m.special_ids);
         S->draft_min_p = o.spec_min_p;
     }
     if (o.spec_lookup > 0)   // (the first stage's: its requests' loop drafts)
@@ -1689,7 +1646,7 @@ void start(Args& o, const Model& m, std::vector<std::unique_ptr<Engine>>& stages
     E.bmtp = o.batch_mtp && E.n_sess > 1 && E.mtp_d > 0;
     if (o.batch_mtp && !E.bmtp)
         std::fprintf(stderr, "lamina: --batch-mtp needs --batch N (2 or more) and --drafts-per-step N: ignored\n");
-    if (E.mtp_d > 0) stages.back()->draft_tail();   // (the head's stage: the special tokens' rows past draft_n)
+    if (E.mtp_d > 0) stages.back()->draft_tail();   // (the head's stage: the special tokens' rows past vocab.n)
     if (o.warm) E.warmup();
 }
 
@@ -1727,13 +1684,13 @@ int generate(Engine& E, const Model& m, Args& o) {
         }
         return 0;
     }
-    if (o.tokens.empty()) {
+    if (o.gen.tokens.empty()) {
         std::fprintf(stderr, "lamina: --tokens, --serve or --bench-pp is required\n");
         return 2;
     }
     std::vector<int32_t> prompt, forced;   // (as a request's: the vocabulary's ids, the context)
     if (const std::string e =
-            lamina::program::gen_inputs(o.tokens, o.force, m.g.n_vocab, E.ctx - 8, prompt, forced, o.n_gen);
+            lamina::program::gen_inputs(o.gen.tokens, o.gen.force, m.g.n_vocab, E.ctx - 8, prompt, forced, o.gen.n_gen);
         !e.empty()) {
         std::fprintf(stderr, "lamina: %s\n", e.c_str());
         return 2;
@@ -1746,16 +1703,16 @@ int generate(Engine& E, const Model& m, Args& o) {
                      e.empty() ? "" : ": ", e.c_str());
         return 2;
     }
-    if (!follow.empty()) o.n_gen = std::min(o.n_gen, (int) follow.size());
+    if (!follow.empty()) o.gen.n_gen = std::min(o.gen.n_gen, (int) follow.size());
     std::vector<float> lg;
     std::vector<int32_t> gen;
-    if (!o.emb_file.empty()) {
+    if (!o.gen.emb.empty()) {
         if (!o.vision) {
             std::fprintf(stderr, "lamina: --emb needs --vision\n");
             return 2;
         }
         ImgReq ir;
-        const std::string ve = build_images(o.emb_file, prompt, m.g.n_embd, {}, m.chat, ir);
+        const std::string ve = build_images(o.gen.emb, prompt, m.g.n_embd, {}, m.chat, ir);
         if (!ve.empty()) {
             std::fprintf(stderr, "lamina: %s\n", ve.c_str());
             return 2;
@@ -1768,10 +1725,10 @@ int generate(Engine& E, const Model& m, Args& o) {
         void operator()(std::FILE* f) const { std::fclose(f); }
     };
     std::unique_ptr<std::FILE, FileClose> ff;   // --dump-full-logits' file, closed at every return
-    if (!o.dump_full.empty()) {
-        ff.reset(std::fopen(o.dump_full.c_str(), "wb"));
+    if (!o.gen.dump_full.empty()) {
+        ff.reset(std::fopen(o.gen.dump_full.c_str(), "wb"));
         if (!ff) {
-            std::fprintf(stderr, "lamina: --dump-full-logits: cannot write %s\n", o.dump_full.c_str());
+            std::fprintf(stderr, "lamina: --dump-full-logits: cannot write %s\n", o.gen.dump_full.c_str());
             return 2;
         }
     }
@@ -1784,12 +1741,12 @@ int generate(Engine& E, const Model& m, Args& o) {
         std::vector<int32_t> fix, drafts, text(prompt);   // (text: the prompt, then each token decided)
         int32_t picks[16];
         E.look_start(text);
-        E.note_text(text);
+        E.vocab.note_text(text);
         int nx = follow.empty() ? E.greedy() : follow[0];
-        while ((int) gen.size() < o.n_gen) {
+        while ((int) gen.size() < o.gen.n_gen) {
             gen.push_back(nx);
             text.push_back(nx);
-            if ((int) gen.size() >= o.n_gen) break;
+            if ((int) gen.size() >= o.gen.n_gen) break;
             // following: the window's rows take the text's tokens after x, as many drafts as it has tokens left
             const size_t k = gen.size();
             const int64_t left = follow.empty() ? INT64_MAX : (int64_t) (follow.size() - 1 - k);
@@ -1801,13 +1758,13 @@ int generate(Engine& E, const Model& m, Args& o) {
             offered += (long long) drafts.size();
             accepted += a;
             fix.assign(drafts.begin(), drafts.begin() + a);
-            for (int i = 0; i < a && (int) gen.size() < o.n_gen; ++i) {
+            for (int i = 0; i < a && (int) gen.size() < o.gen.n_gen; ++i) {
                 gen.push_back(drafts[(size_t) i]);
                 text.push_back(drafts[(size_t) i]);
             }
             nx = picks[a];
         }
-        gen.resize((size_t) o.n_gen);
+        gen.resize((size_t) o.gen.n_gen);
         lamina::program::print_gen(gen);
         std::fprintf(stderr,
                      "lamina: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), MTP %d drafts: "
@@ -1816,22 +1773,20 @@ int generate(Engine& E, const Model& m, Args& o) {
                      accepted, offered, offered ? 100.0 * accepted / offered : 0.0, (long long) E.looked);
         return 0;
     }
-    for (int i = 0; i < o.n_gen; ++i) {
+    for (int i = 0; i < o.gen.n_gen; ++i) {
         const int a = E.greedy();
         gen.push_back(a);
         if (ff) {
             E.host_logits(lg);
             std::fwrite(lg.data(), 4, lg.size(), ff.get());
         }
-        if (i + 1 == o.n_gen) break;
+        if (i + 1 == o.gen.n_gen) break;
         const int32_t nx = i < (int) forced.size() ? forced[(size_t) i] : a;
         E.process(&nx, 1, [](int64_t) {});
     }
     ff.reset();
     lamina::program::print_gen(gen);
-    std::fprintf(stderr, "lamina: prompt %zu tokens in %.1f ms (%.1f tok/s), %zu generated in %.1f ms (%.1f tok/s)\n",
-                 prompt.size(), pp_ms, prompt.size() / (pp_ms / 1000.0), gen.size(), ms_since(t1),
-                 gen.size() / (ms_since(t1) / 1000.0));
+    lamina::program::print_gen_times(prompt.size(), pp_ms, gen.size(), ms_since(t1));
     return 0;
 }
 

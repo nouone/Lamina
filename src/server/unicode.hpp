@@ -11,7 +11,8 @@ namespace lamina {
 inline constexpr uint32_t kReplacementChar = 0xFFFD;
 inline constexpr std::string_view kReplacementUtf8 = "\xEF\xBF\xBD";
 
-/// a code point's classes: its general category, one of the first eight bits, and kCpWhitespace for White_Space
+/// a code point's classes: its general category, one of the first eight bits, kCpWhitespace for White_Space, and a
+/// letter's case
 enum : uint16_t {
     kCpUndefined = 0x001,     ///< not in the database (Cn), or above 0x10FFFF
     kCpNumber = 0x002,        ///< \p{N}
@@ -22,6 +23,8 @@ enum : uint16_t {
     kCpSymbol = 0x040,        ///< \p{S}
     kCpControl = 0x080,       ///< Cc, Cf, Co and Cs
     kCpWhitespace = 0x100,    ///< White_Space
+    kCpUpper = 0x200,         ///< a letter of Lu or Lt
+    kCpLower = 0x400,         ///< a letter of Ll
 };
 
 uint16_t cp_class(uint32_t cp);

@@ -366,6 +366,12 @@ if(LAMINA_ENABLE_CUDA)
   # the layers a --prompt-split stage may start at (lamina/prefill/split.hpp; CPU only)
   add_executable(split_stages_test tests/prefill/split_stages_test.cpp)
   target_link_libraries(split_stages_test PRIVATE lamina_prefill)
+  # Gemma 4's layer split over GPUs (lamina/gemma4/split.hpp; CPU only)
+  add_executable(gemma4_split_test tests/core/gemma4_split_test.cpp)
+  target_include_directories(gemma4_split_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  # a Gemma 4 prompt chunk's pictures (lamina/gemma4/pictures.hpp; CPU only)
+  add_executable(gemma4_pictures_test tests/core/gemma4_pictures_test.cpp)
+  target_include_directories(gemma4_pictures_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # peer_link's choice of peer access between two GPUs on times measured (lamina/core/peer_link.hpp; CPU only)
   add_executable(peer_pick_test tests/core/peer_pick_test.cpp src/core/peer_rules.cpp)
   target_include_directories(peer_pick_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -472,6 +478,10 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(hy4_file_check_test PRIVATE lamina_engine)
   add_executable(inkling2_file_check_test tests/core/inkling2_file_check_test.cpp)
   target_link_libraries(inkling2_file_check_test PRIVATE lamina_engine)
+  add_executable(gemma4_file_check_test tests/core/gemma4_file_check_test.cpp)
+  target_link_libraries(gemma4_file_check_test PRIVATE lamina_engine)
+  add_executable(nemochonk_file_check_test tests/core/nemochonk_file_check_test.cpp)
+  target_link_libraries(nemochonk_file_check_test PRIVATE lamina_engine)
   # the draft layer's dense tensors against what the drafter reads: names, kinds and shapes (CPU only)
   add_executable(mtp_tensors_test tests/core/mtp_tensors_test.cpp)
   target_link_libraries(mtp_tensors_test PRIVATE lamina_engine)
@@ -521,6 +531,8 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME control_vector_test COMMAND control_vector_test)
     add_test(NAME hy4_file_check_test COMMAND hy4_file_check_test)
     add_test(NAME inkling2_file_check_test COMMAND inkling2_file_check_test)
+    add_test(NAME gemma4_file_check_test COMMAND gemma4_file_check_test)
+    add_test(NAME nemochonk_file_check_test COMMAND nemochonk_file_check_test)
     add_test(NAME mtp_tensors_test COMMAND mtp_tensors_test)
     add_test(NAME inkling2_marks_test COMMAND inkling2_marks_test)
     add_test(NAME effort_end_marks_test COMMAND effort_end_marks_test)
@@ -528,6 +540,8 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME adaptive_guard_test COMMAND adaptive_guard_test)
     add_test(NAME transfer_policy_test COMMAND transfer_policy_test)
     add_test(NAME split_stages_test COMMAND split_stages_test)
+    add_test(NAME gemma4_split_test COMMAND gemma4_split_test)
+    add_test(NAME gemma4_pictures_test COMMAND gemma4_pictures_test)
     add_test(NAME peer_pick_test COMMAND peer_pick_test)
     add_test(NAME gemm_plan_test COMMAND gemm_plan_test)
     add_test(NAME deterministic_adapt_help COMMAND lamina-engine --deterministic-adapt --help-all)
@@ -635,6 +649,8 @@ if(LAMINA_ENABLE_CUDA)
 
   # The QSA block scores and top-k against the kernels they replaced, kept in the test: bitwise (synthetic data).
   lamina_kernel_test(qsa_select_parity tests/kernels/qsa_select_parity.cu)
+  lamina_kernel_test(nemochonk_indexer_parity tests/kernels/nemochonk_indexer_parity.cu)
+  set_tests_properties(nemochonk_indexer_parity PROPERTIES SKIP_RETURN_CODE 77)
   # The MMVQ of 2..8 tokens from interleaved activations against native_mmvq: bitwise (synthetic matrices); the tensor
   # cores' products (native_mma, native_mma_q8_0's jobs) within their tolerance.
   lamina_kernel_test(mmvq_il_parity tests/kernels/mmvq_il_parity.cu)
@@ -703,6 +719,9 @@ target_include_directories(lamina_spec PUBLIC include)
 add_executable(suffix_drafter_test tests/spec/suffix_drafter_test.cpp)
 target_link_libraries(suffix_drafter_test PRIVATE lamina_spec)
 add_test(NAME suffix_drafter_test COMMAND suffix_drafter_test)
+add_executable(accept_drafts_test tests/spec/accept_drafts_test.cpp)
+target_include_directories(accept_drafts_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+add_test(NAME accept_drafts_test COMMAND accept_drafts_test)
 # --gpu's cards, the units of the engine's sizes and times and its options' help (the engine's parser and the server's
 # config and help)
 add_library(lamina_cards STATIC src/program/gpu_cards.cpp src/program/options.cpp)
@@ -938,8 +957,10 @@ if(LAMINA_ENABLE_CUDA)
     set(_lamina_quantize_cu ${_lamina_tq_dir}/quantize.cu)   # it includes mmq.cuh
     set(_lamina_mmq_inst ${_lamina_tq_dir}/template-instances)
   endif()
-  add_library(lamina_mmq STATIC src/prefill/moe_mmq.cu src/prefill/ggml_cuda_host.cu ${_lamina_quantize_cu})
-  foreach(_t q2_0 iq1_s iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q3_k q4_k q5_k q6_k q5_0 q5_1 q8_0)
+  add_library(lamina_mmq STATIC src/prefill/moe_mmq.cu src/prefill/ggml_cuda_host.cu src/prefill/products.cu
+                         ${_lamina_quantize_cu})
+  foreach(_t q2_0 iq1_s iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q2_k q3_k q4_k q5_k q6_k q4_0 q4_1 q5_0 q5_1
+           q8_0)
     target_sources(lamina_mmq PRIVATE ${_lamina_mmq_inst}/mmq-instance-${_t}.cu)
   endforeach()
   # NVFP4 and MXFP4 (Inkling 2 Mini's experts): their instances hold the RTX 50's FP4 tensor-core instructions,
@@ -989,7 +1010,7 @@ if(LAMINA_ENABLE_CUDA)
   unset(_lamina_tab_region)
   if(_lamina_tab_hash STREQUAL "1d00d9d32b336a6dc4b965db2a9f28c9547c6c83b106b63966c01fd1d0c68cfc")   # ggml 4b326040
     set(_lamina_tab_cuh ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_mmq_tab.cuh)
-    set(_lamina_tab_types iq2_s iq3_xxs iq3_s iq4_xs q4_k q5_k q2_0 iq4_nl q5_0 q5_1 q8_0)
+    set(_lamina_tab_types iq2_s iq3_xxs iq3_s iq4_xs q4_k q5_k q2_0 iq4_nl q4_0 q5_0 q5_1 q8_0)
     if(LAMINA_TQ_OVERLAY_OK)
       list(APPEND _lamina_tab_types tqp5 tqp6 tqp7)
     endif()
@@ -1026,7 +1047,7 @@ if(LAMINA_ENABLE_CUDA)
     target_include_directories(lamina_mmq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/cublas_names)
     target_include_directories(lamina_mmq_fp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/cublas_names)
   endif()
-  target_link_libraries(lamina_mmq PUBLIC ggml-base CUDA::cudart_static)
+  target_link_libraries(lamina_mmq PUBLIC ggml-base lamina_kernels CUDA::cudart_static)
   target_link_libraries(lamina_mmq_fp4 PRIVATE ggml-base)
   target_link_libraries(lamina_prefill PUBLIC lamina_mmq)
   target_link_libraries(lamina_engine PUBLIC lamina_mmq)   # the verify window's projections at 7-8 tokens
@@ -1126,19 +1147,30 @@ if(LAMINA_ENABLE_CUDA)
   target_link_libraries(nvfp4_gemm_parity PRIVATE lamina_kernels CUDA::cudart_static)
   add_test(NAME nvfp4_gemm_parity COMMAND nvfp4_gemm_parity)
 
-  # Qwen3.6-35B-A3B (GGUF architecture qwen35moe): its own engine path, a library `lamina-engine` switches to for
-  # such a model (the family switch at the top of its main) and lamina-q36 wraps on its own; the experts that do not
-  # fit in VRAM run on the CPU pool.  lamina-q36ref: the reference path tools/qwen35/ checks against llama.cpp.
-  add_library(lamina_qwen35 STATIC src/qwen35/q36_engine.cu src/qwen35/q36_engine.cpp
-              src/qwen35/q36_serve.cpp src/qwen35/q36_load.cpp)
-  target_include_directories(lamina_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(lamina_qwen35 PRIVATE lamina_prefill lamina_kernels lamina_kernels_cpu lamina_serve_io
-                        lamina_spec CUDA::cudart_static)
-  add_executable(lamina-q36 src/qwen35/q36_main.cpp)
-  target_link_libraries(lamina-q36 PRIVATE lamina_qwen35 CUDA::cudart_static)
-  target_link_libraries(lamina_program PUBLIC lamina_qwen35)
-  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_QWEN35=1)
+  # A model family's own engine path: a library `lamina-engine` switches to for a model of its GGUF architecture (the
+  # family switch at the top of its main, LAMINA_HAVE_<FAMILY> in lamina_program) and a binary that wraps it on its
+  # own (`main`); FAST_MATH: its CUDA in fast math, as ggml-cuda (llama.cpp, the reference)
+  function(lamina_engine_path family lib exe main)
+    cmake_parse_arguments(P "FAST_MATH" "" "SOURCES;LIBS" ${ARGN})
+    add_library(${lib} STATIC ${P_SOURCES})
+    target_include_directories(${lib} PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                               PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(${lib} PRIVATE ${P_LIBS} CUDA::cudart_static)
+    if(P_FAST_MATH)
+      target_compile_options(${lib} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+    endif()
+    add_executable(${exe} ${main})
+    target_link_libraries(${exe} PRIVATE ${lib} CUDA::cudart_static)
+    target_link_libraries(lamina_program PUBLIC ${lib})
+    target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_${family}=1)
+  endfunction()
+
+  # Qwen3.6-35B-A3B (GGUF architecture qwen35moe): the experts that do not fit in VRAM run on the CPU pool.
+  # lamina-q36ref: the reference path tools/qwen35/ checks against llama.cpp.
+  lamina_engine_path(QWEN35 lamina_qwen35 lamina-q36 src/qwen35/q36_main.cpp
+                     SOURCES src/qwen35/q36_engine.cu src/qwen35/q36_engine.cpp src/qwen35/q36_serve.cpp
+                             src/qwen35/q36_load.cpp
+                     LIBS lamina_prefill lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_spec lamina_cards)
   add_executable(lamina-q36ref src/qwen35/q36ref.cu)
   target_include_directories(lamina-q36ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(lamina-q36ref PRIVATE lamina_kernels CUDA::cudart_static)
@@ -1153,50 +1185,42 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME safetensors_test COMMAND safetensors_test)
   endif()
 
-  # Hy4-flash (GGUF architecture hy_v4_flash): its own engine path, a library `lamina-engine` switches to for such a
-  # model as it does for Qwen3.6, and lamina-hy4 wraps on its own.  Fast math as ggml-cuda (llama.cpp's PR, the
-  # reference).
-  add_library(lamina_hy4 STATIC src/hy4/hy4_engine.cu src/hy4/hy4_engine.cpp src/hy4/hy4_slots.cpp
-              src/hy4/hy4_serve.cpp src/hy4/hy4_load.cpp src/hy4/hy4_dfly_file.cpp)
-  target_include_directories(lamina_hy4 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(lamina_hy4 PRIVATE lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_spec
-                        lamina_engine lamina_mmq lamina_safetensors nlohmann CUDA::cudart_static)
-  target_compile_options(lamina_hy4 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
-  add_executable(lamina-hy4 src/hy4/hy4_main.cpp)
-  target_link_libraries(lamina-hy4 PRIVATE lamina_hy4 CUDA::cudart_static)
-  target_link_libraries(lamina_program PUBLIC lamina_hy4)
-  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_HY4=1)
+  # Hy4-flash (GGUF architecture hy_v4_flash), in fast math as llama.cpp's PR (the reference)
+  lamina_engine_path(HY4 lamina_hy4 lamina-hy4 src/hy4/hy4_main.cpp FAST_MATH
+                     SOURCES src/hy4/hy4_engine.cu src/hy4/hy4_engine.cpp src/hy4/hy4_slots.cpp src/hy4/hy4_serve.cpp
+                             src/hy4/hy4_load.cpp src/hy4/hy4_dfly_file.cpp
+                     LIBS lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_spec lamina_engine
+                          lamina_mmq lamina_safetensors nlohmann)
 
-  # Mistral 5 / NemoChonk Nano (GGUF architecture nemochonk): 3-tier MoE (GPU0 + peer GPU1 + CPU AVX2) + MTP.
-  add_library(lamina_nemochonk STATIC src/nemochonk/nemo_kernels.cu src/nemochonk/nemo_attn.cu
-              src/nemochonk/nemo_load.cpp src/nemochonk/nemo_engine.cpp src/nemochonk/nemo_serve.cpp)
-  target_include_directories(lamina_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(lamina_nemochonk PRIVATE lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io
-                        lamina_engine CUDA::cudart_static)
+  # Inkling 2 (GGUF architectures inkling2 and inkling2_loop)
+  lamina_engine_path(INKLING2 lamina_inkling2 lamina-inkling2 src/inkling2/inkling2_main.cpp FAST_MATH
+                     SOURCES src/inkling2/inkling2_engine.cu src/inkling2/inkling2_engine.cpp
+                             src/inkling2/inkling2_cards.cpp src/inkling2/inkling2_experts.cpp
+                             src/inkling2/inkling2_lots.cpp src/inkling2/inkling2_state.cpp
+                             src/inkling2/inkling2_serve.cpp src/inkling2/inkling2_marks.cpp
+                             src/inkling2/inkling2_load.cpp
+                     LIBS lamina_core lamina_engine lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_cards
+                          lamina_mmq lamina_spec lamina_safetensors)
+
+  # Gemma 4 (GGUF architecture gemma4)
+  lamina_engine_path(GEMMA4 lamina_gemma4 lamina-gemma4 src/gemma4/gemma4_main.cpp FAST_MATH
+                     SOURCES src/gemma4/gemma4_engine.cu src/gemma4/gemma4_engine.cpp src/gemma4/gemma4_serve.cpp
+                             src/gemma4/gemma4_load.cpp
+                     LIBS lamina_core lamina_engine lamina_kernels lamina_serve_io lamina_mmq lamina_spec
+                          lamina_cards)
+
+  # NemoChonk (GGUF architecture nemochonk: Mistral 5 Nano): the experts in three tiers (the main GPU, a peer GPU, the
+  # CPU pool). src/nemochonk/nemochonk_{engine,kernels,load,serve,model}.* are upstream's engine for the same model, kept
+  # as upstream has them so that merges stay simple, and not built.
   option(LAMINA_NEMO_FAST_MATH "Enable NemoChonk CUDA fast math" ON)
+  set(_nemo_math "")
   if(LAMINA_NEMO_FAST_MATH)
-    target_compile_options(lamina_nemochonk PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
+    set(_nemo_math FAST_MATH)
   endif()
-  target_link_libraries(lamina_program PUBLIC lamina_nemochonk)
-  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_NEMOCHONK=1)
-
-  # Inkling 2 (GGUF architectures inkling2 and inkling2_loop): its own engine path, a library `lamina-engine` switches
-  # to for such a model, and lamina-inkling2 wraps on its own.  Fast math as ggml-cuda (llama.cpp, the reference).
-  add_library(lamina_inkling2 STATIC src/inkling2/inkling2_engine.cu src/inkling2/inkling2_engine.cpp
-              src/inkling2/inkling2_cards.cpp src/inkling2/inkling2_experts.cpp
-              src/inkling2/inkling2_lots.cpp src/inkling2/inkling2_state.cpp
-              src/inkling2/inkling2_serve.cpp src/inkling2/inkling2_marks.cpp src/inkling2/inkling2_load.cpp)
-  target_include_directories(lamina_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
-                             PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
-  target_link_libraries(lamina_inkling2 PRIVATE lamina_core lamina_engine lamina_kernels lamina_kernels_cpu
-                        lamina_serve_io lamina_cards lamina_mmq lamina_spec lamina_safetensors CUDA::cudart_static)
-  target_compile_options(lamina_inkling2 PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--use_fast_math>)
-  add_executable(lamina-inkling2 src/inkling2/inkling2_main.cpp)
-  target_link_libraries(lamina-inkling2 PRIVATE lamina_inkling2 CUDA::cudart_static)
-  target_link_libraries(lamina_program PUBLIC lamina_inkling2)
-  target_compile_definitions(lamina_program PRIVATE LAMINA_HAVE_INKLING2=1)
+  lamina_engine_path(NEMOCHONK lamina_nemochonk lamina-nemochonk src/nemochonk/nemochonk_main.cpp ${_nemo_math}
+                     SOURCES src/nemochonk/nemo_kernels.cu src/nemochonk/nemo_attn.cu src/nemochonk/nemo_load.cpp
+                             src/nemochonk/nemo_engine.cpp src/nemochonk/nemo_serve.cpp
+                     LIBS lamina_core lamina_kernels lamina_kernels_cpu lamina_serve_io lamina_engine)
 endif()
 
 if(LAMINA_BUILD_TESTS)
@@ -1240,7 +1264,8 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
                                  src/server/sha256.cpp src/server/structured.cpp src/server/py_value.cpp
                                  src/server/py_json.cpp src/server/py_re.cpp src/server/py_url.cpp
                                  src/server/jsonschema.cpp)
-  target_include_directories(lamina_text PUBLIC src/server)
+  # (include: the chat tags it shares with an engine path, lamina/gemma4/chat_tags.hpp)
+  target_include_directories(lamina_text PUBLIC src/server include)
   target_link_libraries(lamina_text PUBLIC lamina_jinja nlohmann ggml-base)
   add_executable(lamina-check src/server/check.cpp)
   target_link_libraries(lamina-check PRIVATE lamina_text)
@@ -1267,6 +1292,13 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
   target_compile_definitions(effort_position_end_test PRIVATE
                              LAMINA_INKLING2_TEMPLATE="${CMAKE_CURRENT_SOURCE_DIR}/data/inkling2-indexed.jinja")
   add_test(NAME effort_position_end_test COMMAND effort_position_end_test)
+
+  add_executable(gemma4_form_test tests/server/gemma4_form_test.cpp)
+  target_link_libraries(gemma4_form_test PRIVATE lamina_text)
+  add_test(NAME gemma4_form_test COMMAND gemma4_form_test)
+  add_executable(mistral_form_test tests/server/mistral_form_test.cpp)
+  target_link_libraries(mistral_form_test PRIVATE lamina_text)
+  add_test(NAME mistral_form_test COMMAND mistral_form_test)
   # the output parser fed in pieces against the reply whole, both chat forms (CPU only)
   add_executable(output_parser_test tests/server/output_parser_test.cpp)
   target_link_libraries(output_parser_test PRIVATE lamina_text)
@@ -1399,6 +1431,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
       add_executable(media_formats_test tests/server/media_formats_test.cpp)
       target_link_libraries(media_formats_test PRIVATE lamina_server_core)
       add_test(NAME media_formats_test COMMAND media_formats_test)
+      # a projector's header as the encoder reads it: gemma4v's clipped linears and standardization (CPU only)
+      add_executable(projector_test tests/server/projector_test.cpp)
+      target_link_libraries(projector_test PRIVATE lamina_vision)
+      add_test(NAME projector_test COMMAND projector_test)
     endif()
     # HTTP dates and a stored reply's freshness: a picture's or video's URL asked for again only once stale (CPU only)
     add_executable(http_fresh_test tests/server/http_fresh_test.cpp)
@@ -1448,18 +1484,18 @@ if(LAMINA_BUILD_TESTS)
   # the build-time guard for the serve loop's tracking gate (tools/track_wiring_check.mjs): no compile, no GPU
   add_test(NAME track_wiring_check COMMAND node "${CMAKE_CURRENT_SOURCE_DIR}/tools/track_wiring_check.mjs")
   set_tests_properties(track_wiring_check PROPERTIES LABELS cpu)
-  foreach(_t suffix_drafter_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
- qwen_form_test effort_position_end_test chat_template_effort_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
-             adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test conversation_persistence_test disk_tier_test
+  foreach(_t suffix_drafter_test accept_drafts_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
+ qwen_form_test effort_position_end_test chat_template_effort_test gemma4_form_test mistral_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
+             adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test gemma4_pictures_test gemm_plan_test expert_profile_save_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test conversation_persistence_test disk_tier_test
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test
-             control_vector_test hy4_file_check_test inkling2_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
+             control_vector_test hy4_file_check_test inkling2_file_check_test gemma4_file_check_test nemochonk_file_check_test mtp_tensors_test inkling2_marks_test model_family_test gguf_reader_test pack_embed_test pack_hadamard_test
              arena_read_test tokens_file_test serve_input_test vision_records_test deterministic_adapt_help platform_memory_test
              platform_spill_test platform_workers_test safetensors_test pretokenize_parity tokenizer_test
              sha256_base64_test
-             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test http_fresh_test
+             ple_reader_selftest model_config_test params_test fifo_gate_test queue_restart_test queue_slot_test bench_test remote_model_test media_path_test media_cache_test mcp_result_test ffmpeg_version_test media_formats_test projector_test http_fresh_test
              engine_peer_test prometheus_test effort_end_config_test
-             cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test effort_end_marks_test
-             rope_scaling_test launch_spans_test ngram_rows_test vram_budget_test)
+             cpu_floor_test q8_0_rows_test f16_bits_test peer_pick_test prefill_budget_test effort_end_marks_test rope_scaling_test
+             launch_spans_test ngram_rows_test vram_budget_test)
     if(TEST ${_t})
       set_tests_properties(${_t} PROPERTIES LABELS cpu)
     endif()

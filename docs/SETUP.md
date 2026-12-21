@@ -2,7 +2,7 @@
 
 What a PC needs: [the README](../README.md#requirements). This page covers the build from the source, a model file
 run with `lamina serve -m`, the release binaries, the config, the GPUs, the engine options worth knowing,
-Qwen3.6-35B-A3B and Qwen3.8-27B, and Inkling 2 Mini.
+Qwen3.6-35B-A3B and Qwen3.8-27B, Inkling 2 Mini, Gemma 4, and Mistral 5 Nano.
 
 ## Building
 
@@ -93,8 +93,8 @@ The server builds a config for the file and says in its window what it took:
 - **The preset**, one of `examples/*.json`, built into the server and picked by the file's header: ISTA-DASLab's
   Qwen3.8-Flash-Next files take `iq3_s`, the family's other files (unsloth's quants, Agention's Gyro-L) `ud-q4_k_xl`,
   Qwen4-35B-A3B's `qwen4-35b-a3b-ud-q4_k_xl`, Qwen3.6-35B-A3B's `qwen36-ud-q4_k_xl`, Qwen3.8-27B's
-  `qwen38-27b-ud-q6_k_m`, Hy4-flash's `hy4-flash-q4_k_m`, Inkling 2 Mini's `inkling2-mini-ud-iq4_xs`. Its engine
-  options, sampling and port (8081 to 8087) are the config's; the model's name in the API is the file's, without the
+  `qwen38-27b-ud-q6_k_m`, Hy4-flash's `hy4-flash-q4_k_m`, Inkling 2 Mini's `inkling2-mini-ud-iq4_xs`, Gemma 4's
+  `gemma4-qat`, Mistral 5 Nano's `nemochonk-mxfp4`. Its engine options, sampling and port (8081 to 8089) are the config's; the model's name in the API is the file's, without the
   shard number.
 - **The GPUs** ([below](#the-gpus)): the model on the card of the RTX 30 series or newer with the most VRAM that
   drives no display (the lower number on a tie), every other card an expert tier, as the preset's `"gpu"` (that card,
@@ -102,7 +102,7 @@ The server builds a config for the file and says in its window what it took:
   among them, the others its tiers).
 - **Flash-Next's draft layer**, `Lamina-Qwen3.8-Flash-Next-MTP.gguf`, beside the model, else beside the server
   ([the README](../README.md#mtp)).
-- **Pictures**: an image projector made for the model beside it (an `mmproj*.gguf` whose width is the model's; of
+- **Pictures**: an image projector made for the model beside it (a `*mmproj*.gguf` whose width is the model's; of
   several the smallest; Qwen3.6's and Qwen3.8-27B's repositories have theirs, `mmproj-F16.gguf`), read by the
   server's image encoder on the engine's main GPU, in VRAM it borrows from the engine for each new picture and gives
   back (the presets' `"gpu": true` and `"lend": true`). The encoder keeps no VRAM between pictures, so the GPUs hold
@@ -113,7 +113,8 @@ The server builds a config for the file and says in its window what it took:
   slots; Qwen3.6-35B-A3B and Qwen3.8-27B the buffers a prompt's experts are streamed through where the experts do not
   all fit the GPUs, else VRAM they leave free (a layer split keeps the encoder's ~1 GB free on the main GPU); Inkling
   2 Mini VRAM its context leaves free for the loan from the start, or what its experts give up where they are in
-  RAM. A picture
+  RAM; Gemma 4 and Mistral 5 Nano none (the encoder keeps VRAM of its own: [Gemma 4](#gemma-4),
+  [Mistral 5 Nano](#mistral-5-nano)). A picture
   whose loan finds no memory is encoded on the CPU, on its logical cores (the log says so once). With batch slots
   (`--parallel`) the engine lends beside the requests that are generating, and after a prompt one of them is still
   reading. `--no-vision-lend`: the encoder keeps its VRAM (the
@@ -145,18 +146,31 @@ it reads all but BF16 (its experts in BF16).
 has its platform's script beside the programs) downloads `Lamina-Qwen3.8-Flash-Next-MTP.gguf` from
 [eddoursul/Lamina-Qwen3.8-Flash-Next-MTP](https://huggingface.co/eddoursul/Lamina-Qwen3.8-Flash-Next-MTP) into a folder,
 at a pinned revision, checked by its SHA-256 and a broken download resumed. A config whose `args` name no `drafter`
-takes `Lamina-Qwen3.8-Flash-Next-MTP.gguf` from beside the model, else from beside the server, and the server's window
-says which; elsewhere the `args` name it: `"drafter": "<folder>/Lamina-Qwen3.8-Flash-Next-MTP.gguf"` (`"mtp"`, its
+takes `Lamina-Qwen3.8-Flash-Next-MTP.gguf` from beside the model, else from beside the server, else one of unsloth's
+[MTP heads](https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/tree/main/MTP) beside the model (below), and the
+server's window says which; elsewhere the `args` name it: `"drafter": "<folder>/Lamina-Qwen3.8-Flash-Next-MTP.gguf"` (`"mtp"`, its
 earlier name, still works: `--drafter` is every model's drafter file, `--mtp`, `--dspark` and `--dfly` its earlier names
 on every path, and a model refuses another model's drafter by name, as it does a drafter of a kind no model here
 runs, such as DFlash). A folder of the layer's earlier layout
 (`dense.txt`, `dense.bin`, `experts.bin`, `draft_vocab.bin`), as earlier versions downloaded it to `mtp/rt-distilled`,
-still works as `--drafter`. Flash-Next's server starts without the layer too, when none is found or the named file or
-folder is not there, and warns in its window with the script's command. It then generates a token a verify window, or
+still works as `--drafter`. A named file or folder that is not there gives way to an MTP head beside the model.
+Flash-Next's server starts without the layer too, when neither is found, and warns in its window with the script's
+command. It then generates a token a verify window, or
 prompt lookup's drafts (`--spec-lookup`). On the development PC, new text came at 44-61% of IQ3_S's speed with the layer
 and 50-68% of UD-Q4_K_XL's, an edit that quotes its prompt at 92-96%. The layer's file holds its draft vocabulary, the
 40,525 tokens it proposes from; `tools/mtp_rt.py --gguf <the file> --draft-vocab <ids> --out <new file>` writes one over
 another (`data/draft_vocab_fr.bin`, `draft_vocab_cyrillic.bin`, `tools/draft_vocab.py`).
+
+**unsloth's MTP heads.** `--drafter` also reads each of unsloth's six `mtp-Qwen3.8-Flash-Next-*.gguf` (BF16, Q8_0 and
+Q4_K_M, `shared-` or self-contained): the model's MTP layer as Qwen trained it, without the further training of
+Lamina's layer. Its projections are kept in Q8_0 and its experts as stored (BF16 ones in Q8_0); it drafts through the
+model's own head over the whole vocabulary, so a self-contained file's copies of the embedding and the head are not
+read, and the output head stays whole on the main GPU (`--head-split` has no effect then). Of several beside the model
+the server takes the one that needs the least VRAM: a Q4_K_M head takes 2.1 GiB, the Q8_0 and BF16 ones 2.9 GiB,
+Lamina's layer 1.1 GiB. The server looks beside the model only, not in a folder inside it: put the file from the
+repository's `MTP/` folder next to the model's files. On the development PC the Q4_K_M head generated 9-18% slower than
+Lamina's layer on fixed text (UD-Q4_K_XL: code 167 against 186 tokens/s, thinking 115 against 141, after a 16K-token
+prompt 140 against 172; IQ3_S code 237 against 261), and the Q8_0 and BF16 heads no faster than the Q4_K_M one.
 
 Every key of a config is an option of the command line too ([PARAMETERS.md](PARAMETERS.md#how-options-are-given)), and a value given there
 takes the place of the config file's, the file's that of the preset: `lamina serve -m MODEL.gguf --port 8090
@@ -587,6 +601,104 @@ file's naming aside), the chat template is byte-identical, the tensors' names, s
 whose bytes differ all lie in the layers `--layers` names (plus the MTP block with `--allow-mtp`). The verdict goes to
 `COPY.gguf.audit.json`, with the changed tensors by layer and kind, and a pass writes `COPY.gguf.audit-ok`. A pass shows
 that the file changes only what its author claims; it says nothing of how those changes behave.
+
+## Gemma 4
+
+The engine runs Google's Gemma 4 (GGUF architecture `gemma4`), its E2B, E4B, 12B, 26B-A4B and 31B, on a path of its
+own (`src/gemma4`): the engine switches to it from the model file's header. unsloth's QAT files run (UD-Q4_K_XL, Q4_0
+throughout: 2.4, 3.9, 6.2, 13.3 and 16.1 GiB), and the files of their 12B, 26B-A4B and 31B repositories: the K-quants
+and i-quants, Q4_0, Q4_1 and Q8_0, the UD files' F16 and BF16 layers, the 26B-A4B's MXFP4 experts (MXFP4_MOE) and the
+BF16 files (F16 and BF16 matrices and BF16 experts read float activations, as llama.cpp's). Google's own GGUFs run too
+(`google/gemma-4-<size>-it-qat-q4_0-gguf`: QAT Q4_0 with a Q6_K embedding, their projectors named `*-mmproj.gguf`);
+they come without a drafter, and the one in unsloth's QAT repository of the size pairs with them (`--drafter`: on the
+12B as many drafts a pass as on unsloth's file). A model one GPU holds runs on it, the config's first card; one it does
+not hold has its layers split over the fewest of the config's cards that hold them at a context of 32,768 cells
+(`--max-context N` another; the preset's cards: an RTX 3090, then `auto`, every other GPU), each card's share in
+proportion to its free VRAM, the last with the embedding, the head and the drafter; a forward's rows go from card to
+card (`--layer-split N,N` sets the layers each takes). A split gives one card's numbers; spread so, the 31B's Q8_0 over
+three cards decoded 14% faster than with each card filled in turn. E2B's and E4B's per-layer inputs' table (1.2 and
+1.5 GiB; Google's, in Q6_K, 1.8 and 2.2) stays in pinned RAM, a row a token read across the bus, as fast as from VRAM,
+and their layers on one card. Five layers of six attend their last 1,024 tokens and the
+sixth every token (E2B: four of five, E4B five of six, over 512 tokens), so K and V are kept whole for those alone;
+E2B's and E4B's later layers read the K and V of the last layers before them: 6 KiB a token on E2B, 16 on E4B and the
+12B, 20 on the 26B-A4B, 80 on the 31B, in FP16. The context is what the card's VRAM holds above its reserve beside the
+model, up to the trained 262,144 tokens (E2B's and E4B's 131,072; `--max-context N` sets fewer): on a 24 GB card every
+size but the 31B holds all of it, the 31B ~55,000; `lamina check` says how much fits.
+
+A prompt is read in chunks of 1,024 rows that grow to 4,096 where the card holds the whole context beside their
+buffers (the 12B and the 26B-A4B on a 24 GB card: a 78K-token prompt 9% and 27% faster; `--prefill N` fixes N), the
+matrix products on llama.cpp's MMQ (the int8 tensor cores), the attention on the FP16 tensor cores; the generation's attention reads the full layers' cells on the tensor
+cores too, split over chunks of cells (flash-decoding). Drafts come from the model's MTP drafter, unsloth's
+`mtp-*.gguf` beside the model (the smallest made for the model's width: Q4_0, ~0.25 GiB, E2B's and E4B's 0.06;
+`--drafter FILE` names another): it drafts from the model's own states, up to 3 tokens a step (`--drafts-per-step N`, 0-7; 3 was the
+fastest on each size), and a step's last token and drafts go through the model in one window, which keeps the drafts
+the model itself picks. The prompt cache keeps conversations as on the other paths, with a checkpoint (the window
+layers' last cells) at each 8,192 cells of a read ([PARAMETERS.md](PARAMETERS.md#the-prompt-cache)).
+
+Its chat form is its own: the server reads its thinking channel as reasoning and its calls (their arguments in
+Gemma's own notation) as tool calls, and writes its tool results. Thinking is on unless a request turns it off
+(`enable_thinking: false`, `reasoning_effort` none); the template has no levels of effort. The preset samples at
+temperature 1.0 over the 64 likeliest tokens, top-p 0.95 (the model card).
+
+Pictures: the repository's `mmproj-F16.gguf` beside the model (or its BF16 or F32 file; `-m` takes the smallest).
+The model's processor sizes a picture: 70 to 280 tokens of 48 x 48 px (the section's `max_tokens`: up to the 1,120 it
+was trained with; a picture's rows go in one prompt chunk, so more than the chunk's rows need `--prefill` as large),
+the picture resized to fit. Its rows see each other in the window layers (E2B's and E4B's: causal), as llama.cpp runs
+them; E2B's and E4B's encoders clamp their products' inputs and outputs to the file's limits, as mtmd does. The
+encoder's rows equal mtmd's on the CPU and stand within 1% of them on a GPU (0.15 s for 260 tokens on an RTX 3090). The engine
+lends the encoder no VRAM: the encoder keeps its own (~1.1 GiB), which on the main GPU leaves the 31B ~15,000 tokens
+less context (`--vision-cuda-device` puts it on another card). Videos are not read.
+
+## Mistral 5 Nano
+
+The engine runs Mistral 5 Nano Preview (GGUF architecture `nemochonk`: NemoChonk-Nano-95B-A7B, 40 layers, 8 of them
+multi-query attention whose queries an indexer keeps to 2,048 cells, the others gated DeltaProduct; 512 experts a layer,
+10 used, read through a latent of 768) on a path of its own (`src/nemochonk`): the engine switches to it from the model
+file's header. lmstudio-community's MXFP4_MOE runs (46 GiB: MXFP4 experts, Q8_0 the rest, the MTP block in its second
+shard), its BF16 (the same experts, BF16 matrices), and the files of unsloth's, AtomicChat's and ggml-org's
+repositories from IQ1_S to UD-Q8_K_XL (with F32 or BF16 matrices among them). Its layers split over the fewest of the config's
+cards that hold them at the longest context they hold (the preset's cards: an RTX 3090, then `auto`), each card filled
+in turn, the last with the head; the embedding (0.8 GiB) stays in pinned RAM, a row a token read across the bus. A
+forward's rows go from card to card, and a prompt's chunks of 1,024 rows overlap on the cards (each card runs the next
+chunk while the one after it runs this one). The attention layers keep K, V and the indexer's keys, 10 KiB a token in
+FP16, the DeltaProduct layers a state of a fixed size: on three cards of 24, 24 and 16 GB, the last keeping 4 GiB free,
+the MXFP4_MOE holds 188,672 tokens without drafts. Each card reuses the same workspace for attention, DeltaProduct,
+routed experts and the MLP, which run in sequence.
+
+Where the cards do not hold a file at 32,768 tokens of context (or at `--max-context`), the routed experts of its last
+MoE layers stay in pinned RAM, mapped for the cards, as many layers as that takes: each window first copies the experts
+its rows chose across the card's link into a stage in VRAM (a prompt chunk's take nearly all of a layer's). On the
+three cards above, AtomicChat's Q4_K_M and unsloth's UD-Q8_K_XL (58 GB) keep three and two layers' experts in RAM; one RTX 5070
+Ti alone runs the MXFP4_MOE with 38 GiB of them there, at 37 tok/s. The cards wait on their links meanwhile, and
+without clock locks they drop to slower clocks: Q4_K_M thinks at 31 tok/s with the cards' clocks free and at 79 with
+`clocks=` ([COMPARISON.md](COMPARISON.md#mistral-5-nano)). With experts in RAM the model drafts only where asked
+(`--drafts-per-step`, `--drafter`): a window's drafts route to more experts, read across the links, than they save.
+
+Drafts come from the model's MTP block: the model file's own (lmstudio-community's), else a head file beside the model
+(`mtp-*.gguf`: unsloth's and ggml-org's repositories hold one; `--drafter FILE` names another). The block reads every
+row the model keeps into cells of its own; a step chains it from the token after the last kept row, up to 2 drafts
+(`--drafts-per-step N`, 0-7: 2 was the fastest), scored over the head's first 131,072 token ids in the preset
+(`--draft-vocab`), and verifies them in one window. The block adds 1.7 GiB and its own cells on the last card.
+Verification reuses the prompt's expert buffer where it fits. On the three cards above the context is 152,320
+tokens with drafts, and answers come 1.4-1.9x as fast ([COMPARISON.md](COMPARISON.md#mistral-5-nano)). The prompt cache keeps conversations as on the other paths, with a
+checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read. Each card runs a part of every token and its
+clocks drop between the parts: a card's `clocks=` locks them while a request runs (9% faster answers for 9% more power:
+[PARAMETERS.md](PARAMETERS.md)).
+
+Its chat form is Mistral's: the server reads its thinking (`[THINK]`) as reasoning and its calls (`[TOOL_CALLS]`) as
+tool calls. It thinks at the template's levels of effort (`reasoning_effort` low, high, the default, or max); a request
+that turns thinking off gets low, as the template has no setting without it. The preset samples at temperature 1.0
+with min-p 0.005 (the model card).
+
+Pictures: the repositories' projectors (`mmproj-*.gguf`, Pixtral's tower: BF16 and F16 in unsloth's and
+lmstudio-community's, Q8_0 in ggml-org's) on the GPU or the CPU, the preset naming none (`--mmproj FILE` names one). A
+picture's rows go into the prompt's chunks like its text, `[IMG]` a row and `[IMG_END]` after them, at up to 1,540
+pixels on its longer side (3,025 tokens). The engine lends the encoder no VRAM: it keeps its own on its card, taken
+before the engine plans (the BF16 projector 3.6 GB, Q8_0 2.2 GB), so where the cards are full the encoder moves experts
+to RAM. On the three cards above the BF16 projector on the 16 GB card moves two layers' (thinking 85 tok/s -> 37), the
+Q8_0 one a layer's (75 tok/s); on the CPU it takes none, and a picture of 1,800-2,000 tokens takes 45-55 s there
+against 0.6 s on a GPU. The GPU encoder keeps the tower's matrices in BF16 (an F16 file's turned back to BF16,
+which holds its values) and rounds their inputs to BF16: its activations pass FP16's range.
 
 ## Updating
 

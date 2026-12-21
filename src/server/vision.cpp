@@ -34,6 +34,7 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <stdexcept>
 #include <thread>
@@ -372,17 +373,13 @@ bool share_path(const std::string& path) {
 std::string projector_type(const std::string& mmproj) {
     try {
         const lamina::GgufFile g(mmproj);
-        for (const char* key : {"clip.projector_type", "clip.vision.projector_type"}) {
+        for (const char* key : vision::kProjectorTypeKeys) {
             const lamina::MetaValue* v = g.get(key);
             if (v != nullptr && v->type == lamina::MetaType::STRING && !v->s.empty()) return v->s;
         }
     } catch (const std::exception&) {   // not a GGUF it reads: the encoder says so
     }
     return "";
-}
-
-bool projector_type_read(const std::string& type) {
-    return type == "qwen3vl_merger" || type == "hy_v4_flash" || type == "inkling2v";
 }
 
 std::string projector_refusal(const std::string& mmproj) {
@@ -438,9 +435,7 @@ double seconds_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 /// a projector whose encoder takes videos (Qwen's and Hy4-flash's; ffmpeg's programs read them)
-bool takes_video(const vision::ProjectorParams& proj) {
-    return proj.kind != vision::ProjectorKind::inkling2v && proj.patch_size > 0;
-}
+bool takes_video(const vision::ProjectorParams& proj) { return proj.video() && proj.patch_size > 0; }
 }   // namespace
 #else
 struct Vision::Loaded {};

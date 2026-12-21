@@ -13,7 +13,8 @@ namespace lamina::prefill::mmq {
 /// This build has the MMQ path (the ggml sources were available to the build).
 bool built();
 /// MMQ covers this ggml type (the i-quants and Q2_0 of ISTA-DASLab's files, the K-quants, Q5_0, Q5_1 and Q8_0 of
-/// unsloth's, NVFP4 and MXFP4 of Inkling 2 Mini's; IQ1_M is not covered).
+/// unsloth's, NVFP4 and MXFP4 of Inkling 2 Mini's, Q4_0 and Q4_1 of Gemma 4's, Gyro-L's TQP5-TQP7; IQ1_M is not
+/// covered).
 bool supported(int ggml_type);
 /// `supported`, and on every visible GPU llama.cpp's MMQ has a tile for this type and a weight matrix of `w_rows` rows
 /// that fits the card's shared memory - the test its tile choice makes, which aborts the process ("J_best=0") when
@@ -106,6 +107,12 @@ public:
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
     void run(const Product& p, void* stream);
+    /// The down product after `up`, a gate+up product (`gated`; else an up product alone) reading its matrices at `w`
+    /// (not through `tab`): `h` ([total_rows, n_ff]: n_ff = w_rows / 2 gated, else w_rows; the activation of up's
+    /// rows) quantized into `hq` for `down_type`, times each expert's down matrix ([w_cols, n_ff], `down_off` bytes
+    /// into its blob) into `dst` ([total_rows, w_cols]); the experts, their rows and the row map up's.
+    void run_down(const Product& up, size_t down_off, int down_type, const float* h, void* hq, float* dst, void* stream,
+                  bool gated = true);
     /// A dense product: dst[t, r] (`ld_dst` floats a row) = row r of `w` ([rows, cols] of `ggml_type`) . row t of `xq`
     /// (quantize / quantize_f16 of `T` rows of `cols`).
     void run_dense(const void* w, int ggml_type, int64_t rows, int64_t cols, const void* xq, int64_t T, float* dst,
@@ -127,8 +134,9 @@ bool gather_native_group(const uint8_t* const* blob, int n, size_t up_off, size_
                          size_t d_bytes, void* gu_dst, size_t gu_stride, void* d_dst, size_t d_stride, void* stream);
 
 /// h[r, k] = silu(gate) * up of GU rows [2 n_ff wide]: interleaved (gate 2k, up 2k+1: the Lamina pack) or split
-/// (gate k, up n_ff + k: GGUF).  FP32 out (the down product's quantizer reads floats).
-void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream);
+/// (gate k, up n_ff + k: GGUF); clamped where `limit` > 0 (activation.cuh's swiglu_clamped).  FP32 out (the down
+/// product's quantizer reads floats).
+void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream, float limit = 0.f);
 
 /// swiglu() and quantize() of its h (n_ff a multiple of 4) in one kernel, their bytes: H's q8_1 rows for the down
 /// product without the FP32 rows between.  Not for a native_fp4 type (the process ends).

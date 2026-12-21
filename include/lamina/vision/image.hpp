@@ -61,6 +61,13 @@ struct SizeRule {
 /// The size a w x h picture is brought to (smart_resize): the sides rounded to `align`, then scaled down to at most
 /// max_pixels (the sides floored) or up to at least min_pixels (the sides ceiled), the ratio kept as the grid allows.
 void target_size(int w, int h, const SizeRule& rule, int& tw, int& th);
+/// The size Pixtral's processor brings a w x h picture to (mtmd's longest-edge preprocessor, its OpenCV filter's): a
+/// picture past `longest` pixels a side first scaled to it, each side rounded half to even; then each side ceiled to
+/// `align`, rule's pixel limits as target_size applies them, and a long edge that still passes max_pixels cut to it.
+void longest_edge_size(int w, int h, int longest, const SizeRule& rule, int& tw, int& th);
+/// `src` at tw x th as OpenCV's INTER_CUBIC resizes it on float pixels (a = -0.75, the edges clamped, no antialiasing
+/// and no rounding to bytes: mtmd's resize_bicubic_opencv), as the encoder's input: planes() of those values.
+std::vector<float> planes_cubic(const Rgb& src, int tw, int th, const float mean[3], const float std[3]);
 
 /// `src` at tw x th.  `letterbox`: scaled to fit inside with its ratio kept and centred, the rest `pad`; without it
 /// resized straight to that size.

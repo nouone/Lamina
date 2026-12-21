@@ -38,6 +38,14 @@ bool is_url(const std::string& s) { return starts_with(s, "http://") || starts_w
 /// the answer's part of a max_tokens cap a thinking limit leaves: a quarter, at least kAnswerReserveMin, at most half
 int64_t answer_reserve(int64_t max_new) { return std::min(std::max(kAnswerReserveMin, max_new / 4), max_new / 2); }
 
+constexpr size_t kPromptEndTokens = 32;   // the prompt's last tokens a reply's start is read from (a forced call's
+                                          // opening among them)
+/// the text of a prompt's last tokens (where Gemma 4's chat form reads a reply's start)
+std::string last_tokens_text(const Tokenizer& tok, const std::vector<int32_t>& ids) {
+    const size_t n = std::min(ids.size(), kPromptEndTokens);
+    return tok.decode(std::vector<int32_t>(ids.end() - (ptrdiff_t) n, ids.end()));
+}
+
 }   // namespace
 
 Hold Service::turn(Cancel* cancel) {
@@ -289,9 +297,12 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
         const ChatForm::MediaTags tags = tok.form.media_tags();
         if (pictures && tags.image_pad.empty())
             throw RequestError("this model's chat template has no place for a picture");
-        const int32_t pad = tags.image_pad.empty() ? -1 : tok.encode(tags.image_pad, true)[0],
-                      start = tok.encode(tags.image_start, true)[0],
-                      vpad = tags.video_pad.empty() ? -1 : tok.encode(tags.video_pad, true)[0];
+        const auto tag_id = [&](const std::string& tag) { return tag.empty() ? -1 : tok.encode(tag, true)[0]; };
+        const auto tag_text = [&](const std::string& tag) {
+            return tag.empty() ? std::vector<int32_t>() : tok.encode(tag, false);
+        };
+        const MediaTokens media_tokens = {tag_id(tags.image_start), tag_id(tags.image_pad),   tag_id(tags.video_pad),
+                                          tag_id(tags.image_end),   tag_text(tags.image_pad), tag_text(tags.video_pad)};
         // an image URL is downloaded first, outside the turn: under it, a slow server held every other request; so
         // are a video's frames read
         std::vector<Medium> items;
@@ -321,30 +332,7 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
         // the records in prompt order: a picture's one, a video's one a group
         std::vector<int64_t> rows;
         for (const EncodedMedium& e : encoded) rows.insert(rows.end(), e.rows.begin(), e.rows.end());
-        // one pad per picture or video group -> one per row; only the markers the template (and
-        // ChatForm::video_text) write (right after their start tag) are media, the same text inside a message stays
-        // text
-        const std::vector<int32_t> literal = pad < 0 ? std::vector<int32_t>() : tok.encode(tags.image_pad, false),
-                                   vliteral = vpad < 0 ? std::vector<int32_t>() : tok.encode(tags.video_pad, false);
-        std::vector<int32_t> out;
-        size_t k = 0;
-        for (size_t j = 0; j < ids.size(); ++j) {
-            const int32_t t = ids[j];
-            const bool media_pad = t == pad || t == vpad;
-            if (media_pad && j > 0 && ids[j - 1] == start) {
-                if (k == rows.size()) throw RequestError("the prompt and its images do not match");
-                out.insert(out.end(), (size_t) rows[k], t);
-                ++k;
-            } else if (t == pad) {
-                out.insert(out.end(), literal.begin(), literal.end());
-            } else if (t == vpad) {
-                out.insert(out.end(), vliteral.begin(), vliteral.end());
-            } else {
-                out.push_back(t);
-            }
-        }
-        if (k != rows.size()) throw RequestError("the prompt and its images do not match");
-        ids = std::move(out);
+        ids = expand_media_pads(ids, media_tokens, rows);
     }
     int64_t ctx = engine->max_context();
     if (ctx <= 0) {
@@ -696,8 +684,9 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
     : s(svc), ids(p.ids), conversation(p.conversation), thinking(p.thinking), max_new(p.max_new), sampling(std::move(sampling_)), cancel(cancel_),
       force(std::move(force_)), sink(sink_),
       parser(make_output_parser(svc.tok.form, p.thinking, tools_, true, svc.opt.tool_call_recovery)),
-      detok(svc.tok), tr(trace), waiting(mono_s()), par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur),
-      rt(par ? own_rate : svc.rate), request_id(random_hex(12)) {
+      detok(svc.tok, last_tokens_text(svc.tok, p.ids), p.thinking, true), tr(trace), waiting(mono_s()),
+      par(svc.engine->batch() > 0), st(par ? own_st : svc.status.cur), rt(par ? own_rate : svc.rate),
+      request_id(random_hex(12)) {
     // the model card's sampling for this thinking state, then the config's block, then the Chat settings shared with
     // apps; the request's own fields win over all of them (a scored one, /v1/choose, reads the model's own logits)
     json defaults = model_card_sampling(s.opt.model_arch, thinking);
@@ -711,6 +700,14 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
             for (auto it = sampling.begin(); it != sampling.end(); ++it)
                 if (!it.value().is_null()) merged[it.key()] = it.value();
         sampling = std::move(merged);
+    }
+    if (!s.tok.suppress.empty() && s.engine->batch() == 0) {   // the file's never-sampled tokens, the client's bias
+                                                               // first
+        if (!sampling.is_object()) sampling = json::object();
+        json& bias = sampling[LaminaEngine::kBiasKey];
+        if (!bias.is_object()) bias = json::object();
+        for (const int32_t id : s.tok.suppress)
+            if (!bias.contains(std::to_string(id))) bias[std::to_string(id)] = -LaminaEngine::kBiasMax;
     }
     budget = thinking ? s.reasoning_budget(sampling) : std::nullopt;
     if (thinking && !budget && s.opt.answer_room && max_new && max_new >= kAnswerRoomMinCap) {
@@ -734,7 +731,7 @@ Service::Generation::Generation(Service& svc, const Prepared& p, const json& too
     const std::vector<std::string> stop_list = stop_strings(sampling);
     if (!stop_list.empty()) stops.emplace(stop_list);
     if (force && !thinking) {
-        if (s.tok.form.nemo_tools()) {
+        if (s.tok.form.mistral()) {
             // The same native token boundaries as the prefix appended in prepare().
             for (int32_t id : s.tok.encode(s.tok.form.to_model(*force, false), true))
                 for (auto& ev : parser->feed(detok.push(id))) opening.push_back(std::move(ev));
@@ -1271,7 +1268,7 @@ Service::Generation::Next Service::Generation::after_wrap() {
         text = std::string(kReasoningWrapUp) + force.value_or("");
     } else {
         // the answer's start after </think>: a blank line (none in the compact flavor)
-        const size_t blank = s.tok.form.compact_think() ? 0 : 2;
+        const size_t blank = s.tok.form.compact_think() || s.tok.form.mistral() ? 0 : 2;
         size_t nl = 0;
         for (auto it = tail.rbegin(); it != tail.rend() && *it == '\n'; ++it) ++nl;
         text = std::string(blank - std::min(blank, nl), '\n') + force.value_or("");

@@ -17,6 +17,14 @@ class GgufFile;
 class GgufModel;
 }   // namespace lamina
 
+namespace lamina::gemma4 {
+struct Geometry;
+}   // namespace lamina::gemma4
+
+namespace lamina::nemochonk {
+struct Geometry;
+}   // namespace lamina::nemochonk
+
 namespace lamina::core {
 struct ModelGeometry;
 class PackImage;
@@ -35,8 +43,8 @@ struct FileCheckOptions {
 FileCheckOptions file_check_options(const std::vector<std::string>& args);
 
 /// Why the engine refuses the model `path` names (any of its shards), from its files' headers alone: "" where it reads
-/// it.  The path the file's architecture picks (Qwen3.8-Flash-Next, Qwen3.6 / Qwen3.8-27B, Hy4-flash, Inkling 2) is
-/// the one asked, and an architecture none of them runs is said so.
+/// it.  The path the file's architecture picks (Qwen3.8-Flash-Next, Qwen3.6 / Qwen3.8-27B, Hy4-flash, Inkling 2,
+/// Gemma 4) is the one asked, and an architecture none of them runs is said so.
 std::string model_file_problem(const std::string& path, const FileCheckOptions& o = {});
 
 /// Each path's own part (its load calls it first): Qwen3.8-Flash-Next's from its shards (the PLE table's file too),
@@ -51,6 +59,17 @@ std::string qwen35_file_problem(const GgufModel& m, ModelGeometry* g = nullptr, 
 std::string hy4_file_problem(const GgufModel& m, const FileCheckOptions& o);
 /// Inkling 2's (inkling2, inkling2_loop)
 std::string inkling2_file_problem(const GgufModel& m, const FileCheckOptions& o = {});
+/// Gemma 4's (gemma4: E2B, E4B, 12B, 26B-A4B, 31B)
+std::string gemma4_file_problem(const GgufModel& m);
+/// NemoChonk's (nemochonk: Mistral 5 Nano): its trunk (the MTP block drafts alone)
+std::string nemochonk_file_problem(const GgufModel& m);
+/// Its MTP block for the model `m` of geometry `g`: the model file's own (head null), or an MTP head's file (unsloth's
+/// mtp-*.gguf), whose block g then takes in place of the file's own (nemochonk::join_mtp_head); "" where the engine
+/// drafts with it
+std::string nemochonk_mtp_problem(const GgufModel& m, const GgufModel* head, nemochonk::Geometry& g);
+/// Gemma 4's drafter `d` (gemma4-assistant) for the model of geometry `g`: its geometry, its heads on the kernels,
+/// its matrices' formats
+std::string gemma4_drafter_problem(const GgufModel& d, const gemma4::Geometry& g);
 
 /// Why the Qwen3.6 / Qwen3.8-27B path refuses the LoRA adapter whose GGUF is `adapter` for the model `model` (its
 /// load calls this first, its words): the adapter's own rules (general.type adapter, adapter.type lora, no aLoRA,

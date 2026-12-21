@@ -38,7 +38,10 @@ namespace {
 
 // llama-vocab.cpp's expressions for the pre-tokenizers (qwen35: LLAMA_VOCAB_PRE_TYPE_QWEN35; hy_v4: _HY_V4, three
 // in turn; inkling2: _GPT4O as llama.cpp writes it since it reads Inkling 2, \p{M} in its lookaheads, which an
-// earlier llama.cpp's lacks: the expression is passed to its unicode_regex_split as written here)
+// earlier llama.cpp's lacks: the expression is passed to its unicode_regex_split as written here; gemma4: _GEMMA4;
+// tekken-num3: _TEKKEN_NUM3's, which a later llama.cpp matches with its own expression engine over Unicode's letter
+// categories, where this build's std::regex path reads Lt, Lm and Lo as one class: a titlecase letter is lower case
+// to it too, upper case alone to the later one and here, so the random texts leave titlecase letters out for it)
 const char* kQwen35Regex =
     "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s"
     "\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
@@ -51,6 +54,11 @@ const char* kGpt4oRegex =
     "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL]"
     "[lL]|'[dD])?|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'"
     "[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const char* kLinesRegex = "[^\\n]+|[\\n]+";
+const char* kTekken3Regex =
+    "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}"
+    "\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+"
+    "[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
 struct Kind {
     PreTokenizer kind;
@@ -63,6 +71,8 @@ const std::vector<Kind>& kinds() {
         {PreTokenizer::Qwen35, "qwen35", {kQwen35Regex}},
         {PreTokenizer::HyV4, "hy_v4", {std::begin(kHyV4Regex), std::end(kHyV4Regex)}},
         {PreTokenizer::Gpt4o, "inkling2", {kGpt4oRegex}},
+        {PreTokenizer::Lines, "gemma4", {kLinesRegex}},
+        {PreTokenizer::Tekken3, "tekken-num3", {kTekken3Regex}},
     };
     return k;
 }
@@ -188,6 +198,20 @@ const std::vector<Case>& cases() {
          {"\xCC\x81", "A"}},
         {P::Gpt4o, "ÀB", {"À", "B"}},
         {P::Gpt4o, "a  b", {"a", " ", " b"}},
+        // tekken-num3: words by Unicode's cases, no contraction, a run of digits in threes from its end
+        {P::Tekken3, "HelloWorld HELLOworld", {"Hello", "World", " HELLOworld"}},
+        {P::Tekken3, "don't I'M", {"don", "'t", " I", "'M"}},
+        {P::Tekken3, "1234567 12345 x1000y", {"1", "234", "567", " ", "12", "345", " x", "1", "000", "y"}},
+        {P::Tekken3, "ÀB Àb aÀ", {"ÀB", " Àb", " a", "À"}},
+        {P::Tekken3, "x!\n/", {"x", "!\n/"}},
+        {P::Tekken3,
+         "a\xC7\x85"
+         "b",
+         {"a", "\xC7\x85"
+               "b"},
+         false},   // U+01C5, titlecase (Lt): upper case alone
+        {P::Lines, "a b\n\nc\r\n", {"a b", "\n\n", "c\r", "\n"}},
+        {P::Lines, "\n\xF0\x9F\xA6\x99 x", {"\n", "\xF0\x9F\xA6\x99 x"}},
     };
     return c;
 }
@@ -215,6 +239,8 @@ int check_cases() {
 }
 
 // ----------------------------------------------------------------------------------------------------------- tables
+constexpr int kTitlecaseLetters = 31;   // Lt's code points in Unicode 15.1
+
 int check_tables() {
     int bad = 0;
     auto their_upper = [](uint32_t cp) {
@@ -222,10 +248,17 @@ int check_tables() {
         const auto it = std::lower_bound(unicode_map_uppercase.begin(), unicode_map_uppercase.end(), cp, by_first);
         return it != unicode_map_uppercase.end() && it->first == cp ? it->second : cp;
     };
+    // a letter's case: Lu and Ll as llama.cpp's flags have them; Lt upper case here, another letter there
+    int titlecase = 0;
     for (uint32_t cp = 0; cp <= 0x110000; ++cp) {
         const unicode_cpt_flags f = unicode_cpt_flags_from_cpt(cp);
-        const uint16_t want = (uint16_t) (f.category_flag() | (f.is_whitespace ? kCpWhitespace : 0));
+        uint16_t want = (uint16_t) (f.category_flag() | (f.is_whitespace ? kCpWhitespace : 0) |
+                                    (f.is_uppercase ? kCpUpper : 0) | (f.is_lowercase ? kCpLower : 0));
         const uint16_t got = cp_class(cp);
+        if ((got & kCpUpper) && f.is_letter && !f.is_uppercase && !f.is_lowercase) {
+            want |= kCpUpper;
+            ++titlecase;
+        }
         const uint32_t lo = unicode_tolower(cp), up = their_upper(cp);
         if (got != want || cp_lower(cp) != lo || cp_upper(cp) != up) {
             if (++bad <= 10)
@@ -233,14 +266,19 @@ int check_tables() {
                             cp, got, want, cp_lower(cp), lo, cp_upper(cp), up);
         }
     }
+    if (titlecase != kTitlecaseLetters) {
+        std::printf("tables: %d titlecase letters, Unicode 15.1 has %d\n", titlecase, kTitlecaseLetters);
+        ++bad;
+    }
     std::printf("tables: 0x110001 code points, %d differ\n", bad);
     return bad;
 }
 
 // ----------------------------------------------------------------------------------------------------- random texts
 // code points by what they are to the expressions
-constexpr uint32_t kUpper[] = {'A',   'B',   'M',   'S',   'Z',   0xC0,    0xC9,
-                               0x391, 0x3A9, 0x410, 0x42F, 0x1C5, 0x10400, 0x1E900};
+constexpr uint32_t kTitlecase = 0x1C5;   // (Lt)
+constexpr uint32_t kUpper[] = {'A',   'B',   'M',   'S',   'Z',        0xC0,    0xC9,
+                               0x391, 0x3A9, 0x410, 0x42F, kTitlecase, 0x10400, 0x1E900};
 constexpr uint32_t kLower[] = {'a',  'd',  'e',  'l',   'm',   'r',   's',   't',   'v',    'z',
                                0xDF, 0xE9, 0xFF, 0x17F, 0x3B1, 0x3C9, 0x430, 0x44F, 0x10428};
 constexpr uint32_t kLetters[] = {0x2B0,  0x5D0,  0x627,  0x915,  0xE01,   0xAC00,  0x3400, 0x4E00,
@@ -270,9 +308,14 @@ const char* const kWords[] = {"'s",  "'S",  "'t",   "'re", "'Re",      "'rE",   
 
 struct Texts {
     std::mt19937_64 rng;
-    bool cut_ok;   ///< kCut may be used
+    bool cut_ok;         ///< kCut may be used
+    bool titlecase_ok;   ///< kTitlecase may be used (else 'A' in its place)
     size_t pick(size_t n) { return std::uniform_int_distribution<size_t>(0, n - 1)(rng); }
     template <size_t N> uint32_t from(const uint32_t (&a)[N]) { return a[pick(N)]; }
+    uint32_t upper() {
+        const uint32_t cp = from(kUpper);
+        return cp == kTitlecase && !titlecase_ok ? 'A' : cp;
+    }
     std::string next() {
         std::string s;
         const size_t atoms = 1 + pick(pick(5) == 0 ? 40 : 16);
@@ -281,7 +324,7 @@ struct Texts {
             const size_t what = pick(30);
             for (size_t k = 0; k < run; ++k) {
                 if (what < 5) put(s, from(kLower));
-                else if (what < 8) put(s, from(kUpper));
+                else if (what < 8) put(s, upper());
                 else if (what < 11) put(s, from(kLetters));
                 else if (what < 12) put(s, from(kMarks));
                 else if (what < 15) put(s, from(kNumbers));
@@ -302,7 +345,8 @@ int check_texts(size_t n, uint64_t seed) {
     int bad = 0;
     for (const Kind& k : kinds()) {
         std::seed_seq seq{(uint32_t) seed, (uint32_t) (seed >> 32), (uint32_t) k.kind};   // a stream per seed and kind
-        Texts gen{std::mt19937_64(seq), k.kind != PreTokenizer::HyV4 || sizeof(wchar_t) > 2};
+        Texts gen{std::mt19937_64(seq), k.kind != PreTokenizer::HyV4 || sizeof(wchar_t) > 2,
+                  k.kind != PreTokenizer::Tekken3};
         size_t differ = 0, failed = 0, pieces = 0, bytes = 0;
         for (size_t i = 0; i < n; ++i) {
             const std::string text = gen.next();
