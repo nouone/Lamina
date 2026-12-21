@@ -179,13 +179,13 @@ main { flex: 1; min-height: 0; display: flex; }
 .model-summary {
   /* the model, then its figures right after it (not pushed to the far side), a clear gap between */
   display: grid; grid-template-columns: fit-content(22rem) minmax(0, 1fr); align-items: center;
-  gap: 10px clamp(28px, 4vw, 64px); padding: 12px 16px;
+  gap: 10px clamp(28px, 4vw, 64px); padding: 12px;
   background: color-mix(in srgb, var(--st-surface) 35%, transparent);
 }
 .model-summary__identity { display: flex; align-items: flex-start; gap: 12px; min-width: 0; }
 .model-summary__identity > .st-icon { margin-top: 4px; }
 #monitor-model-info { flex-basis: 100%; }
-#state-live { grid-column: 1 / -1; border-top: 1px solid var(--st-line); padding: 5px 16px 0; }   /* inset both ends from the divider */
+#state-live { grid-column: 1 / -1; border-top: 1px solid var(--st-line); padding: 5px 0 0; }   /* starts where the card's other content does */
 
 .model-summary__head { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; }
 #monitor-model { margin: 0; font-size: var(--st-fs-lg); font-weight: var(--st-fw-medium, 500); line-height: 1.18; color: #7146b2; overflow-wrap: anywhere; }
@@ -215,7 +215,7 @@ main { flex: 1; min-height: 0; display: flex; }
   #state-progress[data-mode="flow"] .st-progress__bar { width: 100%; opacity: .45; }
 }
 .hardware { display: grid; gap: 6px; padding: 8px 12px 10px; }
-.hardware h2 { margin: 0; display: flex; align-items: center; gap: 10px; padding-inline: 5px; }
+.hardware h2 { margin: 0; display: flex; align-items: center; gap: 10px; }
 /* system metrics sit in the title row right after the Hardware title: miniature of the model-summary
    statistics — muted 10px label over a semibold 12px value, thin dividers between, compact spacing */
 .hardware-metrics { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; font-weight: var(--st-fw-regular); }
@@ -520,14 +520,14 @@ main { flex: 1; min-height: 0; display: flex; }
 .gpu-load__pct { min-width: 3.2em; text-align: right; color: var(--gpu-color, var(--st-ink)); font-weight: var(--st-fw-semibold); }
 /* conversation cache: one line per tier (name, usage, short bar), its chats under it */
 .cache-tiers { gap: 12px; }
-.cache-tier__head { align-items: center; gap: 12px; padding-inline: 6px; }
+.cache-tier__head { align-items: center; gap: 12px; }
 .cache-tier__name { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .cache-tier__track { display: block; width: 64px; flex: none; margin-top: 0; }
 .cache-tier__used { font-size: var(--st-fs-xs); }
 .req-unit { margin-left: .3em; font: var(--st-fw-regular) var(--st-fs-sm) var(--st-font); color: var(--st-ink-muted); }
 .cache-tier__fill { display: block; }
 .cache-group { list-style: none; margin: 2px 0 0; padding: 0; }
-.cache-group li { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 2px 6px; border-radius: 6px;
+.cache-group li { display: flex; align-items: center; gap: 8px; min-height: 28px; padding: 2px 6px; margin-inline: -6px; border-radius: 6px;
   font: 12px/1.4 var(--st-font-mono); }
 .cache-group li:hover { background: var(--st-surface-2); }
 .cache-group .cache-pill-title { flex: 1 1 auto; min-width: 0; padding: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -621,7 +621,7 @@ main { flex: 1; min-height: 0; display: flex; }
 .cache-dots { flex: none; width: 14px; margin-inline-start: -4px; display: inline-flex; align-items: center; gap: 3px; }
 .cache-group .cache-dot--disk { background: var(--st-ink-muted) !important; opacity: .7; animation: none !important; }
 /* tier icons in the cache list (replacing the dots): chip violet, RAM stick orange, disk grey */
-.cache-dots { width: 34px; margin-inline-start: 0; gap: 4px; }   /* icons start where the tier's name does */
+.cache-dots { width: 34px; margin-inline-start: 0; gap: 4px; }   /* every card's content starts at its padding: icons, names, devices */
 .cache-icon { width: 16px; height: 16px; flex: none; fill: none; color: var(--st-ink-muted); stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .cache-icon--gpu { color: var(--st-nvidia); }
 .cache-icon--ram { color: var(--st-warn); }
