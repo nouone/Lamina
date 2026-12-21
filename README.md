@@ -23,21 +23,50 @@ Support for other quants may be added upon request.
 
 Everything upstream had on 2026-12-21, and:
 
+**Models and speed**
+
 - **Mistral 5 Nano (NemoChonk) on GPUs that do not hold it.** The experts used most sit on one or two GPUs and the CPU
   computes the others, with drafts from the model file's MTP block. On an RTX 3090 and an RTX 5070 Ti the MXFP4 file
   generates about 125 tokens per second with 262,144 tokens of context. The engine is Khoa1661-TDK's, with parts of
   Alesha's Strata and this fork's own kernels: [docs/NEMOCHONK.md](docs/NEMOCHONK.md).
-- **Learned expert placement.** The server counts which experts your chats use and puts those on the GPUs at the next
-  start. On the same PC generation went from 123 to 128 tokens per second:
+- **Learned expert placement for Mistral 5 Nano.** The server counts which experts your chats use and puts those on the
+  GPUs at the next start. On the same PC generation went from 123 to 128 tokens per second:
   [docs/NEMOCHONK.md](docs/NEMOCHONK.md#learned-placement).
-- **Several models from one server**, one loaded at a time, picked by a request's `model` or in the web app:
-  [docs/USING.md](docs/USING.md#several-models).
-- **Conversations that survive a restart**, with titles, and controls in the Monitor to rename and delete them:
-  [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md).
-- **Changing the thinking level keeps the cached conversation**:
-  [below](#cache-preserving-reasoning-effort-switching).
+- **Safer tool calls for Mistral 5 Nano.** A call that was cut off, has invalid arguments or names an unknown tool is
+  never run, nor is one the model only quotes in its text.
+
+**Serving**
+
+- **Several models from one server**, one loaded at a time, picked by a request's `model` or in the web app's model
+  picker: [docs/USING.md](docs/USING.md#several-models).
+- **Loading on the first request for models that read pictures too.** Upstream's `--lazy-load` is for text alone.
+- **Changing the thinking level keeps the cached conversation** on Inkling 2 Mini and with the fixed Flash-Next template
+  too: [below](#cache-preserving-reasoning-effort-switching).
+
+**Conversations**
+
+- **They survive a restart.** On Qwen3.8-Flash-Next and Qwen4-35B-A3B they are saved to disk and read back, with a choice
+  of RAM, disk or both: [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md).
+- **Each has an identity**, from the client's own id or its opening, on all three chat APIs.
+- **Each gets a title**, written by the loaded model where it can, and a name you set wins over it.
+- **You can delete one for good**, from RAM and disk. Clients can do all of this over HTTP and look up in `GET /props`
+  what the server supports.
+
+**The Monitor page**
+
+- **A conversation cache card** lists every chat under VRAM, RAM or disk, with sizes and when it was last used. Rename or
+  evict one there.
+- **Recent requests** show new and reused tokens, mark cache misses, and highlight the chat a request belongs to.
+- **A hardware card** has each GPU's memory, load, temperature, power and PCIe link beside the CPU, RAM and disk.
+- **A summary on top** shows the model, its quant, context and K/V format, average speeds and how much the cache saved.
+
+**Tools**
+
 - **`tools/gguf_audit.py`** checks a re-uploaded model file against its source:
   [docs/SETUP.md](docs/SETUP.md#checking-a-re-uploaded-model-file).
+- **`lamina bench --foreign`** measures another program's OpenAI-compatible server with the same requests:
+  [docs/PARAMETERS.md](docs/PARAMETERS.md#the-commands-own-options).
+- **Notes on Qwen4-35B-A3B's updated MTP layer**, with measured speeds: [FORK.md](FORK.md).
 
 [FORK.md](FORK.md) has the details and what differs from upstream.
 

@@ -44,6 +44,7 @@ concise command reference, and return here for defaults and trade-offs.
 | `--long` | `bench` | Also a prompt of ~32K tokens. |
 | `--think` | `bench` | Enable thinking; it is off by default for short, comparable answers. |
 | `--out DIR` | `bench` | Where the report's folder goes. |
+| `--foreign` | `bench` | With `--url`: the server is another program's (llama.cpp, vLLM and the like). Only the timed chat requests run; machine details are left out. |
 | `--compare OLD [NEW]` | `bench` | Compare this run with OLD, or compare OLD with NEW without running tests. |
 
 ## The server's options
@@ -121,7 +122,7 @@ concise command reference, and return here for defaults and trade-offs.
 
 | Option | Key | Default | What it does |
 | --- | --- | --- | --- |
-| `--lazy-load` (`--lazy`) | `lazy_load` | off | Start without the model: the first request loads it. |
+| `--lazy-load` (`--lazy`) | `lazy_load` | off | Start without the model: the first request loads it, with its image encoder if it has one. |
 | `--idle-unload-s S` (`--idle-unload`) | `idle_unload_s` | 0: never | Unload after S idle seconds. The next request loads the model again. |
 | `--min-free-vram-mib N` | `min_free_vram_mib` | 0 | Load an unloaded model only when N MiB of VRAM are free (waiting up to 15 s), else answer 503. |
 | `--before-load CMD` | `before_load` | | Run a command before loading, such as unloading another server. Use a JSON list for a program and arguments. |

@@ -7,12 +7,16 @@ page lists what the fork adds.
 
 | Addition | What it does | Docs |
 | --- | --- | --- |
-| effort_position end | Changing only the reasoning effort keeps the cached conversation: the effort instruction moves to a trailing turn before the answer, for Qwen-form templates (Flash-Next's fixed template, Qwen4) and Inkling 2's native one. | [README](README.md#cache-preserving-reasoning-effort-switching), [PARAMETERS.md](docs/PARAMETERS.md) |
-| Conversation cache | Conversations that survive a restart, a conversation id per client conversation, titles, and the Monitor's card to see, rename and delete them; the Monitor's glass header restored. | [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md) |
+| Thinking level and the cache | `"effort_position": "end"`, which keeps the cached conversation when only the reasoning effort changes, works with Inkling 2's native template too, and the fixed Flash-Next template no longer rewrites the history on a change. | [README](README.md#cache-preserving-reasoning-effort-switching), [PARAMETERS.md](docs/PARAMETERS.md) |
+| Conversation cache | Conversations saved to disk that survive a restart (Flash-Next and Qwen4), an id per conversation on all three chat APIs, titles, names, and deletion, with HTTP endpoints for clients. | [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md) |
+| Monitor | The conversation cache card (each chat by tier, rename, evict), a hardware card for every GPU, a model summary with average speeds and cache reuse, cache misses and new tokens in Recent requests, and the quant read from the model's name. | [docs/USING.md](docs/USING.md#the-web-app) |
 | Mistral 5 Nano (NemoChonk) | An engine that keeps the experts used most on one or two GPUs and computes the others on the CPU, with drafts from the file's MTP block. Written by Khoa1661-TDK, with Alesha's dense path. | [docs/NEMOCHONK.md](docs/NEMOCHONK.md) |
 | Learned expert placement | The engine counts which experts this PC's chats use and fills the GPUs by it at the next start. Mistral 5 Nano uses it. | [docs/NEMOCHONK.md](docs/NEMOCHONK.md#learned-placement) |
 | Several models | One server lists several models and loads one at a time, by a request's `model` or the web app's picker. | [docs/USING.md](docs/USING.md#several-models) |
-| Tools | `tools/gguf_audit.py`, which checks a re-uploaded GGUF against its source, and a fix to `tools/ab_engine.py`. | [SETUP.md](docs/SETUP.md#checking-a-re-uploaded-model-file) |
+| Lazy loading | `--lazy-load` works for a model with an image encoder too; upstream's is text only. | [docs/USING.md](docs/USING.md#sharing-the-gpu) |
+| Mistral tool calls | A call that is cut off, has invalid arguments, names an unknown tool or is only quoted in text is not run. | |
+| Tools | `tools/gguf_audit.py`, which checks a re-uploaded GGUF against its source; `lamina bench --foreign`, for another program's server; a fix to `tools/ab_engine.py`. | [SETUP.md](docs/SETUP.md#checking-a-re-uploaded-model-file), [PARAMETERS.md](docs/PARAMETERS.md#the-commands-own-options) |
+| Upstream watch | A daily GitHub workflow that opens an issue when upstream has commits this fork lacks. | |
 
 The effort change stands on v0.5 alone. The merge of upstream's `main` of 2026-12-09 carries the conversation cache onto
 upstream's reworked prompt cache (start functions, pinned-aware buffers, a disk tier written ahead); its commit message lists what moved where.

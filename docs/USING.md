@@ -12,7 +12,8 @@ learned about the experts first. Every option, the server's and the engine's: [P
 `http://127.0.0.1:8081/`: **Chat** (with pictures and videos: files, uploaded once, or links to them dropped from
 another page or pasted, which the browser shows from its own cache and the server fetches only in the turn they are
 new; the thinking level, MCP tools, chats kept in the browser, their links too),
-**Monitor** (what the engine is doing, the last requests, the GPUs, CPU and RAM) and **About** (the addresses to give
+**Monitor** (the model and its average speeds, what the engine is doing, the cached conversations by VRAM, RAM and disk
+with rename and evict, the last requests with their cache misses, the GPUs, CPU, RAM and disk) and **About** (the addresses to give
 clients, the settings). Its **Model settings** card changes a few settings of the running server and saves them into
 its config file ([below](#the-config)).
 

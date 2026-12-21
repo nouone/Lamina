@@ -77,10 +77,11 @@ Internal requests (a title's generation) read the cache and write nothing to it.
 
 Lamina names a conversation at its first request, from its opening and before the reply starts. This needs no disk
 folder: with conversations in RAM alone they are titled and can be renamed too, and only deleting one needs the disk
-tier. On the Qwen3.6 and Qwen3.8-27B engine the loaded model writes the title in a short side generation of at most 512 cells, which touches neither the conversation cache nor the
-API; elsewhere, and when that generation cannot run (batch slots, a live image context, no room for its state, an
-unusable answer), the title is a preview of the opening. A name set by hand always wins, and a failed attempt is not
-retried.
+tier. On the Qwen3.6 and Qwen3.8-27B engine the loaded model writes the title in a short side generation of at most
+512 cells, which touches neither the conversation cache nor the API. Flash-Next's engine path runs it as a short
+request kept out of the cache, and the other engines are asked for it in the same way. When that generation cannot run
+(batch slots, a live image context, no room for its state, an unusable answer), the title is a preview of the opening.
+A name set by hand always wins, and a failed attempt is not retried.
 
 Titles and names are kept in `conversation-titles.json`, `conversation-titles-manual.json` and the files beside them,
 in `LAMINA_CONVERSATION_METADATA_DIR`, by default `%LOCALAPPDATA%\Lamina` on Windows, `$XDG_DATA_HOME/lamina` or
