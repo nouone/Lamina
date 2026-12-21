@@ -80,7 +80,7 @@ void responses_ready(std::shared_ptr<Exchange> xp, const json& req, std::vector<
 
 void post_responses(std::shared_ptr<Exchange> xp, json req) {
     Exchange& x = *xp;
-    Service& svc = x.svc;
+    Service& svc = *x.svc;
     std::optional<std::vector<json>> title;
     try {
         if (svc.opt.codex_thread_titles) title = responses::thread_title_events(req, svc.model_for(req));
@@ -186,7 +186,7 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
             if (!emit(e)) return;
         json done;
         bool gone = false;
-        x.svc.run(p, tools, req, *x.cancel, std::nullopt, [&](SinkKind kind, const json& v, const Event* ev) -> bool {
+        x.svc->run(p, tools, req, *x.cancel, std::nullopt, [&](SinkKind kind, const json& v, const Event* ev) -> bool {
             if (kind == SinkKind::kPing) return out(nullptr) || !(gone = true);
             if (kind == SinkKind::kEvent) {
                 for (const auto& e : asm_->feed(*ev))
@@ -254,7 +254,7 @@ void post_responses(std::shared_ptr<Exchange> xp, json req) {
             });
             if (gone) {
                 x.note({{"outcome", "disconnected"}});
-                x.svc.note_client_disconnect(*x.cancel);
+                x.svc->note_client_disconnect(*x.cancel);
             }
         } catch (...) {   // mid-stream: response.failed, then the stream ends
             const auto err = stream_error(current_failure());

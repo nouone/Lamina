@@ -603,6 +603,11 @@ int main() {
             rc::apply({{"gpu", {0, 2}}, {"args", {"--native", "m.gguf"}}}, {{"vram_reserve_mib", 900}}).first;
         CHECK((listed["gpu"] == json{0, 2}) &&
               (listed["args"] == json{"--native", "m.gguf", "--vram-reserve-mib", "900"}));
+        // lazy_load beside a "vision" section: the Settings view takes it (the encoder starts with the model on the
+        // first request, Service::ensure_loaded); null clears it back to the default
+        const json with_vision = {{"args", {"--native", "m.gguf"}}, {"vision", json{{"mmproj", "p.gguf"}}}};
+        CHECK(rc::apply(with_vision, {{"lazy_load", true}}).first["lazy_load"] == true);
+        CHECK(rc::value_of(rc::apply(with_vision, {{"lazy_load", nullptr}}).first, "lazy_load").is_null());
     }
 
     {   // Inkling 2's drafter in either layout: unsloth's first (the window as the checkpoint counts it) and mainline

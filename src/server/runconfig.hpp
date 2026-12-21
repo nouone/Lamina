@@ -78,7 +78,8 @@ json saved(const json& live, const FileSettings& file, std::vector<std::string>&
 /// `v` as `e` takes it - its type, its range or its choices, the rule every source of it checks (a config's and the
 /// command line's at the start too) - or a RequestError that calls it `name`; null passes (the default)
 json checked(const Editable& e, const json& v, const std::string& name);
-/// the value to store for `key` (checked, and lazy_load refused for a model that reads images), or a RequestError
+/// the value to store for `key` (checked; lazy_load is allowed with a "vision" section: the encoder starts with
+/// the model on the first request), or a RequestError
 /// naming what is expected; null removes the key (its default)
 json check(const std::string& key, const json& v, const json& cfg);
 /// the config with `changes` ({key: value or null}) made, and the keys that changed. Every value is checked first,

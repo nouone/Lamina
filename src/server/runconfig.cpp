@@ -63,7 +63,8 @@ const std::vector<Editable> kEditable = {
      false},
     {"aliases", "names", "", {}, "Other model names the server lists and answers to (comma-separated)"},
     {"idle_unload_s", "rule", "", {}, "Unload the model after this many seconds without requests (0 or empty: never)"},
-    {"lazy_load", "bool", "", {}, "Start without loading the model; the first request loads it (text only)", false},
+    {"lazy_load", "bool", "", {},
+     "Start without loading the model; the first request loads it (an image encoder starts with the model)", false},
     {"engine_silence_s",
      "rule",
      "",
@@ -630,14 +631,12 @@ json checked(const Editable& e, const json& v, const std::string& name) {
     return sampling && !rule.integer ? as_float(n) : n;
 }
 
-json check(const std::string& key, const json& v, const json& cfg) {
+json check(const std::string& key, const json& v, const json& /*cfg*/) {
     const Editable* e = spec(key);
     if (e == nullptr)
         throw RequestError(py_repr_str(key) + " cannot be changed here (only the keys the Settings view lists)");
-    json out = checked(*e, v, key);
-    if (key == "lazy_load" && out == true && truthy(jget(cfg, "vision")))
-        throw RequestError("lazy_load: lazy loading is text-only, and this model reads images (\"vision\")");
-    return out;
+    return checked(*e, v, key);   // (a model with a "vision" section lazy-loads too: Service::ensure_loaded starts
+                                  // the encoder before the engine, the order a normal start takes)
 }
 
 std::pair<json, std::vector<std::string>> apply(const json& cfg, const json& changes) {

@@ -19,9 +19,14 @@ namespace prometheus {
 class Latencies;
 }
 
+class ModelRouter;
+
 class HttpServer {
 public:
     explicit HttpServer(Service& svc);
+    /// a routed server (model_router.hpp): several models, one loaded at a time, chosen by each request's "model".
+    /// No model is bound yet; `site` are the server-level options a model-less answer reads
+    HttpServer(ModelRouter& router, ServiceOptions site);
     ~HttpServer();
     /// listens on host:port (port 0: one the OS picks); std::runtime_error with the reason when it cannot
     void bind(const std::string& host, int port);
@@ -30,9 +35,16 @@ public:
     void start();
     void stop();
     std::shared_ptr<prometheus::Latencies> latencies;
+    /// the server-level options a request reads before any model is bound (the API key, CORS, the Host check)
+    const ServiceOptions& site() const { return site_; }
+    /// the router of a routed server; null on the one-model server
+    ModelRouter* router() const { return router_; }
 
 private:
-    Service& svc_;
+    void wire();
+    Service* svc_ = nullptr;
+    ModelRouter* router_ = nullptr;
+    ServiceOptions site_;
     std::unique_ptr<httplib::Server> http_;
     std::thread thread_;
     int port_ = 0;

@@ -26,7 +26,7 @@ std::optional<json> stream_error(const Failure& f) {
 
 void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
     Exchange& x = *xp;
-    Service& svc = x.svc;
+    Service& svc = *x.svc;
     req = svc.with_shared(req, "anthropic");
     Converted conv = anthropic_to_messages(req, svc.convert_options());
     json messages = std::move(conv.messages), tools = std::move(conv.tools);
@@ -50,7 +50,7 @@ void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
     debug_request("anthropic", req, messages, tools, p.max_new, p.thinking, p.ids.size());
     auto produce = [xp, req, p, tools, force](const EventSink& out) {
         Exchange& x = *xp;
-        anthropic_events(x.svc, req, p, tools, *x.cancel, force, [&](const std::string* name, const json* e) {
+        anthropic_events(*x.svc, req, p, tools, *x.cancel, force, [&](const std::string* name, const json* e) {
             if (e != nullptr) x.capture("anthropic", *e);
             return out(name, e);
         });
@@ -81,7 +81,7 @@ void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
             });
             if (gone) {
                 x.note({{"outcome", "disconnected"}});
-                x.svc.note_client_disconnect(*x.cancel);
+                x.svc->note_client_disconnect(*x.cancel);
             }
         } catch (...) {   // mid-stream: Anthropic's error event
             const std::optional<json> err = stream_error(current_failure());
@@ -94,7 +94,7 @@ void post_anthropic(std::shared_ptr<Exchange> xp, json req) {
 void post_count_tokens(Exchange& x, json req) {
     // Anthropic's token count (Claude Code's context figures):
     // the prompt this server would read, rendered and tokenized
-    Service& svc = x.svc;
+    Service& svc = *x.svc;
     req = svc.with_shared(req, "anthropic");
     Converted conv = anthropic_to_messages(req, svc.convert_options());
     stop_strings(req);

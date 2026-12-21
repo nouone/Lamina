@@ -63,6 +63,43 @@ main { flex: 1; min-height: 0; display: flex; }
 .st-header .st-tabs { margin-left: var(--st-s-4); }   /* the view switcher: a pill group (Dec 2026 redesign, below) */
 #drawer-close .st-icon { transform: rotate(-90deg); }
 
+/* ---------------------------------------------------------------- the header's model picker (a routed server) */
+.model-wrap { position: relative; display: flex; align-items: center; }
+/* the same box as a view tab (.st-tab: 36px, 0 14px, radius 10, no border), bold ink like the selected tab */
+.model-pick { display: inline-flex; align-items: center; gap: 8px; height: 36px; padding: 0 14px;
+  border: 0; border-radius: 8px; background: transparent; color: var(--st-ink);
+  font: 700 var(--st-fs-md)/1 var(--st-font); cursor: pointer; }
+.model-pick:hover { background: var(--st-surface-2); }
+.model-pick[aria-expanded="true"] { background: var(--st-surface); box-shadow: var(--st-sh-card); }
+/* a swap in flight: a yellow dot blinks in front; the text does not blink and keeps its resting colour (no border change) */
+.model-pick[data-loading]::before { content: ""; flex: none; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--st-warn); animation: blink 1s steps(2) infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .model-pick[data-loading]::before { animation: none; }
+}
+.model-menu { position: absolute; top: calc(100% + 8px); left: 0; min-width: 300px; padding: 6px;
+  border: 1px solid var(--st-line); border-radius: var(--st-r-md); background: var(--st-surface);
+  box-shadow: var(--st-sh-pop); z-index: 30; }
+.model-row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 4px 12px; padding: 10px;
+  border-radius: 10px; }
+.model-row + .model-row { border-top: 1px solid var(--st-line-soft); }
+.model-row[data-state="loaded"] { background: var(--st-accent-tint); }
+.model-row__name { font: 700 var(--st-fs-md)/1.2 var(--st-font); color: var(--st-ink); }
+.model-row__quant { padding: 2px 8px; border: 1px solid var(--st-line); border-radius: var(--st-r-pill);
+  background: var(--st-surface-2); color: var(--st-ink-muted); font-size: var(--st-fs-xs); font-weight: 500; }   /* the card's quant pill (.model-summary__quant), moved into the row */
+.model-row__facts { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px;
+  font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.model-row__facts b { color: var(--st-ink-soft); font-weight: 600; }
+.model-row__dot { width: 8px; height: 8px; border-radius: 50%; background: var(--st-line); }
+.model-row[data-state="loaded"] .model-row__dot { background: var(--st-accent); }
+.model-row[data-state="loaded"] .model-row__name { color: #7146b2; }
+[data-theme="dark"] .model-row[data-state="loaded"] .model-row__name { color: var(--st-cache-gpu); }
+.model-row[data-state="loading"] .model-row__dot { background: var(--st-warn); }
+.model-row[data-state="failed"] .model-row__dot { background: var(--st-danger); }
+.model-row__pick { font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
+.model-row[data-state="loaded"] .model-row__pick { color: var(--st-accent-text); font-weight: 600; }
+.model-row__why { grid-column: 1 / -1; font-size: var(--st-fs-xs); color: var(--st-danger-text); }
+
 /* ---------------------------------------------------------------- chat */
 .chat-scroll { flex: 1; min-height: 0; overflow-y: auto; }
 .chat { max-width: 860px; margin: 0 auto; padding: var(--st-s-8) var(--st-s-6) var(--st-s-6); display: flex;
@@ -148,6 +185,8 @@ main { flex: 1; min-height: 0; display: flex; }
 .model-summary__head { display: flex; align-items: center; flex-wrap: wrap; gap: 2px 12px; }
 #monitor-model { margin: 0; font-size: clamp(1.05rem, 2vw, 1.5rem); line-height: 1.18; color: #7146b2; overflow-wrap: anywhere; }
 [data-theme="dark"] #monitor-model { color: var(--st-cache-gpu); }
+/* nothing loaded: the heading is the bare word "Model", in the muted ink (the violet belongs to a real model) */
+#monitor-model.is-generic { color: var(--st-ink-soft); }
 .model-summary__quant {
   padding: 2px 8px; border: 1px solid var(--st-line); border-radius: var(--st-r-pill);
   background: var(--st-surface-2); color: var(--st-ink-muted); font-size: var(--st-fs-xs);

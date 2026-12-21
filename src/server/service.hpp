@@ -176,6 +176,9 @@ public:
     // ---- state
     std::shared_ptr<Engine> engine;
     const Tokenizer& tok;
+    /// what the Service borrows and must outlive it: on a routed server the tokenizer, so that a model the router
+    /// has dropped from its own table still has its vocabulary while a request's Service is alive
+    std::shared_ptr<void> keep;
     std::shared_ptr<ChatTemplate> tpl;
     std::string model;
     /// The conversation cache's snapshot tier folder (the engine's --conversation-spill-dir): where the

@@ -95,7 +95,7 @@ bool valid_utf8(const std::string& s) {
 
 void post_openai(std::shared_ptr<Exchange> xp, json req) {
     Exchange& x = *xp;
-    Service& svc = x.svc;
+    Service& svc = *x.svc;
     req = svc.with_shared(req, "openai");
     json bias = normalize_bias(jget(req, "logit_bias"), svc.tok.n_vocab());   // a bad one: a 400 before the model loads
     Converted conv = openai_to_messages(req, svc.convert_options());
@@ -172,11 +172,11 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
             StructuredBuffer buf(keep_validator.get(), captured);
             const ChunkSink in = buf.sink();
             bool gone = false;
-            openai_chunks(x.svc, req, p, tools, *x.cancel, nullptr, force,
+            openai_chunks(*x.svc, req, p, tools, *x.cancel, nullptr, force,
                           [&](const json* c) { return in(c) || !(gone = true); });
             if (!gone) buf.finish();
         } else {
-            openai_chunks(x.svc, req, p, tools, *x.cancel, use_mcp ? runner.get() : nullptr, force, captured);
+            openai_chunks(*x.svc, req, p, tools, *x.cancel, use_mcp ? runner.get() : nullptr, force, captured);
         }
     };
     if (!truthy(jget(req, "stream"))) {
@@ -204,7 +204,7 @@ void post_openai(std::shared_ptr<Exchange> xp, json req) {
             });
             if (gone) {
                 x.note({{"outcome", "disconnected"}});
-                x.svc.note_client_disconnect(*x.cancel);   // the client went away: the engine stops
+                x.svc->note_client_disconnect(*x.cancel);   // the client went away: the engine stops
                 return;
             }
             write(sink, "data: [DONE]\n\n");
@@ -224,14 +224,14 @@ void post_tokenize(Exchange& x, const json& req) {
     if (!content.is_string()) throw RequestError("content must be a string");
     const json& special = jget(req, "parse_special");
     const std::vector<int32_t> ids =
-        x.svc.tok.encode(content.get<std::string>(), !special.is_boolean() || special.get<bool>());
+        x.svc->tok.encode(content.get<std::string>(), !special.is_boolean() || special.get<bool>());
     json tokens = json::array();
     for (const int32_t id : ids) {
         if (!truthy(jget(req, "with_pieces"))) {
             tokens.push_back(id);
             continue;
         }
-        const std::string& piece = x.svc.tok.token_bytes(id);
+        const std::string& piece = x.svc->tok.token_bytes(id);
         json bytes = json::array();
         for (const char c : piece) bytes.push_back((int) (unsigned char) c);
         tokens.push_back({{"id", id}, {"piece", valid_utf8(piece) ? json(piece) : bytes}});
@@ -245,17 +245,17 @@ void post_detokenize(Exchange& x, const json& req) {
     if (!tokens.is_array()) throw RequestError("tokens must be a list of token ids");
     std::vector<int32_t> ids;
     for (const json& t : tokens) {
-        if (!t.is_number_integer() || t.get<int64_t>() < 0 || t.get<int64_t>() >= x.svc.tok.n_vocab())
-            throw RequestError("tokens must be a list of token ids below " + std::to_string(x.svc.tok.n_vocab()));
+        if (!t.is_number_integer() || t.get<int64_t>() < 0 || t.get<int64_t>() >= x.svc->tok.n_vocab())
+            throw RequestError("tokens must be a list of token ids below " + std::to_string(x.svc->tok.n_vocab()));
         ids.push_back((int32_t) t.get<int64_t>());
     }
-    x.reply(200, {{"content", x.svc.tok.decode(ids)}});
+    x.reply(200, {{"content", x.svc->tok.decode(ids)}});
 }
 
 void post_apply_template(Exchange& x, json req) {
     // llama-server's: the prompt a chat request is read as (its messages, tools, response format and template
     // variables, as POST /v1/chat/completions takes them)
-    Service& svc = x.svc;
+    Service& svc = *x.svc;
     req = svc.with_shared(req, "openai");
     Converted conv = openai_to_messages(req, svc.convert_options());
     if (tool_choice_of(jget(req, "tool_choice")).first == "none") conv.tools = nullptr;
@@ -266,9 +266,9 @@ void post_apply_template(Exchange& x, json req) {
 }
 
 void post_choose(Exchange& x, const json& req) {
-    x.no_local_images(openai_to_messages(req, x.svc.convert_options()).messages);
+    x.no_local_images(openai_to_messages(req, x.svc->convert_options()).messages);
     Cancel& cancel = x.watch_client();
-    x.reply(200, x.svc.choose(req, cancel));
+    x.reply(200, x.svc->choose(req, cancel));
 }
 
 }   // namespace lamina::http

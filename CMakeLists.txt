@@ -386,6 +386,10 @@ if(LAMINA_ENABLE_CUDA)
   # rejected, capacity evicts LRU (CPU only)
   add_executable(conversation_persistence_test tests/core/conversation_persistence_test.cpp)
   target_link_libraries(conversation_persistence_test PRIVATE lamina_engine)
+  # the persistent snapshot tier as integrated into SequenceCache: park eviction writes snapshots, a later
+  # prompt restores one, restart recovery, foreign fingerprints rejected (CPU only, fake engine)
+  add_executable(sequence_cache_spill_test tests/core/sequence_cache_spill_test.cpp)
+  target_link_libraries(sequence_cache_spill_test PRIVATE lamina_engine)
   # the prompt cache's pinned buffers for a run's checkpoints inside it, where the chains hold them all (a CUDA device)
   add_executable(prompt_cache_pinned_test tests/core/prompt_cache_pinned_test.cpp)
   target_link_libraries(prompt_cache_pinned_test PRIVATE lamina_engine)
@@ -482,6 +486,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME prompt_cache_spread_test COMMAND prompt_cache_spread_test)
     add_test(NAME conversation_cache_test COMMAND conversation_cache_test)
     add_test(NAME conversation_persistence_test COMMAND conversation_persistence_test)
+    add_test(NAME sequence_cache_spill_test COMMAND sequence_cache_spill_test)
     add_test(NAME prompt_cache_pinned_test COMMAND prompt_cache_pinned_test)
     set_tests_properties(prompt_cache_pinned_test PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME prompt_cache_poison_test COMMAND prompt_cache_poison_test)
@@ -1235,7 +1240,7 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_library(lamina_server_core STATIC src/server/api.cpp src/server/bench.cpp src/server/config.cpp
                 src/server/engine.cpp src/server/engine_batch.cpp src/server/family.cpp src/server/http_anthropic.cpp src/server/http_client.cpp src/server/http_exchange.cpp
                 src/server/http_openai.cpp src/server/http_responses.cpp src/server/http_server.cpp
-                src/server/images.cpp src/server/keepawake.cpp src/server/mcp.cpp src/server/media_cache.cpp src/server/model_config.cpp
+                src/server/images.cpp src/server/keepawake.cpp src/server/mcp.cpp src/server/media_cache.cpp src/server/model_config.cpp src/server/model_router.cpp
                 src/server/net.cpp src/server/params.cpp src/server/process.cpp src/server/prometheus.cpp src/server/remote_model.cpp
                 src/server/responses.cpp src/server/runconfig.cpp src/server/service.cpp src/server/service_run.cpp
                 src/server/conversation_titles.cpp
@@ -1261,6 +1266,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
     add_executable(model_config_test tests/server/model_config_test.cpp)
     target_link_libraries(model_config_test PRIVATE lamina_server_core)
     add_test(NAME model_config_test COMMAND model_config_test)
+    # the one-loaded-model router's turn rule (CPU only, no engine: the load hook is a lambda)
+    add_executable(model_router_test tests/server/model_router_test.cpp)
+    target_link_libraries(model_router_test PRIVATE lamina_server_core)
+    add_test(NAME model_router_test COMMAND model_router_test)
     # the config's effort_position reaching the engine, on a synthetic vocabulary (CPU only)
     add_executable(effort_end_config_test tests/server/effort_end_config_test.cpp)
     target_link_libraries(effort_end_config_test PRIVATE lamina_server_core)

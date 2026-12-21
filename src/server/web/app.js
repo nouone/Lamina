@@ -118,13 +118,122 @@ async function loadHealth() {
     $("attach-btn").title = health.videos ? "Attach a text file, a picture or a video (or drop it, or a link to one, here)"
                           : health.images ? "Attach a text file or a picture (or drop it, or a link to one, here)"
                                           : "Attach a text file (or drop it here)";
-    $("chat-empty-sub").textContent = `${health.model} runs on this PC. Nothing leaves it.`;
+    $("chat-empty-sub").textContent = `${health.model || "No model"} runs on this PC. Nothing leaves it.`;
     $("tab-btn-images").hidden = !health.image_generation;
     if (location.hash === "#images" && health.image_generation) showTab("images");
+    $("model-wrap").hidden = !health.routed;   // a routed server: the model picker
+    if (health.routed) loadModels();
   } catch (e) {
     setTimeout(loadHealth, 2000);
   }
 }
+
+// ------------------------------------------------------------------ the model picker (a routed server: /v1/models)
+// one loaded at a time: a pick loads that model, the router swapping the loaded one out. The rows carry the
+// profile's own facts (context, cards, vision) before the model is built.
+let routedModels = [];
+let modelsAt = 0;
+let switchingTo = "";   // the model a pick is loading: the bar shows its dot until the router settles it
+function kt(n) { return n >= 1048576 ? `${+(n / 1048576).toFixed(1)}M` : n >= 1024 ? `${Math.round(n / 1024)}k` : String(n); }
+async function loadModels(force) {
+  if (!health.routed) return;
+  const now = Date.now();
+  if (!force && now - modelsAt < 1500) return;   // (one read at a time, not on every poll)
+  modelsAt = now;
+  try {
+    const r = await fetch("v1/models", {headers: headers()});
+    if (r.ok) { routedModels = (await r.json()).data || []; renderModels(); }
+  } catch (e) { /* the next poll reads again */ }
+}
+function modelState(m) {
+  const st = m.status && m.status.value;
+  return st === "loaded" || st === "loading" || st === "failed" ? st : "unloaded";
+}
+function renderModels() {
+  if (!health.routed) return;
+  const cur = routedModels.find((m) => modelState(m) === "loaded");
+  const shown = cur ? modelTitle(cur.name || cur.id).title : (health.model || "no model loaded");
+  // a swap in flight: this page's pick, or one the router started for another client (its row says "loading")
+  const loadingId = switchingTo || ((routedModels.find((m) => modelState(m) === "loading") || {}).id) || "";
+  const coming = loadingId ? routedModels.find((m) => m.id === loadingId) : null;
+  $("model-btn-name").textContent = loadingId
+    ? modelTitle((coming && (coming.name || coming.id)) || loadingId).title : shown;
+  $("model-btn").toggleAttribute("data-loading", loadingId !== "");
+  $("model-btn").toggleAttribute("data-loaded", !!cur && loadingId === "");   // the title is violet only while loaded
+  const rows = routedModels.map((m) => {
+    const st = modelState(m), parts = modelTitle(m.name || m.id), v = m.vision && m.vision.image, facts = [
+      m.context_length ? `<span>Context <b>${esc(kt(m.context_length))}</b></span>` : "",
+      m.gpus ? `<span><b>${m.gpus}</b> GPU${m.gpus > 1 ? "s" : ""}</span>` : "",
+      v ? `<span title="pictures">${icon("image", "st-icon st-icon--sm")}</span>` : "",
+    ].filter(Boolean).join("");
+    const why = st === "failed" && m.status && m.status.message ? `<div class="model-row__why">${esc(m.status.message)}</div>` : "";
+    // the quant is the model file's own last segment (a typed model_name can disagree with the file)
+    const q = modelTitle(m.file || "").quant || parts.quant;
+    const quant = q ? ` <span class="model-row__quant">${esc(q)}</span>` : "";
+    return `<div class="model-row" data-state="${st}" role="button" tabindex="0" data-model="${esc(m.id)}">` +
+      `<div><div class="model-row__name">${esc(parts.title)}${quant}</div><div class="model-row__facts">${facts}</div></div>` +
+      `<div style="display:flex;align-items:center;gap:8px"><span class="model-row__pick">${st === "loaded" ? "Loaded" : st === "failed" ? "Failed" : ""}</span><span class="model-row__dot" title="${esc(st)}"></span></div>${why}</div>`;
+  }).join("");
+  $("model-menu").innerHTML = rows || `<div class="model-row"><div class="model-row__name">No models configured</div></div>`;
+  // the monitor card shows the loaded model's title (violet) with the file's quant in the pill, as before the router
+  const card = $("monitor-model"), cardQ = $("monitor-quant");
+  if (card) {
+    const parts = cur ? modelTitle(cur.name || cur.id) : null;
+    card.textContent = parts && parts.title ? parts.title : "Model";
+    card.classList.toggle("is-generic", !(parts && parts.title));
+    if (cardQ) {
+      const q = (cur && modelTitle(cur.file || "").quant) || (parts && parts.quant) || "";
+      cardQ.textContent = q;
+      cardQ.hidden = !q;
+    }
+  }
+}
+async function pickModel(id) {
+  const menu = $("model-menu");
+  menu.hidden = true;
+  $("model-btn").setAttribute("aria-expanded", "false");
+  if (busy) { toast("warn", "Still writing", "Stop the answer first."); return; }
+  if (switchingTo) return;   // one pick at a time: the router swaps one model at a time
+  switchingTo = id;
+  renderModels();
+  try {
+    const r = await fetch("api/switch-model", {method: "POST", headers: headers(true), body: JSON.stringify({model: id})});
+    const j = await r.json();
+    if (!r.ok) throw new Error((j.error && j.error.message) || `HTTP ${r.status}`);
+    await loadHealth();   // the swapped-in model's facts (context, images, videos)
+    await loadModels(true);
+  } catch (e) {
+    toast("error", "Could not switch the model", String(e.message || e), 6000);
+    loadModels(true);
+  } finally {
+    switchingTo = "";
+    renderModels();
+  }
+}
+$("model-btn").onclick = () => {
+  const menu = $("model-menu"), open = menu.hidden;
+  menu.hidden = !open;
+  $("model-btn").setAttribute("aria-expanded", String(open));
+  if (open) loadModels(true);
+};
+$("model-menu").onclick = (e) => { const row = e.target.closest(".model-row[data-model]"); if (row) pickModel(row.dataset.model); };
+$("model-menu").onkeydown = (e) => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const row = e.target.closest(".model-row[data-model]");
+  if (row) { e.preventDefault(); pickModel(row.dataset.model); }
+};
+document.addEventListener("click", (e) => {
+  if (!$("model-menu").hidden && !e.composedPath().includes($("model-wrap"))) {
+    $("model-menu").hidden = true;
+    $("model-btn").setAttribute("aria-expanded", "false");
+  }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && !$("model-menu").hidden) {
+    $("model-menu").hidden = true;
+    $("model-btn").setAttribute("aria-expanded", "false");
+  }
+});
 
 // ------------------------------------------------------------------ Monitor
 let lastMetrics = null, metricsFailures = 0, keyWarned = false, mcpTick = 0;
@@ -178,7 +287,8 @@ async function poll() {
   } catch (e) {
     if (++metricsFailures === 3) setPill("error", "Server not reachable");
   }
-  if (tab === "monitor" && ++mcpTick % 10 === 0) loadMcp();       // server states change rarely: every 10 s
+  if (++mcpTick % 10 === 0 && tab === "monitor") loadMcp();       // server states change rarely: every 10 s
+  if (health.routed) loadModels();   // the picker's rows (a swap can happen from any client)
   setTimeout(poll, 1000);
 }
 
@@ -244,7 +354,9 @@ function renderHardware(hw, st) {
   const gpus = [...(hw.gpus || [])].sort((a, b) => a.index - b.index);
   // each GPU row names its card, so no color key: VRAM is text (bars sat at 95% all day and said nothing)
   const gpuFacts = (g) => {
-    const link = [g.pcie_gen && "Gen" + fmt(g.pcie_gen), g.pcie_width && "×" + fmt(g.pcie_width)].filter(Boolean).join(" ");
+    // capability, not the current link: an idle card drops to Gen1 (nvmlDeviceGetCurrPcieLinkGeneration)
+    const gen = g.pcie_gen_max || g.pcie_gen;
+    const link = [gen && "Gen" + fmt(gen), g.pcie_width && "×" + fmt(g.pcie_width)].filter(Boolean).join(" ");
     const rx = g.pcie_rx_mb == null ? "" : diskRate(g.pcie_rx_mb) + " Rx";
     return {
       name: esc(shortGpu(g.name) || "–"),
@@ -288,23 +400,50 @@ function lastLongRead(requests) {
   return "No long reads yet";
 }
 
+// Lamina model names can carry a weight quantization suffix. File names and KV types
+// do not establish the execution precision of the model's kernels.
+// The quant takes its family (UD-, GSQ-RCO-) and any variant words after it (-abliterated), so the title keeps
+// the model's own name: qwen4-35b-a3b-gsq-rco-iq3_xxs-abliterated is Qwen4-35B-A3B and GSQ-RCO-IQ3_XXS · abliterated.
+// Separators may be '-' or ' ' (Qwen-FN IQ3_S) — the old pattern took only '-'/'_', so "Qwen-FN IQ3_S" and
+// "qwen-FN-BF16" matched nothing and showed raw. Suffix grammar covers the standard gguf spellings:
+// IQ3_S, Q4_K_M, Q4_0, Q8_0, MXFP4, BF16, with the family (UD-, GSQ-RCO-, QAT-) before it.
+const MODEL_QUANT = /(?:[\s_-](?<pre>(?:UD|GSQ[-_ ]RCO|QAT)[\s_-])?)?(?<quant>I?Q[1-8](?:[\s_](?:K|KS)(?:[\s_](?:XL|XS|XXS|S|M|L))?|[\s_-](?:XL|XS|XXS|S|M|L|NL)|[\s_][0-9]+)|MXFP[0-9]+|NVFP[0-9]+|BF16|FP16|FP32)(?:[\s_-](?:BF16|FP16|FP32))?(?<tag>(?:[-_][a-z][a-z0-9]*)*)$/i;
+// keep the acronyms (FN, UD, QAT) and upper-case the size figures (35b -> 35B), title-case the rest
+function titleWord(w) {
+  if (!w) return w;
+  if (/[0-9]/.test(w) && w.length <= 4) return w.toUpperCase();
+  if (w === w.toUpperCase() && /[A-Z]/.test(w) && w.length <= 4) return w;
+  return w.charAt(0).toUpperCase() + w.slice(1);
+}
+function modelTitle(raw) {
+  const name = String(raw || "");
+  const quant = name.match(MODEL_QUANT);
+  if (!quant) return {title: name, quant: ""};
+  const head = name.slice(0, quant.index).replace(/[\s_-]+$/, "").trim();
+  if (!head) return {title: name, quant: ""};   // the whole name is a quant (Q4_K_M): leave it in the title
+  return {
+    title: head.split(/([ .-])/).map(titleWord).join(""),
+    quant: (quant.groups.pre ? quant.groups.pre.slice(0, -1).toUpperCase().replace(/_/g, "-") + "-" : "") +
+      quant.groups.quant.toUpperCase().replace(/[\s_]/g, "_") +
+      (quant.groups.tag ? " \u00b7 " + quant.groups.tag.slice(1).toLowerCase().replace(/[-_]/g, " ") : ""),
+  };
+}
+
 function renderModelSummary(live, eng, last, totals, now, misses, requests) {
   const model = String(eng.model || health.model || "Model");
-  // Lamina model IDs can carry a weight quantization suffix. File names and KV types
-  // do not establish the execution precision of the model's kernels.
-  // The pill takes the quant with its family (UD-, GSQ-RCO-) and any variant words after it (-abliterated), so the
-  // title keeps the model's own name: qwen4-35b-a3b-gsq-rco-iq3_xxs-abliterated is Qwen4-35B-A3B and
-  // GSQ-RCO-IQ3_XXS · abliterated.
-  const quant = model.match(/[-_](?<pre>(?:UD|GSQ[-_]RCO)[-_])?(?<quant>I?Q[1-8](?:[-_](?:K|KS|KL|XS|XXS|XL|S|M|L|NL|0|1))*)(?:[-_](?:BF16|FP16|FP32|F16|F32))?(?<tag>(?:[-_][a-z][a-z0-9]*)*)$/i);
-  $("monitor-model").textContent = quant ? model.slice(0, quant.index).split(/([ .-])/).map((word) =>
-    /^[a-z0-9]{1,4}$/i.test(word) ? word.toUpperCase() : word.charAt(0).toUpperCase() + word.slice(1)
-  ).join("") : model;
-  $("monitor-quant").textContent = quant
-    ? (quant.groups.pre ? quant.groups.pre.slice(0, -1).toUpperCase().replace(/_/g, "-") + "-" : "") +
-      quant.groups.quant.toUpperCase().replace(/[-_]/g, "_") +
-      (quant.groups.tag ? " \u00b7 " + quant.groups.tag.slice(1).toLowerCase().replace(/[-_]/g, " ") : "")
-    : "";
-  $("monitor-quant").hidden = !quant;
+  // a routed server: the card's heading is the loaded model's title (violet) and its quant in the pill, and only
+  // the quant pill is the model file's own last segment (a typed model_name can disagree with the file)
+  const routed = !!health.routed;
+  const loaded = routed ? (routedModels.find((m) => modelState(m) === "loaded") || null) : null;
+  const parts = routed
+    ? (loaded ? {title: modelTitle(loaded.name || loaded.id).title || "Model",
+                 quant: modelTitle(loaded.file || "").quant || modelTitle(loaded.name || loaded.id).quant}
+              : {title: "Model", quant: ""})
+    : modelTitle(model);
+  $("monitor-model").textContent = parts.title;
+  $("monitor-model").classList.toggle("is-generic", routed && !loaded);
+  $("monitor-quant").textContent = parts.quant;
+  $("monitor-quant").hidden = !parts.quant;
   // context size and KV type: two facts, value in ink, label muted (they define how the model runs)
   $("monitor-model-info").innerHTML = [
     eng.max_context > 0 && '<span>Context <b class="num">' + esc(fmt(eng.max_context)) + '</b></span>',
