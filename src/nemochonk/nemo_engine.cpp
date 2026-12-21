@@ -8,6 +8,7 @@
 #include "lamina/kernels/cpu/expert_layout.hpp"
 #include "lamina/kernels/cpu/iq_avx2.hpp"
 #include "lamina/kernels/cpu/iq_avx512.hpp"
+#include "lamina/kernels/cpu/mxfp4_avx512.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/nemo_prompt.hpp"
@@ -56,10 +57,30 @@ void cpu_quant_row(int act_type, const float* x, int n, uint8_t* dst) {
     tr->from_float(x, dst, n);
 }
 
+/// Whether MXFP4 rows take Lamina's kernel: several tokens to a weight read. LAMINA_NEMO_CPU_MXFP4=0 keeps ggml's.
+bool mxfp4_rows(int w_type) {
+#if defined(__x86_64__) || defined(_M_X64)
+    static const bool on = [] {
+        const char* e = std::getenv("LAMINA_NEMO_CPU_MXFP4");
+        return lamina::kernels::cpu::cpu_avx512_ok() && !(e && *e == '0');
+    }();
+    return on && w_type == GgmlType::MXFP4;
+#else
+    (void) w_type;
+    return false;
+#endif
+}
+
 void cpu_dot_rows(int w_type, const uint8_t* w, size_t row_bytes, int n_in,
                   const void* const* acts, int nt, float* const* outs, int r0, int r1) {
     static const bool has_avx512 = lamina::kernels::cpu::cpu_avx512_ok();
     static const bool has_avx2 = lamina::kernels::cpu::cpu_avx2_ok();
+#if defined(__x86_64__) || defined(_M_X64)
+    if (mxfp4_rows(w_type)) {
+        lamina::kernels::cpu::mxfp4_rows512(w, row_bytes, n_in, acts, nt, outs, r0, r1);
+        return;
+    }
+#endif
     if (has_avx512 && lamina::kernels::cpu::iq512_supported(w_type)) {
         lamina::kernels::cpu::iq512_rows(w_type, w, row_bytes, n_in, acts, nt, outs, r0, r1);
         return;
@@ -649,9 +670,9 @@ void NemoEngine::cpu_experts(const ExpertLayer& el, int n, int dst_offset, const
         const auto& batch = cpu_batches_[task / stripes];
         const int step = kExpertHidden / stripes;
         const int r0 = (task % stripes) * step;
-        float mid[4][kExpertHidden];
-        const void* acts[4]{};
-        float* mids[4]{};
+        float mid[kCpuBatch][kExpertHidden];
+        const void* acts[kCpuBatch]{};
+        float* mids[kCpuBatch]{};
         for (int i = 0; i < batch.rows; ++i) {
             acts[i] = cpu_inputs_.data() + batch.tokens[i] * in_bytes;
             mids[i] = mid[i];
@@ -668,8 +689,8 @@ void NemoEngine::cpu_experts(const ExpertLayer& el, int n, int dst_offset, const
         const auto& batch = cpu_batches_[task / stripes];
         const int step = kExpertLatent / stripes;
         const int r0 = (task % stripes) * step;
-        const void* hqs[4]{};
-        float* outs[4]{};
+        const void* hqs[kCpuBatch]{};
+        float* outs[kCpuBatch]{};
         for (int i = 0; i < batch.rows; ++i) {
             hqs[i] = cpu_hidden_.data() + (batch.first + i) * hid_bytes;
             outs[i] = h_scatter_src_ + (dst_offset + batch.first + i) * kExpertLatent;
@@ -1533,9 +1554,10 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
     if (!use_f16_scatter) std::copy(peer_slots.begin(), peer_slots.end(), h_scatter_idx_);
     cpu_batches_.clear();
     int cpu_out_count = 0;
+    const int cpu_batch = mxfp4_rows(el.up_type) && mxfp4_rows(el.down_type) ? kCpuBatch : 4;
     for (const Group& grp : gcpu) {
-        for (int off = 0; off < int(grp.slots.size()); off += 4) {
-            const int count = std::min(4, int(grp.slots.size()) - off);
+        for (int off = 0; off < int(grp.slots.size()); off += cpu_batch) {
+            const int count = std::min(cpu_batch, int(grp.slots.size()) - off);
             CpuBatch batch{el.ptr[grp.expert], count, {}, cpu_out_count};
             for (int i = 0; i < count; ++i) {
                 batch.tokens[i] = grp.toks[off + i];

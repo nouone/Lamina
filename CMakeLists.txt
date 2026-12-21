@@ -866,14 +866,15 @@ target_include_directories(lamina_kernels_cpu PRIVATE third_party/ggml third_par
 if(LAMINA_CPU_X86)
   target_sources(lamina_kernels_cpu PRIVATE src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/iq_avx2.cpp
                                            src/kernels/cpu/nvfp4_avx2.cpp src/kernels/cpu/tq_avx2.cpp
-                                           src/kernels/cpu/tq_avx512.cpp)
+                                           src/kernels/cpu/tq_avx512.cpp src/kernels/cpu/mxfp4_avx512.cpp)
   if(MSVC)
-    set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
+    set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/tq_avx512.cpp src/kernels/cpu/mxfp4_avx512.cpp
+                                PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   else()
-    set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/tq_avx512.cpp PROPERTIES COMPILE_OPTIONS
-                                "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
+    set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/tq_avx512.cpp src/kernels/cpu/mxfp4_avx512.cpp
+                                PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/tq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
   endif()
@@ -1116,6 +1117,10 @@ if(LAMINA_ENABLE_CUDA)
   target_include_directories(nemo_mxfp4_tc_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES} third_party/ggml)
   target_link_libraries(nemo_mxfp4_tc_parity PRIVATE lamina_kernels CUDA::cudart_static)
   add_test(NAME nemo_mxfp4_tc_parity COMMAND nemo_mxfp4_tc_parity)
+  # MXFP4 expert rows on the CPU, several tokens at once, against ggml's one-token product
+  add_executable(mxfp4_rows_parity tests/kernels/cpu/mxfp4_rows_parity.cpp)
+  target_link_libraries(mxfp4_rows_parity PRIVATE lamina_kernels_cpu ggml-cpu ggml-base)
+  add_test(NAME mxfp4_rows_parity COMMAND mxfp4_rows_parity)
   # NVFP4 matrices against halves on the FP16 tensor cores (a prompt chunk's experts), against the host's sums.
   add_executable(nvfp4_gemm_parity tests/kernels/nvfp4_gemm_parity.cu)
   target_link_libraries(nvfp4_gemm_parity PRIVATE lamina_kernels CUDA::cudart_static)

@@ -228,10 +228,11 @@ private:
     int* d0_scatter_idx_ = nullptr;    // [kPromptChunk * kTopK]
 
     // Preallocated CPU scratch for zero-alloc n==1 MoE decode
+    static constexpr int kCpuBatch = 8;   // tokens of an expert to a job, at most
     struct CpuBatch {
         const uint8_t* weights;
         int rows;
-        int tokens[4];
+        int tokens[kCpuBatch];
         int first;
     };
     std::vector<uint8_t> cpu_inputs_, cpu_hidden_;
