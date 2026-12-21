@@ -299,6 +299,11 @@ equal weight. On the
 development PC, after a session of code and reasoning requests, a round of fixed text took 9-14% less time on code, -3.8
 to +0.9% on thinking and edits. Remove both keys to start from the shipped profile every time.
 
+Mistral 5 Nano takes the same two keys, for a file whose experts do not all fit on the GPUs. Its placement is fixed while
+it runs. The file keeps how often each expert was picked, prompts and answers apart, and no text; it belongs to one model
+file, and another model's is neither used nor overwritten. With no file yet, the start is the usual one. The parts are in
+`include/lamina/core/expert_placement.hpp`, for other engines to use.
+
 ## The GPUs
 
 A config's `"gpu"` names the GPUs in their roles, each with its own settings: the first card runs the model, the others

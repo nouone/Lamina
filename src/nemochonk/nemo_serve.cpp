@@ -113,6 +113,7 @@ struct Args {
     std::string force;
     std::string dump_full;
     std::string profile;
+    lamina::core::LearnedPlacement::Options learn;   // --expert-profile-save
     int64_t max_ctx = 262144;
     int n_gen = 128;
     int threads = 0;
@@ -181,6 +182,27 @@ int parse_args(int argc, char** argv, Args& o) {
             const char* v = next();
             if (!v) return 2;
             o.profile = v;
+        } else if (a == "--expert-profile-save") {
+            const char* v = next();
+            if (!v) return 2;
+            o.learn.path = v;
+        } else if (a == "--expert-profile-save-every") {
+            const char* v = next();
+            if (!v) return 2;
+            o.learn.save_every_min = std::atof(v);
+        } else if (a == "--ram-experts") {
+            const char* v = next();
+            if (!v) return 2;
+            lamina::core::RamExperts who;
+            if (!lamina::core::parse_ram_experts(v, who)) {
+                std::fprintf(stderr, "lamina nemochonk: --ram-experts is gpu or cpu, not %s\n", v);
+                return 2;
+            }
+            if (who == lamina::core::RamExperts::Gpu) {
+                std::fprintf(stderr, "lamina nemochonk: --ram-experts gpu: this engine computes the experts in RAM on "
+                                     "the CPU while it generates; use cpu\n");
+                return 2;
+            }
         } else if (a == "--no-mtp") {
             o.use_mtp = false;
         } else if (a == "--drafts-per-step") {
@@ -211,8 +233,7 @@ int parse_args(int argc, char** argv, Args& o) {
             // Accepted for compatibility with lamina server defaults
         } else if (a == "--prefill" || a == "--prefill-min" || a == "--prefill-pass" ||
                    a == "--arena-pin" || a == "--park-mib" || a == "--prompt-cache-disk" ||
-                   a == "--prompt-cache-disk-gib" || a == "--expert-profile-save" ||
-                   a == "--expert-profile-save-every" || a == "--spec-min-p" ||
+                   a == "--prompt-cache-disk-gib" || a == "--spec-min-p" ||
                    a == "--spec-lookup" || a == "--warm-ms" || a == "--prefill-lend" ||
                    a == "--adapt-every" || a == "--drafter" || a == "--mtp" || a == "--emb") {
             if (!next()) return 2;
@@ -418,7 +439,9 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options) {
         lamina::program::print_done({produced, ids.size(), prompt_ms, decode_ms, finish, kept_total, offered_total,
                                      reuse, (E.hits_gpu0 + E.hits_gpu1) - hits0, E.lookups - lookups0,
                                      (long long) (ids.size() - reuse), 0});
+        E.m->placement.tick();
     }
+    E.m->placement.save();
 }
 
 }   // namespace
@@ -439,7 +462,7 @@ int run(int argc, char** argv) {
     auto model = std::make_unique<NemoModel>();
     std::string err;
     if (!load_model(o.model, *model, gpu0, gpu1, double(o.max_ctx), o.fp8_kv, o.use_mtp,
-                    o.expert_vram, o.profile, err)) {
+                    o.expert_vram, o.profile, o.learn, err)) {
         std::fprintf(stderr, "lamina nemochonk: %s\n", err.c_str());
         return 1;
     }

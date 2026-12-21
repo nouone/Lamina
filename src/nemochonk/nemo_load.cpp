@@ -6,6 +6,8 @@
 
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
+#include "lamina/artifact/gguf_split.hpp"
+#include "lamina/core/expert_cache.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -38,11 +40,16 @@ void ck(cudaError_t e, const char* what) {
         throw std::runtime_error(std::string("nemochonk load (") + what + "): " + cudaGetErrorString(e));
 }
 
-// Read Basalt/Lamina binary expert profile: version, n_layers, n_expert, slots, n_ranked, then (u16 layer, u16 expert) pairs.
+// Read an expert profile: Lamina's own format (STRP), or the older headerless one:
+// version, n_layers, n_expert, slots, n_ranked, then (u16 layer, u16 expert) pairs.
 bool read_profile(const std::string& path, int n_layers, int n_expert,
                   std::vector<std::pair<int, int>>& ranked) {
     ranked.clear();
     if (path.empty()) return false;
+    std::string why;
+    int64_t slots = 0;
+    if (lamina::core::read_expert_profile(path, n_layers, n_expert, ranked, slots, why)) return !ranked.empty();
+    ranked.clear();
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
     uint32_t hdr[5] = {};
@@ -102,7 +109,7 @@ NemoModel::~NemoModel() {
 bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
                 double max_ctx, bool fp8_kv, bool want_mtp,
                 double expert_vram_gib, const std::string& profile_path,
-                std::string& err) {
+                lamina::core::LearnedPlacement::Options learn, std::string& err) {
     try {
         const auto t0 = Clock::now();
         ggml_cpu_init();
@@ -448,7 +455,9 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
 
         // Build expert ranking (profile if available, else interleaved round-robin)
         std::vector<std::pair<int, int>> order;
-        const std::string prof = find_default_profile(profile_path);
+        // The server names the learned file as the profile too once it exists; that one is the placement's to read.
+        const bool named = !profile_path.empty() && profile_path != learn.path;
+        const std::string prof = find_default_profile(named ? profile_path : std::string());
         if (read_profile(prof, kMoeLayers, kExperts, order)) {
             std::fprintf(stderr, "lamina nemochonk: loaded %zu expert ranks from %s\n", order.size(), prof.c_str());
         }
@@ -465,30 +474,36 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
             for (int l = 0; l < kMoeLayers; ++l)
                 if (!seen[l * kExperts + e]) full_order.emplace_back(l, e);
 
+        // Counted use, if there is a profile of this model, reorders that ranking
+        lamina::core::ExpertModel em;
+        em.layers = kMoeLayers;
+        em.experts = kExperts;
+        em.prior = std::move(full_order);
+        if (!learn.path.empty()) em.identity = lamina::core::model_files_identity(lamina::gguf_split_paths(path));
+        learn.prior_named = named;
+        std::string note;
+        m.placement.open(std::move(em), std::move(learn), note);
+        if (!note.empty()) std::fprintf(stderr, "lamina nemochonk: %s\n", note.c_str());
+
         // Assign hottest experts to GPU 0, next hottest to GPU 1, rest to CPU RAM
         size_t used0 = 0, used1 = 0, used_cpu = 0;
         std::vector<std::pair<int, int>> list0, list1, list_cpu;
-        for (auto [l, e] : full_order) {
-            const size_t sz = m.moe[l].blob_bytes;
-            if (used0 + sz <= avail0) {
-                m.moe[l].home[e] = Tier::Gpu0;
-                used0 += sz;
-                list0.emplace_back(l, e);
-            } else if (used1 + sz <= avail1) {
-                m.moe[l].home[e] = Tier::Gpu1;
-                used1 += sz;
-                list1.emplace_back(l, e);
-            } else {
-                m.moe[l].home[e] = Tier::Cpu;
-                used_cpu += sz;
-                list_cpu.emplace_back(l, e);
-            }
+        const lamina::core::ExpertRanking& ranking = m.placement.ranking();
+        std::vector<size_t> blob_bytes;
+        for (const ExpertLayer& el : m.moe) blob_bytes.push_back(el.blob_bytes);
+        const std::vector<int> tiers = lamina::core::assign_tiers(ranking, blob_bytes, {avail0, avail1});
+        for (size_t r = 0; r < ranking.size(); ++r) {
+            const auto [l, e] = ranking[r];
+            const int t = tiers[r];
+            m.moe[l].home[e] = t == 0 ? Tier::Gpu0 : t == 1 ? Tier::Gpu1 : Tier::Cpu;
+            (t == 0 ? used0 : t == 1 ? used1 : used_cpu) += blob_bytes[l];
+            (t == 0 ? list0 : t == 1 ? list1 : list_cpu).emplace_back(l, e);
         }
         // The main GPU (sm_86, 80 SMs, 912 GB/s, 3x faster COAL MoE) also runs dense
         // layers and staged CPU experts. Keep ~60% of the hottest ranks on the fast main
         // GPU (swapping ~40% to the peer) so neither GPU stalls during prefill and decode
         // hits stay mostly local with zero PCIe hop.
-        if (!order.empty() && !list1.empty()) {
+        if ((!order.empty() || m.placement.learned()) && !list1.empty()) {
             const size_t denom = 5, numer = 2;   // swap 40% of hottest ranks to peer
             size_t credit = denom / 2, tail = list1.size();
             for (auto& hot : list0) {

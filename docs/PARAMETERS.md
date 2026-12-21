@@ -453,7 +453,8 @@ generates from token ids. `--serve` and `--vision` are the protocol used by the 
 | `--vision` | every model | `--serve` takes pictures too: the image encoder's rows beside a request's tokens. |
 | `--batch N` (`--slots`) | Qwen3.6, Qwen3.8-27B | N sessions decoding together on one GPU (lamina: `--parallel`). |
 | `--tail-role-token ID` | Flash-Next, Qwen3.6, Qwen3.8-27B | A turn of this role right before the last one stays out of its checkpoint (lamina sets it with `--effort-position end`; -1: off). |
-| `--expert-profile-save P`, `--expert-profile-save-every MIN` | Flash-Next, Hy4-flash, Inkling 2 | lamina's `expert_profile_save` and `expert_profile_save_every`. |
+| `--expert-profile-save P`, `--expert-profile-save-every MIN` | Flash-Next, Hy4-flash, Inkling 2, Mistral 5 Nano | lamina's `expert_profile_save` and `expert_profile_save_every`. |
+| `--ram-experts cpu` | Mistral 5 Nano | The CPU computes the experts kept in RAM while the model generates: the default, and the only way this engine has (`gpu` is refused). |
 | `--tokens LIST`, `--tokens-file PATH` | every model | Generate mode's prompt as token ids, comma-separated or from a file. |
 | `--max-new N` (`--n`) | every model (`--n` on Hy4-flash, Inkling 2, Gemma 4 and Mistral 5 Nano) | Tokens to generate (Flash-Next 16, the others 64). |
 | `--stop-eos`, `--eos-ids LIST` | Flash-Next | Stop at an end-of-turn token (`--serve` always does), or at these. |

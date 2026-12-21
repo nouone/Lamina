@@ -908,6 +908,8 @@ void NemoEngine::run_moe_layer(int moe_idx, int n) {
     const int total_slots = n * kTopK;
 
     ck(cudaEventSynchronize(route_ready_), "moe route ready");
+    using Phase = lamina::core::LearnedPlacement::Phase;
+    m->placement.count(moe_idx, h_ids_, size_t(total_slots), n <= kMaxVerify ? Phase::Decode : Phase::Prompt);
 
     // Fused grouped fast path for decode (n == 1) and MTP verify (n = 2..4)
     if (n <= 4 && lamina::kernels::nemo_grouped_supported(el.up_type, el.down_type)) {

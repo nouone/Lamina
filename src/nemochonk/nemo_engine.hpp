@@ -4,6 +4,7 @@
 #include "nemo_types.hpp"
 
 #include "lamina/core/cuda_owners.hpp"
+#include "lamina/core/expert_placement.hpp"
 #include "lamina/core/weight_arena.hpp"
 #include "lamina/kernels/nemo_prompt.hpp"
 #include "lamina/kernels/sampler.hpp"
@@ -63,6 +64,7 @@ struct NemoModel {
     bool gpu_experts_soa = false;
     std::vector<void*> extra_dev_allocs;   // padded SOA buffers (e.g. ssm_alpha/beta)
     size_t dense_bytes = 0;
+    lamina::core::LearnedPlacement placement;   // which experts go on the GPUs, and the count of their use
 
     ~NemoModel();
 };
@@ -70,7 +72,7 @@ struct NemoModel {
 bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1,
                 double max_ctx, bool fp8_kv, bool want_mtp,
                 double expert_vram_gib, const std::string& profile_path,
-                std::string& err);
+                lamina::core::LearnedPlacement::Options learn, std::string& err);
 
 // Persistent low-latency thread pool for CPU AVX2/ggml-cpu cold expert evaluation.
 class CpuPool {

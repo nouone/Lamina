@@ -63,9 +63,11 @@ std::vector<std::pair<int32_t, int32_t>> blend_learned_profile(int64_t n_layers,
 /// #477: writes `ranked` in tools/make_profile.py's format, byte for byte: `STRP`, `1, n_layers, n_expert,
 /// n_ranked, n_ranked` (uint32), the pairs (uint16 layer, uint16 expert), then the n_layers x n_expert int32 table
 /// of each pair's rank (-1: not ranked).  Atomically: a `<path>.tmp` beside it, renamed over `path` once complete,
-/// so a reader (the next start) never sees half a file.  False with `err` when it could not be written.
+/// so a reader (the next start) never sees half a file.  False with `err` when it could not be written.  `tail`: bytes
+/// after the table, which read_expert_profile passes over (expert_placement.hpp's counts).
 bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_expert,
-                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err);
+                          const std::vector<std::pair<int32_t, int32_t>>& ranked, std::string& err,
+                          std::string_view tail = {});
 
 class ExpertCache {
 public:
