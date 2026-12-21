@@ -446,7 +446,11 @@ int main() {
 
         // the experts' places: none before an EXPERTS line, one with a malformed count left out whole
         CHECK(wire.experts_view().is_null());
-        script([](const std::string&) {
+        script([](const std::string& line) {
+            if (line.rfind("TITLE ", 0) == 0) {   // refused as above: the experts come with the GEN that follows
+                P::serve_print("ERR expected: GEN <max_new> <id,id,...> or GENI <max_new> <file> <id,...>\n");
+                return;
+            }
             P::print_experts(100, 30, {50, 25});
             P::serve_io().write("EXPERTS total=100 cpu=1 gpu=x,99\nT 9\n");
             P::print_done({1, 9, 1.0, 2.0, "stop", 0, 0, 0, 9, 10, 0});
