@@ -129,6 +129,19 @@ int main() {
     // a rendered call and a rendered thought as Qwen's
     CHECK(form().qwen_text("<|start|>assistant" + kWeather + param("city", "Oslo") + kEnd + "<|eot|>") ==
           kQwenCall + "<parameter=city>\nOslo\n</parameter>\n</function>\n</tool_call><|eot|>");
+    // a reply alone, from inside its first header: does it end, or name the end mark in its text (literal_markers)?
+    const auto names = [](const std::string& reply, lamina::ParseState state) {
+        return lamina::names_stop_marker(form().qwen_text(reply), state, form().blocks());
+    };
+    const std::string thought =
+        " to=self<|message|>A sketch:\n```python\nx = 1<|eom|><|start|>assistant to=user<|message|>";
+    CHECK(!names(thought + "```python\nx\n```\n\nIt uses `s[::-1]`.", lamina::ParseState::kContent));
+    CHECK(!names(thought + "Done.", lamina::ParseState::kContent));
+    CHECK(!names("```python\nx\n```\n\nDone.", lamina::ParseState::kContent));   // (without thinking)
+    CHECK(names(thought + "The mark is `", lamina::ParseState::kContent));
+    CHECK(names(thought + "```\nthe mark ", lamina::ParseState::kContent));
+    CHECK(names(" to=self<|message|>The mark is", lamina::ParseState::kReasoning));
+    CHECK(!names(" to=self<|message|>All said.", lamina::ParseState::kReasoning));
     // without thinking: the answer's opening, no reasoning strength
     const std::string sys = "<|start|>system<|message|>S\n\nReasoning strength: 8.\n\nUse the appropriate recipient";
     CHECK(form().prompt(sys + "<|eot|><|start|>assistant", {{"enable_thinking", false}}) ==

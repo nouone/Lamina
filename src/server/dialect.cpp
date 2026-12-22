@@ -1050,6 +1050,9 @@ std::string MuseCall::end() {
 }
 
 std::string muse_to_qwen(std::string_view s) {
+    // a reply alone goes on where its prompt stopped, inside the first message's header: " to=self<|message|>..."
+    if (const size_t msg = s.find(kMuMessage); msg != std::string_view::npos && msg < s.find(kMuStart))
+        return muse_to_qwen(kMuAssistant + std::string(s));
     std::string out;
     for (size_t at = 0; at < s.size();) {
         const size_t start = s.find(kMuStart, at);
@@ -1066,7 +1069,8 @@ std::string muse_to_qwen(std::string_view s) {
         const std::string_view text = s.substr(body, end - body);
         const bool ours = starts_with(head, "assistant");
         if (ours && head.find(" to=self") != std::string_view::npos) {
-            out += std::string(kThinkStart) + "\n" + std::string(text) + "\n" + kQwenThinkClose;
+            out += std::string(kThinkStart) + "\n" + std::string(text);
+            if (end < s.size()) out += "\n" + kQwenThinkClose;   // (else it is being written)
         } else if (ours && text.find(kMuCalls) != std::string_view::npos) {
             MuseCall call;
             out += call.text(text);
@@ -1074,7 +1078,7 @@ std::string muse_to_qwen(std::string_view s) {
         } else {
             out += text;
         }
-        at = end;
+        at = s.compare(end, kMuEom.size(), kMuEom) == 0 ? end + kMuEom.size() : end;   // (more of the turn follows)
     }
     return out;
 }
