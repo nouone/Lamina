@@ -134,6 +134,30 @@ async function loadHealth() {
 let routedModels = [];
 let modelsAt = 0;
 let switchingTo = "";   // the model a pick is loading: the bar shows its dot until the router settles it
+// the Monitor's switch note: the model being loaded, and why it stopped when the server died or the load failed
+let switchShown = "", switchStopped = "";
+function renderSwitch(loadingId, failed) {
+  const title = (id) => { const m = routedModels.find((x) => x.id === id); return modelTitle((m && (m.name || m.id)) || id).title; };
+  const dead = "The server stopped. Start it again to load a model.";
+  if (metricsFailures >= 3) {   // killed or crashed: a pick's request may still be waiting, the note stops anyway
+    if (switchShown || loadingId) { switchShown = switchShown || loadingId; switchStopped = switchStopped || dead; }
+  } else if (loadingId && !(switchStopped && loadingId === switchingTo)) { switchShown = loadingId; switchStopped = ""; }
+  else if (switchShown && !switchStopped) {
+    if (failed && failed.id === switchShown) switchStopped = (failed.status && failed.status.message) || "The model could not be loaded.";
+    else switchShown = "";   // loaded: the cards come back
+  } else if (switchStopped && metricsFailures === 0 && routedModels.some((m) => modelState(m) === "loaded")) {
+    switchShown = switchStopped = "";   // a model came up after all (the server restarted, another pick)
+  }
+  const on = switchShown !== "";
+  document.body.toggleAttribute("data-switching", on);
+  document.body.toggleAttribute("data-switch-stopped", on && switchStopped !== "");
+  $("switch-note").hidden = !on;
+  if (!on) return;
+  $("switch-note-head").innerHTML = switchStopped
+    ? `Could not switch to <b>${esc(title(switchShown))}</b>` : `Switching to <b>${esc(title(switchShown))}</b>`;
+  $("switch-note-sub").textContent = switchStopped || "The figures come back when it has loaded.";
+  if (!switchStopped) setPill("switching", `Switching · ${title(switchShown)}`);
+}
 function kt(n) { return n >= 1048576 ? `${+(n / 1048576).toFixed(1)}M` : n >= 1024 ? `${Math.round(n / 1024)}k` : String(n); }
 async function loadModels(force) {
   if (!health.routed) return;
@@ -159,6 +183,7 @@ function renderModels() {
   $("model-btn-name").textContent = loadingId
     ? modelTitle((coming && (coming.name || coming.id)) || loadingId).title : shown;
   $("model-btn").toggleAttribute("data-loading", loadingId !== "");
+  renderSwitch(loadingId, routedModels.find((m) => modelState(m) === "failed"));
   $("model-btn").toggleAttribute("data-loaded", !!cur && loadingId === "");   // the title is violet only while loaded
   const rows = routedModels.map((m) => {
     const st = modelState(m), parts = modelTitle(m.name || m.id), v = m.vision && m.vision.image, facts = [
@@ -203,6 +228,8 @@ async function pickModel(id) {
     await loadHealth();   // the swapped-in model's facts (context, images, videos)
     await loadModels(true);
   } catch (e) {
+    // the note keeps the cards blurred and stops its bar: a dead server (no answer at all) or the load's own error
+    if (switchShown) switchStopped = e instanceof TypeError ? "The server stopped. Start it again to load a model." : String(e.message || e);
     toast("error", "Could not switch the model", String(e.message || e), 6000);
     loadModels(true);
   } finally {
@@ -285,7 +312,7 @@ async function poll() {
       throw new Error(`HTTP ${r.status}`);
     }
   } catch (e) {
-    if (++metricsFailures === 3) setPill("error", "Server not reachable");
+    if (++metricsFailures === 3) { setPill("error", "Server not reachable"); renderSwitch(switchingTo, null); }
   }
   if (++mcpTick % 10 === 0 && tab === "monitor") loadMcp();       // server states change rarely: every 10 s
   if (health.routed) loadModels();   // the picker's rows (a swap can happen from any client)
@@ -312,6 +339,7 @@ function render(m) {
     setPill("idle", monitorUptime ? `Idle · up ${monitorUptime}` : "Idle");
   }
   if (live.state !== "error" && live.queued > 0) setPill("queued", `${live.queued} queued`);
+  if (switchShown && !switchStopped) setPill("switching", `Switching · ${$("switch-note-head").textContent.replace(/^Switching to /, "")}`);
   if (tab === "monitor") renderMonitor(live, hw, st, eng, last, m.requests || [], m.totals, m.requests_kept, m.time);
   if (tab === "about") renderAbout(eng, hw, st);
 }

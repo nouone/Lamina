@@ -128,6 +128,12 @@
 
   <!-- ============================ Monitor ============================ -->
   <section class="view view--monitor" id="view-monitor" role="tabpanel" aria-labelledby="tab-btn-monitor" hidden>
+    <!-- a model switch: the cards blur under this note until the new model is loaded (or the switch ends badly) -->
+    <div class="switch-note" id="switch-note" role="status" aria-live="polite" hidden>
+      <div class="switch-note__head" id="switch-note-head"></div>
+      <div class="st-progress switch-note__track" aria-hidden="true"><div class="st-progress__bar"></div></div>
+      <div class="switch-note__sub" id="switch-note-sub"></div>
+    </div>
     <div class="monitor">
       <section class="st-card hardware" aria-labelledby="hardware-title">
         <h2 class="card-title" id="hardware-title"><svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-cpu"/></svg>Hardware
