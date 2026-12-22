@@ -21,8 +21,9 @@ With what turbo's own build needs (Visual Studio's C++ tools, the CUDA Toolkit, 
 powershell -ExecutionPolicy Bypass -File engines\glimmer-turbo\build.ps1 -Into build
 ```
 
-It fetches turbo at the version `engines/glimmer-turbo/TURBO_VERSION` pins, checks and applies turbo's patches, adds
-`lamina-hooks.patch` (a few lines), builds the DLL and copies it with its DLLs beside `build\lamina.exe`.
+It fetches turbo from [this fork's copy](https://github.com/nouone/glimmer-turbo-win) at the version
+`engines/glimmer-turbo/TURBO_VERSION` pins, checks and applies turbo's patches, adds `lamina-hooks.patch` (a few lines),
+builds the DLL and copies it with its DLLs beside `build\lamina.exe`.
 
 ## Running it
 
@@ -78,6 +79,8 @@ settings, the GPU, where log lines go), and the engine knows nothing else of Lam
 Lamina's side of turbo is `engines/glimmer-turbo`: `adapter.cpp`, which fills in the socket with turbo's server core, and
 `lamina-hooks.patch`, 15 lines in one of its files, which include `lamina-hooks.inc`. To move to a newer version:
 
-1. `build.ps1 -Version v0.7.0 -PrepareOnly` fetches it and says whether the patch still goes on.
-2. Write the version and its commit into `TURBO_VERSION`.
+1. `build.ps1 -Turbo https://github.com/ApatheticMioz/glimmer-turbo-win -Version v0.7.0 -PrepareOnly` fetches it from the
+   original and says whether the patch still goes on.
+2. On GitHub, "Sync fork" on this fork's copy, so that it has the new version's commit. Write the version and its
+   commit into `TURBO_VERSION`.
 3. `build.ps1 -Into build`, then a chat, a picture and a restart.

@@ -3,17 +3,19 @@
   Builds the engine glimmer-turbo for Lamina: engines\glimmer-turbo\lamina-glimmer-turbo.dll beside lamina.exe.
 
     .\engines\glimmer-turbo\build.ps1 -Into build            fetch turbo, patch it, build, copy beside build\lamina.exe
-    .\engines\glimmer-turbo\build.ps1 -Version v0.7.0 -PrepareOnly    a newer turbo: does our patch still go on it?
+    .\engines\glimmer-turbo\build.ps1 -Turbo https://github.com/ApatheticMioz/glimmer-turbo-win -Version v0.7.0 -PrepareOnly
+                                                             a newer turbo: does our patch still go on it?
 
-  Turbo is https://github.com/ApatheticMioz/glimmer-turbo-win at the version TURBO_VERSION pins: llama.cpp's source at
-  the commit its own scripts\build.ps1 names, with its patches in that script's order, each checked against the
-  SHA-256 given there. Nothing of it is kept in Lamina. lamina-hooks.patch, a few lines, goes on last.
+  Turbo is https://github.com/ApatheticMioz/glimmer-turbo-win. It is fetched from a
+  copy of that repository (nouone/glimmer-turbo-win), so that a build does not depend on the original, at the version
+  TURBO_VERSION pins: llama.cpp's source at the commit its own scripts\build.ps1 names, with its patches in that script's
+  order, each checked against the SHA-256 given there. Nothing of it is kept in Lamina. lamina-hooks.patch, a few lines, goes on last.
   Requires what turbo requires: Visual Studio's C++ tools, the CUDA Toolkit, Git.
 #>
 param(
     [string]$Into = '',        # the folder(s) of lamina.exe, comma-separated: the DLLs go to engines\glimmer-turbo there
     [string]$Version = '',     # turbo's tag or commit (default: TURBO_VERSION's)
-    [string]$Turbo = 'https://github.com/ApatheticMioz/glimmer-turbo-win',   # or a local clone
+    [string]$Turbo = 'https://github.com/nouone/glimmer-turbo-win',   # or the original, or a local clone
     [string]$Work = '',        # the sources and the build (default: build-glimmer-turbo in Lamina's folder)
     [string]$Arch = '86',      # the GPUs' CUDA architectures: 86 is the RTX 30 series
     [int]$Jobs = [Math]::Max(1, [Math]::Min(12, [Environment]::ProcessorCount)),
@@ -47,7 +49,7 @@ if (-not ((Test-Path -LiteralPath $done) -and (Get-Content -LiteralPath $done -R
     if (-not (Test-Path -LiteralPath $clone)) {
         Invoke-Checked 'git clone' { git clone -q -c core.autocrlf=false $Turbo $clone }
     } else {
-        Invoke-Checked 'git fetch' { git -C $clone fetch -q --tags origin }
+        Invoke-Checked 'git fetch' { git -C $clone fetch -q --tags $Turbo }
     }
     Invoke-Checked "turbo's version $Version" { git -C $clone -c advice.detachedHead=false checkout -q $Version }
 
