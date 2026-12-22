@@ -2144,6 +2144,56 @@ void NemoEngine::run_mixer(const Block& b, int bucket, int n, bool save_snapshot
     }
 }
 
+void NemoEngine::place_pictures(float* rows, int64_t first, int n) {
+    if (img == nullptr || img->pictures.empty()) return;
+    for (int t = 0; t < n;) {
+        const int32_t r = img->row(first + t);
+        int run = 1;
+        if (r >= 0) {
+            while (t + run < n && img->row(first + t + run) == r + run) ++run;
+            ck(cudaMemcpyAsync(rows + size_t(t) * kWidth, img->rows.data() + size_t(r) * kWidth,
+                               size_t(run) * kWidth * sizeof(float), cudaMemcpyHostToDevice, stream_),
+               "picture rows");
+        }
+        t += run;
+    }
+}
+
+void* NemoEngine::lend(size_t bytes, std::string& why) {
+    bytes = (bytes + 255) & ~size_t(255);
+    const size_t held = m->gpu0_expert_bytes;
+    if (bytes > held) {
+        why = "the main GPU's experts take " + std::to_string(held >> 20) + " MiB, less than the " +
+              std::to_string(bytes >> 20) + " asked for";
+        return nullptr;
+    }
+    ck(cudaSetDevice(m->gpu0), "loan device");
+    ck(cudaDeviceSynchronize(), "loan sync");
+    uint8_t* at = m->gpu0_experts + (held - bytes);
+    if (loan_copied_ != bytes) {
+        loan_copied_ = 0;
+        loan_copy_ = {};
+        if (!loan_copy_.alloc(bytes, cudaHostAllocDefault)) {
+            why = "no RAM for a copy of " + std::to_string(bytes >> 20) + " MiB of experts";
+            return nullptr;
+        }
+        ck(cudaMemcpy(loan_copy_.as<uint8_t>(), at, bytes, cudaMemcpyDeviceToHost), "loan copy");
+        loan_copied_ = bytes;
+    }
+    lent_ = bytes;
+    return at;
+}
+
+void NemoEngine::unlend() {
+    if (lent_ == 0) return;
+    ck(cudaSetDevice(m->gpu0), "loan device");
+    ck(cudaDeviceSynchronize(), "loan sync");   // the encoder's last kernels
+    ck(cudaMemcpy(m->gpu0_experts + (m->gpu0_expert_bytes - lent_), loan_copy_.as<uint8_t>(), lent_,
+                  cudaMemcpyHostToDevice),
+       "loan back");
+    lent_ = 0;
+}
+
 void NemoEngine::forward(const int32_t* tokens, int n, int n_logits, bool save_snapshots) {
     if (n < 1 || n > kPromptChunk || pos + n > max_ctx || (save_snapshots && n > drafts + 1))
         throw std::runtime_error("nemochonk: invalid forward range");
@@ -2153,6 +2203,7 @@ void NemoEngine::forward(const int32_t* tokens, int n, int n_logits, bool save_s
     ck(cudaMemcpyAsync(d_tokens_, tokens, size_t(n) * sizeof(int), cudaMemcpyHostToDevice, stream_), "tok h2d");
 
     embed_tokens(d_tokens_, d_emb_buf_, n, stream_);
+    place_pictures(d_emb_buf_, pos, n);
     embed_copy_to_streams(d_emb_buf_, w_, n, stream_);
     if (prof_.on) prof_.mark("start", stream_);
 
@@ -2209,6 +2260,7 @@ void NemoEngine::mtp_prefill_cache(const int32_t* tokens, const float* d_h_rows,
         ck(cudaMemcpyAsync(d_tokens_, tokens + off, size_t(cur) * sizeof(int), cudaMemcpyHostToDevice, stream_),
            "mtp tok");
         embed_tokens(d_tokens_, d_emb_buf_, cur, stream_);
+        place_pictures(d_emb_buf_, int64_t(start_pos) + off + 1, cur);   // cell t is paired with the token after it
         mtp_pair_norm(d_emb_buf_, d_h_rows + size_t(off) * kWidth, mtp.enorm, mtp.hnorm, w_->hidden, cur, m->hp.rms_eps,
                       stream_);
         qmat_linear(mtp.eh_proj, w_->hidden, w_->update, cur, w_->q8_1, stream_);

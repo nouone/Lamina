@@ -119,6 +119,7 @@ struct HParams {
     float ssm_decay_min = 0.0f;   // < 0 means clamp decay log-rate from below
     int32_t eos_id = 2;
     int32_t bos_id = 1;
+    int32_t image_pad = -1;   // [IMG]: a picture's row in a prompt (-1: the vocabulary has none)
 };
 
 struct DeltaState {

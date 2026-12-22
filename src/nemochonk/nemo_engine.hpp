@@ -8,6 +8,7 @@
 #include "lamina/core/weight_arena.hpp"
 #include "lamina/kernels/nemo_prompt.hpp"
 #include "lamina/kernels/sampler.hpp"
+#include "lamina/program/serve_io.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -59,6 +60,7 @@ struct NemoModel {
     std::vector<uint8_t> cpu_experts;         // host RAM for cold experts
     std::vector<uint8_t> mtp_experts_host;    // host RAM for blk.40 MTP experts (keeps GPU 0 VRAM free for hot main
                                               // experts)
+    size_t gpu0_expert_bytes = 0;             // gpu0_experts' size
     int n_gpu0_experts = 0;
     int n_gpu1_experts = 0;
     int n_cpu_experts = 0;
@@ -144,6 +146,7 @@ public:
     int64_t hits_gpu0 = 0;
     int64_t hits_gpu1 = 0;
     int64_t hits_cpu = 0;
+    const lamina::program::ImageCells* img = nullptr;   // the pictures of the prompt being read (null: none)
 
     void init(std::unique_ptr<NemoModel> model, int ctx, bool fp8, bool mtp, int n_drafts, int cpu_threads);
     ~NemoEngine();
@@ -175,6 +178,13 @@ public:
     // Copy last computed logits row to host (for --dump-full-logits / diagnostics).
     void read_logits(std::vector<float>& out, int row = 0);
 
+    // The image encoder's loan: the end of the main GPU's experts, between two requests. Their bytes are kept in RAM
+    // from the first loan on (nothing changes them after the load) and copied back by unlend().
+    // lend: the memory, at least `bytes` of it, or null with `why`.
+    void* lend(size_t bytes, std::string& why);
+    void unlend();
+    size_t lent_bytes() const { return lent_; }
+
     // Pointer to last target hidden state (on GPU 0) after forward().
     const float* last_hidden_dev(int row = 0) const { return d_last_h_ + size_t(row) * kWidth; }
 
@@ -189,6 +199,11 @@ public:
 
 private:
     friend class NemoCache;
+    // Puts the prompt's picture rows over the embeddings in `rows`, which are the cells [first, first + n)'s.
+    void place_pictures(float* rows, int64_t first, int n);
+    lamina::core::HostAlloc loan_copy_;   // the bytes of the experts at the end of gpu0_experts
+    size_t loan_copied_ = 0;              // how many of them it holds
+    size_t lent_ = 0;                     // the loan that is out (0: none)
     cudaStream_t stream_ = nullptr;
     cudaStream_t scatter_stream_ = nullptr;
     cudaEvent_t route_ready_ = nullptr;

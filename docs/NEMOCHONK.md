@@ -46,7 +46,10 @@ preset `lamina serve -m` takes for this model.
   ones. Further cards are not used.
 - **RAM.** The experts the GPUs do not hold. At 262,144 tokens of context an RTX 3090 and an RTX 5070 Ti hold 9,394 of
   MXFP4_MOE's 14,336 experts (29.2 GiB), and 4,942 (15.4 GiB) stay in RAM.
-- **Pictures** are not read.
+- **Pictures** need the model's projector (`mmproj-*.gguf`) and a `vision` section in the config. The image encoder keeps
+  no VRAM: for each new picture it borrows the end of the first GPU's experts, the least used ones there, which are
+  copied back from RAM after it. That copy stays in RAM, at the loan's size (about 2 GB for a Q8_0 projector).
+  [Below](#pictures) is the section.
 
 ### Options
 
@@ -63,6 +66,19 @@ preset `lamina serve -m` takes for this model.
 
 The engine ignores options it does not know, without a message. Upstream's `--draft-vocab`, `--drafter`,
 `--layer-split` and `clocks=` do nothing for this model here.
+
+### Pictures
+
+```json
+"vision": {
+  "mmproj": "D:/models/mmproj-NemoChonk-Nano-95B-A7B-Q8_0.gguf",
+  "gpu": true,
+  "lend": true
+}
+```
+
+`tools/mmproj_q8.py` makes a Q8_0 projector of a BF16 one, for a smaller loan. A picture takes up to 3,025 tokens. Without
+`"lend"` the encoder keeps its VRAM, which moves experts to RAM. The loan is on the first GPU only.
 
 ### Thinking levels
 

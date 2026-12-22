@@ -13,6 +13,7 @@
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/kernels/native_mmvq.hpp"
 #include "lamina/kernels/nemo_q8_rows.hpp"
+#include "lamina/nemochonk/chat_tags.hpp"
 
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -141,6 +142,7 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1, doubl
         if (const auto* v = meta.get("nemochonk.router.bias_space")) m.hp.router_bias_on_logits = (v->s == "logit");
         if (const auto* v = meta.get("tokenizer.ggml.eos_token_id")) m.hp.eos_id = int32_t(v->u);
         if (const auto* v = meta.get("tokenizer.ggml.bos_token_id")) m.hp.bos_id = int32_t(v->u);
+        m.hp.image_pad = int32_t(meta.token_id(std::string(kImagePad)));
 
         const int total_blocks = int(get_u32("nemochonk.block_count", kNBlocks));
         const int nextn = int(get_u32("nemochonk.nextn_predict_layers", 0));
@@ -548,6 +550,7 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1, doubl
             }
         }
         m.n_gpu0_experts = int(list0.size());
+        m.gpu0_expert_bytes = used0;
         m.n_gpu1_experts = int(list1.size());
         m.n_cpu_experts = int(list_cpu.size());
 

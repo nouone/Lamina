@@ -6,6 +6,7 @@
 #include "lamina/core/expert_placement.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/prompt_cache.hpp"
+#include "lamina/nemochonk/chat_tags.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/program/serve_protocol.hpp"
 
@@ -178,7 +179,9 @@ struct Args {
     int drafts = 3;
     double expert_vram = -1.0;
     lamina::core::CacheOptions cache;
+    std::string emb;   // --emb: generate mode's pictures, a file of the image encoder's rows
     bool serve = false;
+    bool vision = false;   // --vision: GENI requests' pictures
     bool use_mtp = true;
     bool use_graphs = true;
     bool fp8_kv = false;
@@ -232,6 +235,12 @@ int parse_args(int argc, char** argv, Args& o) {
             o.threads = std::atoi(v);
         } else if (a == "--serve") {
             o.serve = true;
+        } else if (a == "--vision") {
+            o.vision = true;
+        } else if (a == "--emb") {
+            const char* v = next();
+            if (!v) return 2;
+            o.emb = v;
         } else if (a == "--expert-vram") {
             const char* v = next();
             if (!v) return 2;
@@ -288,13 +297,13 @@ int parse_args(int argc, char** argv, Args& o) {
                        false)) {
             if (i >= argc) return 2;
         } else if (a == "--file-cache" || a == "--no-file-cache" || a == "--arena-place" || a == "--no-arena-place" ||
-                   a == "--kv-grow" || a == "--no-kv-grow" || a == "--vision" || a == "--ssd-keepalive" ||
-                   a == "--no-ssd-keepalive" || a == "--tier-doorbell") {
+                   a == "--kv-grow" || a == "--no-kv-grow" || a == "--ssd-keepalive" || a == "--no-ssd-keepalive" ||
+                   a == "--tier-doorbell") {
             // Accepted for compatibility with lamina server defaults
         } else if (a == "--prefill" || a == "--prefill-min" || a == "--prefill-pass" || a == "--arena-pin" ||
                    a == "--park-mib" || a == "--prompt-cache-disk" || a == "--prompt-cache-disk-gib" ||
                    a == "--spec-min-p" || a == "--spec-lookup" || a == "--warm-ms" || a == "--prefill-lend" ||
-                   a == "--adapt-every" || a == "--drafter" || a == "--mtp" || a == "--emb") {
+                   a == "--adapt-every" || a == "--drafter" || a == "--mtp") {
             if (!next()) return 2;
         } else {
             // Ignore unknown flags softly when invoked from lamina serve
@@ -339,7 +348,25 @@ void prefill_prompt(NemoEngine& E, const std::vector<int32_t>& ids, size_t reuse
     }
 }
 
-void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options, const std::string& model_identity) {
+/// LEND <device> <bytes>: VRAM of the main GPU's experts for the image encoder, until UNLEND
+void lend(NemoEngine& E, const std::string& line) {
+    long long dev = -1;
+    unsigned long long bytes = 0;
+    std::string why =
+        lamina::program::lend_refusal(line, lamina::program::serve_io().in_process, E.lent_bytes() > 0, dev, bytes);
+    void* at = nullptr;
+    if (why.empty() && dev != E.m->gpu0)
+        why = "NemoChonk's engine lends on its main GPU alone (GPU " + std::to_string(E.m->gpu0) + ")";
+    if (why.empty()) at = E.lend(size_t(bytes), why);
+    if (at == nullptr) {
+        lamina::program::print_no_loan(why);
+        return;
+    }
+    lamina::program::print_lent(at, E.lent_bytes(), 0, 0, "the room of the main GPU's least used experts");
+}
+
+void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options, const std::string& model_identity,
+                    bool vision) {
     NemoCache cache(E, options, model_identity);
     // A request that throws leaves the state between two positions: its conversation is not saved.
     struct DropOnThrow {
@@ -372,17 +399,33 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options, co
             cache.remove(line.substr(std::strlen("CACHE-DELETE ")));
             continue;
         }
-        if (line.rfind("GEN ", 0) != 0) {
+        if (proto::has_fields(line, proto::kLend)) {
+            lend(E, line);
+            continue;
+        }
+        if (line == proto::kUnlend) {
+            E.unlend();
+            serve_print("UNLENT\n");
+            continue;
+        }
+        const bool geni = proto::has_fields(line, proto::kGenI);
+        if (!geni && !proto::has_fields(line, proto::kGen)) {
             serve_print("ERR expected GEN <max_new> [key=value ...] <ids>\n");
             continue;
         }
+        E.unlend();   // a request while a loan is out: the experts come back first
         lamina::program::GenRequest rq;
         std::string label;   // the client's own conversation id, for the saved files' names
         std::string bad =
-            lamina::program::parse_gen(line.c_str() + 4, false, rq, [&](const std::string& key, const char* value) {
+            lamina::program::parse_gen_line(line, geni, rq, [&](const std::string& key, const char* value) {
                 if (key == "lamina_conversation_id") label = value;
             });
         if (bad.empty()) bad = lamina::program::gen_fits(rq, E.m->hp.n_vocab, E.max_ctx - kMaxVerify);
+        lamina::program::ImageCells pictures;
+        if (bad.empty() && geni)
+            bad = vision ? lamina::program::picture_cells(rq.emb, rq.ids, {E.m->hp.image_pad}, E.m->hp.n_embd,
+                                                          rq.img_keys, pictures)
+                         : "this engine was started without --vision";
         if (!bad.empty()) {
             serve_print("ERR %s\n", bad.c_str());
             continue;
@@ -403,7 +446,12 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options, co
         else cache.set_identity("", "", 0);
         const std::vector<int64_t> prompt =
             rq.utility ? std::vector<int64_t>() : std::vector<int64_t>(ids.begin(), ids.end());
-        const size_t reuse = cache.begin(prompt, {}, 0, 0, nullptr, track ? rq.conversation_hash : std::string());
+        // A picture's cells all have one id: its key tells the cache which picture they are.
+        std::vector<lamina::core::ImgKey> picture_keys;
+        if (!rq.utility)
+            for (const auto& p : pictures.pictures) picture_keys.push_back({p.cell, p.key});
+        const size_t reuse =
+            cache.begin(prompt, picture_keys, 0, 0, nullptr, track ? rq.conversation_hash : std::string());
         if (track) cache.print();   // the Monitor shows the conversation in VRAM from here
         // Between requests the cache must say what the engine holds; else (a title's request, or no cache) the
         // next request does not continue from it.
@@ -412,9 +460,11 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options, co
         };
         if (reuse > 0) serve_print("RESUME %zu\n", reuse);
 
+        E.img = &pictures;
         prefill_prompt(
             E, ids, reuse, [&] { return input.stop.load(); },
             [&](size_t done) { serve_print("PP %zu %zu\n", done, ids.size() - reuse); }, track ? &cache : nullptr);
+        E.img = nullptr;
         const double prompt_ms = ms_since(t_pp0);
 
         if (input.stop.load()) {
@@ -573,11 +623,17 @@ int run(int argc, char** argv) {
     E.use_graphs = o.use_graphs;
     E.init(std::move(model), int(o.max_ctx), o.fp8_kv, o.use_mtp, o.drafts, o.threads);
 
+    if ((o.vision || !o.emb.empty()) && E.m->hp.image_pad < 0) {
+        std::fprintf(stderr, "lamina nemochonk: the model's vocabulary has no %.*s token, so it takes no pictures\n",
+                     int(kImagePad.size()), kImagePad.data());
+        return 2;
+    }
+
     if (o.serve) {
         const std::string identity = o.cache.spill_dir.empty()
                                          ? std::string()
                                          : lamina::core::model_files_identity(lamina::gguf_split_paths(o.model));
-        run_serve_loop(E, o.cache, identity);
+        run_serve_loop(E, o.cache, identity, o.vision);
         return 0;
     }
 
@@ -591,8 +647,19 @@ int run(int argc, char** argv) {
         return 2;
     }
 
+    lamina::program::ImageCells pictures;
+    if (!o.emb.empty()) {
+        if (const std::string e =
+                lamina::program::picture_cells(o.emb, prompt, {E.m->hp.image_pad}, E.m->hp.n_embd, {}, pictures);
+            !e.empty()) {
+            std::fprintf(stderr, "lamina nemochonk: --emb: %s\n", e.c_str());
+            return 2;
+        }
+        E.img = &pictures;
+    }
     const auto t0 = Clock::now();
     prefill_prompt(E, prompt, 0, nullptr, nullptr);
+    E.img = nullptr;
     const double pp_ms = ms_since(t0);
 
     lamina::kernels::SamplerParams greedy{};
