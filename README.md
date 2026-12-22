@@ -3,8 +3,9 @@
 > This is nouone's fork of [eddoursul/Lamina](https://github.com/eddoursul/Lamina):
 > [what it adds](#what-this-fork-adds).
 >
-> If this fork helps you, you can [buy me a coffee](https://buymeacoffee.com/nou.one). It supports the fork's work,
-> not the original project's.
+> Support this fork:
+>
+> <a href="https://buymeacoffee.com/nou.one"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy me a coffee" height="36"></a>
 
 Lamina is an inference engine, meticulously optimized to run on several consumer cards, 5070 Ti + two 3090s in my case. Single card setups benefit from some optimizations as well.
 
