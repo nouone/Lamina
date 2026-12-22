@@ -72,8 +72,6 @@ Everything upstream had on 2026-12-21, and:
 
 ![The Monitor page while a model loads: the cards blur behind a progress bar](docs/images/monitor-loading.png)
 
-![The Monitor page in dark mode, in a narrower window](docs/images/monitor-dark.png)
-
 **Tools**
 
 - **`tools/gguf_audit.py`** checks a re-uploaded model file against its source:
