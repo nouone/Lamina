@@ -270,17 +270,45 @@ int64_t ModelRouter::swaps() const {
 }
 
 namespace {
-constexpr size_t kLoadTimesKept = 5;   // a model's last loads: the mean follows a new disk or config soon
+constexpr size_t kLoadTimesKept = 5;   // a model's last loads and stops: the mean follows a new disk or config soon
+
+double mean_of(const std::vector<double>& v) {
+    double sum = 0.0;
+    for (double s : v) sum += s;
+    return v.empty() ? 0.0 : sum / (double) v.size();
 }
+
+void keep_time(std::vector<double>& v, double s) {
+    v.push_back(s);
+    if (v.size() > kLoadTimesKept) v.erase(v.begin());
+}
+
+/// "1.5,2.0" -> {1.5, 2.0}: the last kLoadTimesKept of the parsable ones
+std::vector<double> times_of(const std::string& text) {
+    std::vector<double> secs;
+    std::stringstream rest(text);
+    for (std::string v; std::getline(rest, v, ',');) {
+        char* end = nullptr;
+        const double s = std::strtod(v.c_str(), &end);
+        if (end != v.c_str() && std::isfinite(s) && s >= 0.0) secs.push_back(s);
+    }
+    if (secs.size() > kLoadTimesKept) secs.erase(secs.begin(), secs.end() - (std::ptrdiff_t) kLoadTimesKept);
+    return secs;
+}
+}   // namespace
 
 double ModelRouter::usual_load_s(int index) const {
     if (index < 0 || index >= (int) specs_.size()) return 0.0;
     std::lock_guard<std::mutex> lk(mu_);
-    const auto it = load_times_.find(specs_[(size_t) index].id);
-    if (it == load_times_.end() || it->second.empty()) return 0.0;
-    double sum = 0.0;
-    for (double s : it->second) sum += s;
-    return sum / (double) it->second.size();
+    const auto it = times_.find(specs_[(size_t) index].id);
+    return it == times_.end() ? 0.0 : mean_of(it->second.load);
+}
+
+double ModelRouter::usual_unload_s(int index) const {
+    if (index < 0 || index >= (int) specs_.size()) return 0.0;
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = times_.find(specs_[(size_t) index].id);
+    return it == times_.end() ? 0.0 : mean_of(it->second.unload);
 }
 
 double ModelRouter::loading_elapsed_s() const {
@@ -288,27 +316,37 @@ double ModelRouter::loading_elapsed_s() const {
     return loading_ >= 0 ? std::max(0.0, mono() - swap_t0_) : 0.0;
 }
 
+double ModelRouter::expected_swap_s() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (loading_ < 0) return 0.0;
+    const auto in = times_.find(specs_[(size_t) loading_].id);
+    const double load = in == times_.end() ? 0.0 : mean_of(in->second.load);
+    if (load <= 0.0) return 0.0;   // the start's time unknown: no estimate (the stop alone would mislead)
+    double unload = 0.0;
+    if (swap_victim_ >= 0) {
+        const auto out = times_.find(specs_[(size_t) swap_victim_].id);
+        if (out != times_.end()) unload = mean_of(out->second.unload);
+    }
+    return unload + load;
+}
+
 void ModelRouter::remember_load_times(std::string path) {
-    // one line a model: its id, a tab, its seconds comma-separated (an id holds no tab: config keys)
-    std::map<std::string, std::vector<double>> read;
+    // one line a model: its id, a tab, its loads' seconds comma-separated, a tab, its stops' (an id holds no tab)
+    std::map<std::string, Times> read;
     std::ifstream in(path, std::ios::binary);
     for (std::string line; std::getline(in, line);) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         const size_t tab = line.find('\t');
         if (tab == std::string::npos || tab == 0) continue;
-        std::vector<double> secs;
-        std::stringstream rest(line.substr(tab + 1));
-        for (std::string v; std::getline(rest, v, ',');) {
-            char* end = nullptr;
-            const double s = std::strtod(v.c_str(), &end);
-            if (end != v.c_str() && std::isfinite(s) && s >= 0.0) secs.push_back(s);
-        }
-        if (secs.size() > kLoadTimesKept) secs.erase(secs.begin(), secs.end() - (std::ptrdiff_t) kLoadTimesKept);
-        if (!secs.empty()) read[line.substr(0, tab)] = std::move(secs);
+        const size_t tab2 = line.find('\t', tab + 1);
+        Times t;
+        t.load = times_of(line.substr(tab + 1, tab2 == std::string::npos ? std::string::npos : tab2 - tab - 1));
+        if (tab2 != std::string::npos) t.unload = times_of(line.substr(tab2 + 1));
+        if (!t.load.empty() || !t.unload.empty()) read[line.substr(0, tab)] = std::move(t);
     }
     std::lock_guard<std::mutex> lk(mu_);
     load_times_file_ = std::move(path);
-    for (auto& [id, secs] : read) load_times_.emplace(id, std::move(secs));   // (a load before this call wins)
+    for (auto& [id, t] : read) times_.emplace(id, std::move(t));   // (a load before this call wins)
 }
 
 /// whether a turn for `index` waits: it is not the loaded model, a swap is under way, or a queued request names
@@ -476,6 +514,7 @@ void ModelRouter::run() {
                 swapping_ = true;
                 loading_ = target;   // (the list says which model is coming up, whatever was loaded)
                 swap_t0_ = mono();
+                swap_victim_ = victim;
                 break;
             }
         }
@@ -497,6 +536,8 @@ void ModelRouter::run() {
                 try {
                     log_line("unloading model \"" + name + "\" ...");
                     old->unload();
+                    const std::lock_guard<std::mutex> tl(mu_);
+                    keep_time(times_[name].unload, mono() - t0);   // the next swap away from it expects as much
                     log_line("model \"" + name + "\" unloaded in " + std::to_string((int) std::lround(mono() - t0)) +
                              " s");
                 } catch (const std::exception& e) {
@@ -525,17 +566,18 @@ void ModelRouter::run() {
             swapping_ = false;
             loading_ = -1;
             if (error.empty()) {
-                std::vector<double>& times = load_times_[specs_[(size_t) target].id];
-                times.push_back(mono() - swap_t0_);   // the whole wait: the loaded model's stop and this start
-                if (times.size() > kLoadTimesKept) times.erase(times.begin());
-                save_times = load_times_file_.empty() ? "" : load_times_file_;
+                keep_time(times_[specs_[(size_t) target].id].load, load_s);
+                save_times = load_times_file_;
                 if (!save_times.empty())
-                    for (const auto& [id, secs] : load_times_) {
-                        save_body += id + "\t";
-                        for (size_t k = 0; k < secs.size(); ++k) {
-                            char v[32];
-                            std::snprintf(v, sizeof v, "%s%.1f", k ? "," : "", secs[k]);
-                            save_body += v;
+                    for (const auto& [id, t] : times_) {
+                        save_body += id;
+                        for (const std::vector<double>* secs : {&t.load, &t.unload}) {
+                            save_body += "\t";
+                            for (size_t k = 0; k < secs->size(); ++k) {
+                                char v[32];
+                                std::snprintf(v, sizeof v, "%s%.1f", k ? "," : "", (*secs)[k]);
+                                save_body += v;
+                            }
                         }
                         save_body += "\n";
                     }

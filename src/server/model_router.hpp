@@ -143,11 +143,14 @@ public:
     int64_t refused_timeout() const;
     /// the model loads done since the start: the first one and every swap's
     int64_t swaps() const;
-    /// a model's usual load (its last few, the loaded model's stop included), in seconds: 0 before its first.
-    /// The Monitor fills its Loading bar against it
+    /// a model's usual start and stop (the mean of its last few), in seconds: 0 before its first
     double usual_load_s(int index) const;
+    double usual_unload_s(int index) const;
     /// how long the swap running now has run, in seconds (0 when none runs)
     double loading_elapsed_s() const;
+    /// how long the swap running now usually takes: the loaded model's usual stop and the next one's usual start
+    /// (0: none runs, or the next model never started). The Monitor fills its Loading bar against it
+    double expected_swap_s() const;
     /// keep the load times in this file across restarts (read now, written after each load); none: memory only
     void remember_load_times(std::string path);
 
@@ -191,8 +194,12 @@ private:
     bool stopping_ = false;
     std::string broken_;   ///< an engine that did not stop: the process cannot load another (empty: none)
     int64_t refused_full_ = 0, refused_timeout_ = 0, swaps_ = 0;
-    std::map<std::string, std::vector<double>> load_times_;   ///< by model id: its last loads, oldest first
-    double swap_t0_ = 0.0;                                    ///< when the swap running now started (mono)
+    struct Times {
+        std::vector<double> load, unload;   ///< a model's last starts and stops, oldest first
+    };
+    std::map<std::string, Times> times_;   ///< by model id
+    double swap_t0_ = 0.0;                 ///< when the swap running now started (mono)
+    int swap_victim_ = -1;                 ///< the model it stops (-1: none was loaded)
     std::string load_times_file_;
     std::thread worker_;
 };

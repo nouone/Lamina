@@ -64,15 +64,21 @@ int main() {
         CHECK(j.outcome == JoinOutcome::kGranted);
         CHECK(r.usual_load_s(0) >= 0.1 && r.usual_load_s(0) < 5.0);
         CHECK(r.loading_elapsed_s() == 0.0);   // no swap runs now
+        CHECK(r.expected_swap_s() == 0.0);
         j.lease.release();
+        auto jb = r.join(1);   // a swap: alpha's stop is kept too, beta's start joins the file's two
+        CHECK(jb.outcome == JoinOutcome::kGranted);
+        CHECK(r.usual_load_s(1) > 2.0 && r.usual_load_s(1) < 3.0);
+        jb.lease.release();
         std::string text;   // (the swap's thread writes the file just after it grants: a moment later)
-        for (int tries = 0; tries < 100 && text.find("alpha") == std::string::npos; ++tries) {
+        for (int tries = 0; tries < 100 && text.find("beta\t2.0,4.0,0.") == std::string::npos; ++tries) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             std::ifstream back(file, std::ios::binary);
             text.assign(std::istreambuf_iterator<char>(back), std::istreambuf_iterator<char>());
         }
-        CHECK(text.find("alpha\t0.1") == 0 || text.find("alpha\t0.2") == 0);
-        CHECK(text.find("beta\t2.0,4.0\n") != std::string::npos);
+        CHECK(text.find("alpha\t0.1\t0.0\n") == 0 || text.find("alpha\t0.2\t0.0\n") == 0);   // a load, a stop
+        CHECK(text.find("beta\t2.0,4.0,0.1\t\n") != std::string::npos ||
+              text.find("beta\t2.0,4.0,0.2\t\n") != std::string::npos);
         CHECK(text.find("bad") == std::string::npos);
         ModelRouter again(two(), {[&l](int i) { return l(i); }});
         again.remember_load_times(file.string());

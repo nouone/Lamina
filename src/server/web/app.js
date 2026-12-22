@@ -136,7 +136,8 @@ let modelsAt = 0;
 let switchingTo = "";   // the model a pick is loading: the bar shows its dot until the router settles it
 // the Monitor's switch note: the model being loaded, and why it stopped when the server died or the load failed
 let switchShown = "", switchStopped = "", switchName = "", switchFade = 0;
-// the Loading bar fills against the model's usual load (the server keeps its last few): the swap's elapsed
+// the Loading bar fills against the swap's usual length (the server keeps each model's last few starts and stops):
+// the swap's elapsed
 // seconds as the server last said them, counted on here between reads; no usual load yet: the flowing bar
 let switchUsual = 0, switchSince = null, switchTick = 0;
 function switchFill(done) {
@@ -161,7 +162,12 @@ function renderSwitch(loadingId, failed) {
     switchShown = switchStopped = "";   // a model came up after all (the server restarted, another pick)
   }
   const row = switchShown ? routedModels.find((m) => m.id === switchShown) : null;
-  switchUsual = (row && row.load_s) || 0;
+  // how long the swap usually takes: the server's own estimate while it runs (the stop of the model it ends and
+  // this one's start), else this page's from the rows (before the router has taken the pick up)
+  const leaving = routedModels.find((m) => modelState(m) === "loaded" && m.id !== switchShown);
+  if (row && row.status && row.status.expected_s) switchUsual = row.status.expected_s;
+  else if (!(row && modelState(row) === "loading")) switchUsual = row && row.load_s ? row.load_s + ((leaving && leaving.unload_s) || 0) : 0;
+  else switchUsual = 0;
   if (row && modelState(row) === "loading" && row.status.elapsed_s != null) switchSince = {el: row.status.elapsed_s, at: Date.now()};
   else if (!switchShown || switchSince == null) switchSince = switchShown && switchUsual ? {el: 0, at: Date.now()} : null;
   const on = switchShown !== "", note = $("switch-note");

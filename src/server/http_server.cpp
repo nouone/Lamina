@@ -488,10 +488,15 @@ void get_models_routed(Exchange& x) {
         } else {
             m["status"] = {{"value", i == coming ? "loading" : !err.empty() ? "failed" : "unloaded"}};
             if (!err.empty() && i != coming) m["status"]["message"] = err;
-            if (i == coming) m["status"]["elapsed_s"] = std::round(r.loading_elapsed_s() * 10) / 10;
+            if (i == coming) {   // the Monitor's Loading bar: how far the swap is against how long it usually takes
+                m["status"]["elapsed_s"] = std::round(r.loading_elapsed_s() * 10) / 10;
+                if (const double expected = r.expected_swap_s(); expected > 0)
+                    m["status"]["expected_s"] = std::round(expected * 10) / 10;
+            }
         }
-        // its usual load: the Monitor's Loading bar fills against it (none before the model's first load)
+        // its usual start and stop (none before the first): a page's own pick estimates its swap from them
         if (const double usual = r.usual_load_s(i); usual > 0) m["load_s"] = std::round(usual * 10) / 10;
+        if (const double usual = r.usual_unload_s(i); usual > 0) m["unload_s"] = std::round(usual * 10) / 10;
         data.push_back(m);
     }
     x.reply(200, {{"object", "list"}, {"data", data}});
