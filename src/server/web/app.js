@@ -449,10 +449,8 @@ function renderHardware(hw, st, experts) {
 
   const gpus = hw.gpus || [];   // in the engine's order: the main GPU first
   // where a model's experts are (live.experts; null without a loaded one whose engine says it): a column, and where
-  // the CPU computes some, its row beside the cards' - its load and RAM then stand there, not in the title too.
-  // Under 5% of them in RAM it has none: a few the cards dropped wait there until a chat picks them (and the next
-  // step moves them to a card), so the row would only come and go
-  const cpuRow = experts?.total > 0 && experts.cpu >= 0.05 * experts.total;
+  // the RAM holds the rest, its row beside the cards' - its load and RAM then stand there, not in the title too
+  const cpuRow = experts?.total > 0;
   // the share leads, in the device's color; the count beside it is short ("4.5K"), whole in the tooltip
   const memoryOf = (used, total, decimals) => !Number.isFinite(used) || !(total > 0) ? memoryFigure(used, total, decimals)
     : '<span class="hw-share"><b>' + fmt(100 * used / total) + '%</b><span class="u">' + esc(gb(used, decimals)) + " / " + esc(gb(total, 0)) + ' GB</span></span>';
@@ -471,7 +469,12 @@ function renderHardware(hw, st, experts) {
   const loadBar = (util) => Number.isFinite(util) ? '<span class="gpu-load"><span class="gpu-load__track"><span class="gpu-load__fill" style="width:' +
     Math.min(100, Math.max(0, util)) + '%"></span></span><span class="gpu-load__pct">' + figure(util, "%") + '</span></span>' : "–";
   const cpu = {name: esc(shortCpu(st.cpu_name) || "CPU"), title: esc($("hardware-cpu").title),
-               memory: memoryOf(hw.ram_used, hw.ram_total, 0), load: loadBar(hw.cpu), experts: expertsOf(experts?.cpu)};
+               memory: memoryOf(hw.ram_used, hw.ram_total, 0), load: loadBar(hw.cpu),
+               // under 5%, a quiet "<5%" (the count in its tooltip): a few the cards dropped wait in RAM until a chat
+               // picks one, which the next step moves to a card, so their count would only come and go
+               experts: experts?.total > 0 && (experts.cpu || 0) < 0.05 * experts.total
+                 ? '<span class="muted" title="' + fmt(experts.cpu || 0) + " of " + fmt(experts.total) + ' experts in RAM">&lt;5%</span>'
+                 : expertsOf(experts?.cpu)};
   // each GPU row names its card, so no color key: VRAM is text (bars sat at 95% all day and said nothing)
   const gpuFacts = (g) => {
     // capability, not the current link: an idle card drops to Gen1 (nvmlDeviceGetCurrPcieLinkGeneration)
