@@ -449,8 +449,10 @@ function renderHardware(hw, st, experts) {
 
   const gpus = hw.gpus || [];   // in the engine's order: the main GPU first
   // where a model's experts are (live.experts; null without a loaded one whose engine says it): a column, and where
-  // the CPU computes some, its row beside the cards' - its load and RAM then stand there, not in the title too
-  const cpuRow = experts?.cpu > 0;
+  // the CPU computes some, its row beside the cards' - its load and RAM then stand there, not in the title too.
+  // Under 5% of them in RAM it has none: a few the cards dropped wait there until a chat picks them (and the next
+  // step moves them to a card), so the row would only come and go
+  const cpuRow = experts?.total > 0 && experts.cpu >= 0.05 * experts.total;
   // the share leads, in the device's color; the count beside it is short ("4.5K"), whole in the tooltip
   const memoryOf = (used, total, decimals) => !Number.isFinite(used) || !(total > 0) ? memoryFigure(used, total, decimals)
     : '<span class="hw-share"><b>' + fmt(100 * used / total) + '%</b><span class="u">' + esc(gb(used, decimals)) + " / " + esc(gb(total, 0)) + ' GB</span></span>';
@@ -513,7 +515,7 @@ function renderHardware(hw, st, experts) {
   }).join("") + (cpuRow ? '<div class="gpu-card" style="--gpu-color: var(--st-warn)" title="' + cpu.title + '">' +
       '<div class="gpu-card__head"><span class="gpu-name"><span class="gpu-dot"></span><span class="gpu-model">' + cpu.name + '</span></span></div>' +
       '<div class="gpu-card__row"><span class="hw-label">RAM</span><span class="gpu-card__val">' + cpu.memory + '</span></div>' +
-      '<div class="gpu-card__row"><span class="hw-label">Experts</span><span class="gpu-card__val">' + cpu.experts + '</span>' +
+      '<div class="gpu-card__row"><span class="hw-label">Experts in RAM</span><span class="gpu-card__val">' + cpu.experts + '</span>' +
       '<span class="gpu-card__nums"><span class="hw-label">Load</span> ' + cpu.load + '</span></div></div>' : "") ||
     '<div class="gpu-card muted">GPU telemetry unavailable</div>';
 }
