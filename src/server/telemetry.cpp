@@ -1053,6 +1053,7 @@ struct Telemetry::Impl {
     std::mutex stop_mu, join_mu;
     std::condition_variable stop_cv;
     bool stop = false;
+    bool sampled = false;   // the first sample is out (the sampler thread's)
     std::thread thread;
 
     json sample() {
@@ -1079,7 +1080,9 @@ struct Telemetry::Impl {
         if (s.contains("ram_used"))   // the Monitor's split of the RAM: what this process holds of it
             if (const auto own = own_ram()) {
                 s["ram_lamina"] = *own;
-                if (const auto w = windows_ram()) {
+                // (not in the first sample: opening Windows' counters is slow and would hold up every
+                // other figure of /metrics and the Monitor at the server's start)
+                if (const auto w = sampled ? windows_ram() : std::nullopt) {
                     s["ram_compressed"] = w->compressed;
                     s["ram_windows"] = w->system;
                 }
@@ -1097,6 +1100,7 @@ struct Telemetry::Impl {
                 record(hist, s);
                 note_peaks(hist, peaks, s);
                 now = std::move(s);
+                sampled = true;
             } catch (...) {   // nothing here may end the server (an exception out of a thread would): skip the second
             }
             lk.lock();
