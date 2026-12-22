@@ -187,10 +187,13 @@ function renderSwitch(loadingId, failed) {
   note.classList.remove("is-leaving");
   note.hidden = false;
   switchName = title(switchShown);
-  $("switch-note-head").innerHTML = switchStopped
-    ? `Could not load <b>${esc(switchName)}</b>` : `<b>${esc(switchName)}</b>`;
-  $("switch-note-sub").textContent = switchStopped.trim() || (switchStopped ? "" : "Loading…");
-  $("switch-note-sub").hidden = switchStopped !== "" && !switchStopped.trim();
+  // loading: the bar alone (the header pill names the model); a failed load says why, a dead server nothing
+  const why = switchStopped.trim();
+  $("switch-note-head").innerHTML = why ? `Could not load <b>${esc(switchName)}</b>` : "";
+  $("switch-note-head").hidden = !why;
+  $("switch-note-sub").textContent = why;
+  $("switch-note-sub").hidden = !why;
+  note.setAttribute("aria-label", why ? `Could not load ${switchName}` : `Loading ${switchName}`);
   if (!switchStopped) {
     setPill("switching", `Loading · ${switchName}`);
     switchFill(false);

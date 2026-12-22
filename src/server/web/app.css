@@ -214,9 +214,10 @@ main { flex: 1; min-height: 0; display: flex; }
    when the server dies or the load fails */
 body[data-switching] #app-header .st-card, body[data-switching] #view-monitor .st-card {
   filter: blur(4px) saturate(.5); opacity: .5; pointer-events: none; user-select: none; }
-.switch-note { position: fixed; z-index: 30; left: 50%; top: 190px; transform: translateX(-50%); display: grid; gap: 12px;
-  width: min(400px, calc(100vw - 32px)); padding: 18px 20px; border: 1px solid var(--st-line); border-radius: var(--st-r-md);
-  background: var(--st-surface); box-shadow: var(--st-sh-pop); transition: opacity 400ms var(--st-ease); }
+/* no frame: the panel's surface feathers into the blurred cards (a wide soft shadow of its own color) */
+.switch-note { position: fixed; z-index: 30; left: 50%; top: 210px; transform: translateX(-50%); display: grid; gap: 12px;
+  width: min(360px, calc(100vw - 64px)); padding: 20px 24px; border-radius: var(--st-r-xl);
+  background: var(--st-surface); box-shadow: 0 0 48px 20px var(--st-surface); transition: opacity 400ms var(--st-ease); }
 .switch-note.is-leaving { opacity: 0; }
 #app-header .st-card, #view-monitor .st-card { transition: filter 400ms var(--st-ease), opacity 400ms var(--st-ease); }
 .switch-note__head { font-size: var(--st-fs-base); font-weight: var(--st-fw-semibold); color: var(--st-ink); }
