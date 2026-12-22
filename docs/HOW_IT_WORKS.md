@@ -1,5 +1,24 @@
 # How Lamina works
 
+```mermaid
+flowchart TD
+  L["<b>Lamina</b><br/>chat page, model picker,<br/>Monitor, console, APIs,<br/>saved chats (RAM, disk)"]
+  L --> B["<b>Built-in engines</b><br/>Qwen, Hy4, Inkling,<br/>Gemma, Mistral 5 Nano"]
+  B --> G["Your GPUs, and RAM<br/>for what they do not hold"]
+  L <-->|"prompts, answers,<br/>chat state (KV) get and set"| S["<b>Engine socket</b><br/>one C interface"]
+  subgraph D["lamina-glimmer-turbo.dll"]
+    A["<b>Adapter</b><br/>adapter.cpp"] <--> T["<b>glimmer-turbo</b><br/>a llama.cpp,<br/>with a small patch"]
+  end
+  S <--> D
+  S -.- F["A future engine,<br/>with an adapter of its own"]
+  D --> R["One 24 GB GPU<br/>Muse Glimmer 1.5 and its drafter"]
+```
+
+Lamina's server talks to every engine in the same way. The built-in engines are Lamina's own code. An engine of another
+project is a DLL behind the engine socket (`include/lamina/engine_socket.h`): its adapter turns the socket's calls into
+that project's own, and Lamina keeps the chats, whose state it gets from the engine and sets again. The first is
+glimmer-turbo: [GLIMMER.md](GLIMMER.md). The rest of this page is about the built-in engine for Qwen3.8-Flash-Next.
+
 Qwen3.8-Flash-Next has 125 billion parameters, but each token passes through a small part of them: most of the model
 is experts, and each token uses 10 of a layer's 512. Lamina keeps all of them in RAM, puts the ones the model uses most
 on the GPUs, computes the rest on the CPU beside the GPUs, and checks several tokens in each pass of the model. This
