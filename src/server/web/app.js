@@ -135,7 +135,7 @@ let routedModels = [];
 let modelsAt = 0;
 let switchingTo = "";   // the model a pick is loading: the bar shows its dot until the router settles it
 // the Monitor's switch note: the model being loaded, and why it stopped when the server died or the load failed
-let switchShown = "", switchStopped = "";
+let switchShown = "", switchStopped = "", switchName = "", switchFade = 0;
 function renderSwitch(loadingId, failed) {
   const title = (id) => { const m = routedModels.find((x) => x.id === id); return modelTitle((m && (m.name || m.id)) || id).title; };
   const dead = "The server stopped. Start it again to load a model.";
@@ -148,15 +148,21 @@ function renderSwitch(loadingId, failed) {
   } else if (switchStopped && metricsFailures === 0 && routedModels.some((m) => modelState(m) === "loaded")) {
     switchShown = switchStopped = "";   // a model came up after all (the server restarted, another pick)
   }
-  const on = switchShown !== "";
-  document.body.toggleAttribute("data-switching", on);
+  const on = switchShown !== "", note = $("switch-note");
+  document.body.toggleAttribute("data-switching", on);   // the cards' blur eases out by itself (a transition)
   document.body.toggleAttribute("data-switch-stopped", on && switchStopped !== "");
-  $("switch-note").hidden = !on;
-  if (!on) return;
+  clearTimeout(switchFade);
+  if (!on) {   // done: the note fades out with the blur, then leaves the page
+    if (!note.hidden) { note.classList.add("is-leaving"); switchFade = setTimeout(() => { note.hidden = true; }, 400); }
+    return;
+  }
+  note.classList.remove("is-leaving");
+  note.hidden = false;
+  switchName = title(switchShown);
   $("switch-note-head").innerHTML = switchStopped
-    ? `Could not switch to <b>${esc(title(switchShown))}</b>` : `Switching to <b>${esc(title(switchShown))}</b>`;
+    ? `Could not load <b>${esc(switchName)}</b>` : `Loading <b>${esc(switchName)}</b>`;
   $("switch-note-sub").textContent = switchStopped || "The figures come back when it has loaded.";
-  if (!switchStopped) setPill("switching", `Switching · ${title(switchShown)}`);
+  if (!switchStopped) setPill("switching", `Loading · ${switchName}`);
 }
 function kt(n) { return n >= 1048576 ? `${+(n / 1048576).toFixed(1)}M` : n >= 1024 ? `${Math.round(n / 1024)}k` : String(n); }
 async function loadModels(force) {
@@ -339,7 +345,7 @@ function render(m) {
     setPill("idle", monitorUptime ? `Idle · up ${monitorUptime}` : "Idle");
   }
   if (live.state !== "error" && live.queued > 0) setPill("queued", `${live.queued} queued`);
-  if (switchShown && !switchStopped) setPill("switching", `Switching · ${$("switch-note-head").textContent.replace(/^Switching to /, "")}`);
+  if (switchShown && !switchStopped) setPill("switching", `Loading · ${switchName}`);
   if (tab === "monitor") renderMonitor(live, hw, st, eng, last, m.requests || [], m.totals, m.requests_kept, m.time);
   if (tab === "about") renderAbout(eng, hw, st);
 }

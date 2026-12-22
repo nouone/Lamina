@@ -213,11 +213,12 @@ main { flex: 1; min-height: 0; display: flex; }
 /* a model switch: the Monitor's cards blur under a note with the state row's flowing bar; the bar stops (red)
    when the server dies or the load fails */
 body[data-switching] #app-header .st-card, body[data-switching] #view-monitor .st-card {
-  filter: blur(4px) saturate(.5); opacity: .5; pointer-events: none; user-select: none;
-  transition: filter var(--st-dur) var(--st-ease), opacity var(--st-dur) var(--st-ease); }
+  filter: blur(4px) saturate(.5); opacity: .5; pointer-events: none; user-select: none; }
 .switch-note { position: fixed; z-index: 30; left: 50%; top: 190px; transform: translateX(-50%); display: grid; gap: 12px;
   width: min(400px, calc(100vw - 32px)); padding: 18px 20px; border: 1px solid var(--st-line); border-radius: var(--st-r-md);
-  background: var(--st-surface); box-shadow: var(--st-sh-pop); }
+  background: var(--st-surface); box-shadow: var(--st-sh-pop); transition: opacity 400ms var(--st-ease); }
+.switch-note.is-leaving { opacity: 0; }
+#app-header .st-card, #view-monitor .st-card { transition: filter 400ms var(--st-ease), opacity 400ms var(--st-ease); }
 .switch-note__head { font-size: var(--st-fs-base); font-weight: var(--st-fw-semibold); color: var(--st-ink); }
 .switch-note__head b { color: #7146b2; font-weight: var(--st-fw-bold); }
 [data-theme="dark"] .switch-note__head b { color: var(--st-cache-gpu); }
