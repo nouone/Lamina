@@ -60,7 +60,7 @@ typedef struct {
     int64_t vocab;
     const int32_t* stop_ids;    /* the tokens an answer ends with; valid until unload() */
     int32_t n_stop_ids;
-    int32_t pictures;           /* 1: generate() takes pictures */
+    int32_t picture_id;         /* the token a picture's places in a prompt hold; below 0: it takes no pictures */
 } lamina_engine_info;
 
 typedef struct {
@@ -73,11 +73,13 @@ typedef struct {
     float scale;
 } lamina_engine_lora;
 
-/* a picture's file bytes (PNG, JPEG...), which stands at `at` in the prompt's ids, before the id there */
+/* a picture: its pixels, and its `n` places in the prompt's ids from `at` on (picture_places() many) */
 typedef struct {
     int64_t at;
-    const void* data;
-    uint64_t bytes;
+    int64_t n;
+    int32_t width, height;
+    const uint8_t* rgb;         /* width x height x 3 bytes, the rows from the top */
+    uint64_t key;               /* the same picture's, whenever it is sent */
 } lamina_engine_picture;
 
 typedef struct {
@@ -156,6 +158,10 @@ typedef struct {
     int32_t (*kv_get)(lamina_engine* e, void* data, uint64_t size, uint64_t* written, char* err, size_t err_size);
     int32_t (*kv_set)(lamina_engine* e, const void* data, uint64_t size, char* err, size_t err_size);
     void (*kv_clear)(lamina_engine* e);
+
+    /* how many places in a prompt a picture of this size takes; NULL where it takes no pictures */
+    int32_t (*picture_places)(lamina_engine* e, int32_t width, int32_t height, int64_t* places, char* err,
+                              size_t err_size);
 } lamina_engine_api;
 
 typedef const lamina_engine_api* (*lamina_engine_entry_fn)(uint32_t abi);

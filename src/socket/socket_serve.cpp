@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -36,7 +37,7 @@ using lamina::program::serve_print;
 struct Args {
     std::string library;   ///< --engine-library
     std::string model;
-    std::vector<std::string> files;   ///< the drafter's and the adapters': the saved conversations depend on them
+    std::vector<std::string> files;   ///< the drafter's, the projector's and the adapters': the saved conversations depend on them
     std::vector<std::string> engine;   ///< the engine's settings
     std::vector<std::pair<std::string, double>> loras;
     lamina::core::CacheOptions cache;
@@ -48,7 +49,7 @@ struct Args {
 bool not_for_us(const std::string& a, bool& value) {
     static const char* const flags[] = {"--file-cache",    "--no-file-cache",    "--arena-place",   "--no-arena-place",
                                         "--kv-grow",       "--no-kv-grow",       "--ssd-keepalive", "--tier-doorbell",
-                                        "--no-ssd-keepalive"};
+                                        "--no-ssd-keepalive", "--vision"};
     static const char* const values[] = {"--expert-cache", "--expert-profile", "--expert-profile-save",
                                          "--expert-profile-save-every", "--arena-pin", "--adapt-every", "--ple-io",
                                          "--pcie-mode", "--pcie-frac", "--cpu-threads", "--pool-workers"};
@@ -89,11 +90,12 @@ int parse_args(int argc, char** argv, Args& o) {
             if (value) next();
         } else {
             o.engine.push_back(a);
-            if (a == "--drafter" || a == "--lora" || a == "--lora-scaled") {
+            if (a == "--drafter" || a == "--mmproj" || a == "--lora" || a == "--lora-scaled") {
                 const std::string v = next();
                 o.engine.push_back(v);
                 for (size_t at = 0; at < v.size();) {
-                    const size_t comma = a == "--drafter" ? v.size() : std::min(v.find(',', at), v.size());
+                    const bool one = a == "--drafter" || a == "--mmproj";
+                    const size_t comma = one ? v.size() : std::min(v.find(',', at), v.size());
                     std::string file = v.substr(at, comma - at);
                     at = comma + 1;
                     double scale = 1.0;
@@ -101,7 +103,7 @@ int parse_args(int argc, char** argv, Args& o) {
                         scale = std::atof(file.c_str() + colon + 1);
                         file.resize(colon);
                     }
-                    if (a != "--drafter") o.loras.emplace_back(file, scale);
+                    if (!one) o.loras.emplace_back(file, scale);
                     o.files.push_back(file);
                 }
             }
@@ -348,6 +350,54 @@ bool read_scales(const std::string& text, size_t adapters, std::vector<lamina_en
     return true;
 }
 
+/// A request's pictures: their pixels, as the server wrote them (Vision::encode's "SVP1" files, or a list of them)
+struct Pictures {
+    std::vector<std::vector<uint8_t>> rgb;
+    std::vector<lamina_engine_picture> list;
+};
+std::string read_picture(const std::string& path, Pictures& out) {
+    std::ifstream f(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
+    int32_t head[4] = {};
+    if (!f.read(reinterpret_cast<char*>(head), sizeof head) || head[0] != 0x31505653 || head[1] < 1 || head[2] < 1 ||
+        head[3] < 1)
+        return "bad picture file " + path;
+    std::vector<uint8_t> px(size_t(head[1]) * size_t(head[2]) * 3);
+    if (!f.read(reinterpret_cast<char*>(px.data()), std::streamsize(px.size()))) return "short picture file " + path;
+    lamina_engine_picture p{};
+    p.n = head[3];
+    p.width = head[1];
+    p.height = head[2];
+    out.rgb.push_back(std::move(px));
+    p.rgb = out.rgb.back().data();   // (a vector's bytes stay where they are when it moves)
+    out.list.push_back(p);
+    return "";
+}
+/// ... at their places in `ids`: the runs of `pad`
+std::string read_pictures(const lamina::program::GenRequest& rq, int32_t pad, Pictures& out) {
+    std::ifstream f(std::filesystem::path(std::u8string(rq.emb.begin(), rq.emb.end())), std::ios::binary);
+    std::string head;
+    if (std::getline(f, head) && head == "SVL1") {
+        for (std::string file; std::getline(f, file);)
+            if (!file.empty())
+                if (std::string bad = read_picture(file, out); !bad.empty()) return bad;
+    } else if (std::string bad = read_picture(rq.emb, out); !bad.empty()) {
+        return bad;
+    }
+    const char* const mismatch = "the prompt and its pictures do not match";
+    if (rq.img_keys.size() != out.list.size()) return mismatch;
+    const int64_t n = int64_t(rq.ids.size());
+    int64_t at = 0;
+    for (size_t i = 0; i < out.list.size(); ++i) {
+        lamina_engine_picture& p = out.list[i];
+        while (at < n && rq.ids[size_t(at)] != pad) ++at;
+        p.at = at;
+        p.key = rq.img_keys[i];
+        for (int64_t k = 0; k < p.n; ++k, ++at)
+            if (at >= n || rq.ids[size_t(at)] != pad) return mismatch;
+    }
+    return std::find(rq.ids.begin() + at, rq.ids.end(), pad) == rq.ids.end() ? "" : mismatch;
+}
+
 void serve(Loaded& l, const Args& o) {
     lamina::program::ServeInput input(!lamina::program::serve_io().in_process);
     SocketCache cache(l, o.cache, saved_identity(o, l));
@@ -382,20 +432,33 @@ void serve(Loaded& l, const Args& o) {
             serve_print("UNLENT\n");
             continue;
         }
-        if (!proto::has_fields(line, proto::kGen)) {
-            serve_print("ERR %s\n", proto::has_fields(line, proto::kGenI)
-                                        ? "this engine takes no pictures"
-                                        : "expected GEN <max_new> [key=value ...] <ids>");
+        if (proto::has_fields(line, proto::kPicture)) {
+            int width = 0, height = 0;
+            int64_t places = 0;
+            const bool asked = std::sscanf(proto::fields_of(line, proto::kPicture).data(), "%d %d", &width, &height) == 2;
+            if (l.info.picture_id < 0) serve_print("ERR no image projector is loaded\n");
+            else if (!asked || width < 1 || height < 1) serve_print("ERR expected PICTURE <width> <height>\n");
+            else if (l.api->picture_places(l.e, width, height, &places, l.err, sizeof l.err) != 0)
+                serve_print("ERR %s\n", l.err);
+            else serve_print("PLACES %lld\n", (long long) places);
+            continue;
+        }
+        const bool geni = proto::has_fields(line, proto::kGenI);
+        if (!geni && !proto::has_fields(line, proto::kGen)) {
+            serve_print("ERR %.*s\n", int(proto::kExpectedGen.size()), proto::kExpectedGen.data());
             continue;
         }
         lamina::program::GenRequest rq;
         std::string label, scales;
         std::string bad =
-            lamina::program::parse_gen_line(line, false, rq, [&](const std::string& key, const char* value) {
+            lamina::program::parse_gen_line(line, geni, rq, [&](const std::string& key, const char* value) {
                 if (key == "lamina_conversation_id") label = value;
                 else if (key == "lora") scales = value;
             });
         if (bad.empty()) bad = lamina::program::gen_fits(rq, l.info.vocab, l.info.context);
+        Pictures pictures;
+        if (bad.empty() && geni)
+            bad = l.info.picture_id < 0 ? "no image projector is loaded" : read_pictures(rq, l.info.picture_id, pictures);
         if (bad.empty() && !rq.score.empty()) bad = std::string(l.api->name) + " gives no token scores";
         std::vector<lamina_engine_lora> loras;
         if (bad.empty() && !read_scales(scales, o.loras.size(), loras))
@@ -424,8 +487,10 @@ void serve(Loaded& l, const Args& o) {
                                int64_t(rq.ids.size()));
         else cache.set_identity("", "", 0);
         if (cache.enabled()) {
-            cache.begin(track ? std::vector<int64_t>(rq.ids.begin(), rq.ids.end()) : std::vector<int64_t>(), {}, tag, 0,
-                        nullptr, track ? rq.conversation_hash : std::string());
+            std::vector<lamina::core::ImgKey> keys;
+            for (const lamina_engine_picture& p : pictures.list) keys.push_back({p.at, p.key});
+            cache.begin(track ? std::vector<int64_t>(rq.ids.begin(), rq.ids.end()) : std::vector<int64_t>(),
+                        track ? keys : std::vector<lamina::core::ImgKey>(), tag, 0, nullptr, track ? rq.conversation_hash : std::string());
             if (track) cache.print();   // the Monitor shows the conversation in VRAM from here
         }
 
@@ -454,6 +519,8 @@ void serve(Loaded& l, const Args& o) {
         q.n_biases = int32_t(biases.size());
         q.loras = loras.data();
         q.n_loras = int32_t(loras.size());
+        q.pictures = pictures.list.data();
+        q.n_pictures = int32_t(pictures.list.size());
         q.user = &r;
         q.on_prompt = on_prompt;
         q.on_token = on_token;

@@ -923,7 +923,8 @@ json mistral_kwargs(const json& kwargs) {
 // ---- Muse's form
 namespace {
 constexpr std::string_view kMuStart = "<|start|>", kMuMessage = "<|message|>", kMuEom = "<|eom|>", kMuEot = "<|eot|>",
-                           kMuBos = "<|begin_of_text|>", kMuPatch = "<|patch|>";
+                           kMuBos = "<|begin_of_text|>", kMuPatch = "<|patch|>",
+                           kMuImage = "<|image_start|>", kMuImageEnd = "<|image_end|>";
 constexpr std::string_view kMuCalls = "<atem:function_calls>", kMuInvoke = "<atem:invoke name=\"",
                            kMuInvokeEnd = "</atem:invoke>", kMuParam = "<atem:parameter name=\"",
                            kMuParamEnd = "</atem:parameter>";
@@ -1281,7 +1282,7 @@ ChatForm::MediaTags ChatForm::media_tags() const {
             return {std::string(g4::kImageStart), std::string(g4::kImagePad), "", std::string(g4::kImageEnd)};
         // a picture's pads (its rows, the encoder's row breaks among them), then its end; no start, no video
         case Kind::kMistral: return {"", std::string(nemochonk::kImagePad), "", std::string(nemochonk::kImageEnd)};
-        case Kind::kMuse: return {"", std::string(kMuPatch), "", ""};
+        case Kind::kMuse: return {std::string(kMuImage), std::string(kMuPatch), "", std::string(kMuImageEnd)};
         case Kind::kQwen: break;
     }
     return {kQwenVisionStart, kQwenImagePad, kQwenVideoPad, ""};

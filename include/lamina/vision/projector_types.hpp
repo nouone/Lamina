@@ -53,6 +53,14 @@ constexpr const ProjectorType* projector_type_named(std::string_view name) {
     return nullptr;
 }
 
+/// the types an engine reads itself (it encodes the picture: a model behind the engine socket)
+inline constexpr const char* kEngineProjectorTypes[] = {"muse-glimmer-1.5"};
+constexpr bool engine_reads_projector(std::string_view name) {
+    for (const char* t : kEngineProjectorTypes)
+        if (name == t) return true;
+    return false;
+}
+
 /// the types' names in words: "qwen3vl_merger, hy_v4_flash, ... and pixtral"
 inline std::string projector_types_text() {
     std::string out;

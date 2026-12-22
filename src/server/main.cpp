@@ -272,6 +272,12 @@ std::string no_lending(const json& cfg, const std::string& arch, std::vector<Gpu
     return "";
 }
 
+/// the config's projector is one its engine reads itself: no image encoder runs here
+bool engine_reads_pictures(const json& cfg) {
+    const std::string mmproj = jstr(jget(cfg, "vision"), "mmproj");
+    return !mmproj.empty() && lamina::vision::engine_reads_projector(projector_type(config_path(cfg, mmproj)));
+}
+
 /// a vision section that asks for a GPU and names none: the card pick_vision_gpu chooses, by its UUID, said in the
 /// window (the encoder would otherwise take CUDA's first); one that names its card by nvidia-smi's number: that
 /// card's UUID (the encoder finds its card among this process's CUDA devices, whose order is another).  With
@@ -281,6 +287,15 @@ std::string no_lending(const json& cfg, const std::string& arch, std::vector<Gpu
 void settle_vision_gpu(json& cfg, std::vector<GpuInfo>& gpus, const std::string& arch, std::string& lend_no,
                        bool tell = true) {
     lend_no.clear();
+    if (engine_reads_pictures(cfg)) {   // on the engine's own card
+        json& own = cfg["vision"];
+        if (tell && (!jget(own, "cuda_device").is_null() || jget(own, "gpu").is_string()))
+            log_line("the vision section's GPU is not used: this model's engine reads the pictures, on its own card");
+        own["gpu"] = jget(own, "gpu") != false;
+        own["lend"] = false;
+        own.erase("cuda_device");
+        return;
+    }
     // "gpu" naming a card (a name, a UUID's start, a PCI bus id, a number): the encoder on it, by its UUID
     if (const json& g = jget(jget(cfg, "vision"), "gpu"); g.is_string() && !strip(g.get<std::string>()).empty()) {
         if (gpus.empty()) gpus = nvidia_gpus();
@@ -973,9 +988,11 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
     st.lazy = jget(cfg, "lazy_load") == true;
     const bool lazy = st.lazy;
     bool vision_lends = false;   // its section's "lend", where the engine can lend
+    const bool engine_pictures = truthy(jget(cfg, "vision")) && engine_reads_pictures(cfg);
     if (truthy(jget(cfg, "vision"))) {
         if (!vision_built()) throw ConfigError(std::string("\"vision\": ") + vision_not_built());
-        say(lazy ? "vision encoder unloaded; it starts with the model ..." : "loading the vision encoder ...");
+        if (!engine_pictures)
+            say(lazy ? "vision encoder unloaded; it starts with the model ..." : "loading the vision encoder ...");
         // in this process, before the engine: what it takes of a GPU is taken when the engine sizes its caches
         json vcfg = cfg["vision"];   // a relative path from where the config's start, as for the engine
         for (const char* key : {"mmproj", "ffmpeg", "ffprobe", "temp_dir", "cache_dir"})
@@ -1003,6 +1020,10 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
         }
         vision_lends = truthy(jget(vcfg, "lend"));
         st.vision = std::make_shared<Vision>(vcfg, lazy);
+        if (engine_pictures) {   // (the engine encodes)
+            args.insert(args.end(), {"--mmproj", jstr(vcfg, "mmproj")});
+            if (!truthy(jget(vcfg, "gpu"))) args.push_back("--no-mmproj-offload");
+        }
     }
     say(lazy ? "model unloaded; the first request loads it ..."
              : "loading the model (the first start takes a minute or two) ...");
@@ -1034,6 +1055,10 @@ Started start_engine(json& cfg, const json& file_cfg, const ServerOptions& so, c
     auto le = std::make_shared<LaminaEngine>(args, log, lazy);
     le->silence_s = silence;
     st.engine = le;
+    if (engine_pictures) {
+        std::shared_ptr<Engine> engine = st.engine;
+        st.vision->set_counter([engine](int w, int h, std::string& why) { return engine->picture_places(w, h, why); });
+    }
     if (st.vision != nullptr && vision_lends) {   // the encoder's loans for its pictures, and the first one now
         std::shared_ptr<Engine> engine = st.engine;
         st.vision->set_lender(

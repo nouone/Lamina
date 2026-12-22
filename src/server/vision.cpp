@@ -518,8 +518,21 @@ void Vision::set_lender(Lend lend, std::function<void()> unlend) {
     unlender_ = std::move(unlend);
 }
 
+void Vision::set_counter(Count count) {
+    const std::lock_guard<std::mutex> lk(mu_);
+    counter_ = std::move(count);
+}
+
 void Vision::start() {
 #if LAMINA_VISION
+    if (vision::engine_reads_projector(projector_type(jstr(cfg_, "mmproj")))) {
+        const FfmpegTools tools = find_ffmpeg(jstr(cfg_, "ffmpeg"), jstr(cfg_, "ffprobe"));   // (rare formats)
+        const std::lock_guard<std::mutex> lk(mu_);
+        plan_ = std::make_unique<Plan>();
+        ff_ = tools;
+        engine_reads_ = alive_ = true;
+        return;
+    }
     using Clock = std::chrono::steady_clock;
     const json& cfg = cfg_;
     auto plan = std::make_unique<Plan>();
@@ -1630,6 +1643,20 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
     std::string err;
     if (!vision::decode_memory((const uint8_t*) data.data(), data.size(), picture, err))
         throw std::invalid_argument("the image could not be read (" + err + ")");
+    if (engine_reads_) {   // its pixels for the engine
+        ntok = counter_ ? counter_(picture.w, picture.h, err) : 0;
+        if (ntok <= 0) throw std::invalid_argument("the image could not be read: " + err);
+        const int32_t head[4] = {0x31505653, picture.w, picture.h, (int32_t) ntok};   // "SVP1"
+        std::ofstream f(out, std::ios::binary | std::ios::trunc);
+        f.write((const char*) head, sizeof head);
+        f.write((const char*) picture.px.data(), (std::streamsize) picture.px.size());
+        f.close();
+        if (!f) {
+            std::error_code ec;
+            fs::remove(out, ec);
+            throw std::invalid_argument("the image could not be read: it could not be written to " + u8_str(out));
+        }
+    } else {
     struct LeaseEnd {   // a picture encoded outside encode_all: its lease ends with it
         Vision& v;
         ~LeaseEnd() {
@@ -1647,6 +1674,7 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
                                     u8_str(out));
     }
     ntok = rows.n;
+    }
 #else
     throw std::invalid_argument(std::string("the image could not be read: ") + vision_not_built());
 #endif

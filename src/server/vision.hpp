@@ -122,6 +122,11 @@ public:
     /// that has no room, the CPU encodes.  Set once the engine exists, and called under the service's turn.
     using Lend = std::function<void*(int device, uint64_t bytes, std::string& why)>;
     void set_lender(Lend lend, std::function<void()> unlend);
+    /// A projector the engine reads itself (vision::engine_reads_projector): no encoder is loaded here, a picture's
+    /// file holds its pixels ("SVP1", width, height, places, then its RGB bytes), its places in a prompt `count`'s
+    /// (Engine::picture_places).  Set once the engine exists, called under the service's turn.
+    using Count = std::function<int64_t(int width, int height, std::string& why)>;
+    void set_counter(Count count);
     /// whether it borrows ("lend" with a GPU)
     bool lends() const { return lend_; }
     /// a borrowing encoder, the engine running: a picture at the projector's limit through a loan, so that the
@@ -231,6 +236,8 @@ private:
     int holds_ = 0;   ///< encode_all runs: a lease stays for its pictures
     Lend lender_;
     std::function<void()> unlender_;
+    bool engine_reads_ = false;
+    Count counter_;
     std::atomic<bool> alive_{false};
     std::mutex mu_;   ///< the encoder and the cache:
                       ///< a picture at a time

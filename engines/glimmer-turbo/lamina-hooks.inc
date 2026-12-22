@@ -139,6 +139,13 @@
     // true: the task was a chat's save or load in memory, and is done
     bool lamina_chat_task(const server_task & task) {
         const bool save = task.type == SERVER_TASK_TYPE_SLOT_SAVE;
+        if (save && g_lamina_hooks.pictures) {
+            *g_lamina_hooks.pictures = mctx;
+            auto res = std::make_unique<server_task_result_slot_save_load>();
+            res->id  = task.id;
+            queue_results.send(std::move(res));
+            return true;
+        }
         if (!g_lamina_hooks.chat || (!save && task.type != SERVER_TASK_TYPE_SLOT_RESTORE)) {
             return false;
         }

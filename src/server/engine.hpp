@@ -163,6 +163,12 @@ public:
         return nullptr;
     }
     virtual void unlend() {}
+    /// the places in a prompt a picture of this size takes, by an engine that reads pictures itself; 0 with why not
+    virtual int64_t picture_places(int width, int height, std::string& why) {
+        (void) width, (void) height;
+        why = "this engine reads no pictures";
+        return 0;
+    }
     virtual int64_t max_context() const { return max_context_; }
     virtual int64_t known_ctx() const { return known_ctx_; }
     virtual bool starting() const { return starting_.load(); }
@@ -279,6 +285,7 @@ public:
     void close() override;
     void* lend(int device, uint64_t bytes, std::string& why) override;
     void unlend() override;
+    int64_t picture_places(int width, int height, std::string& why) override;
     bool unloaded() const override { return unloaded_; }
     bool auto_load() const override { return true; }
     /// the engine's own words on why it ended (its log's tail)

@@ -25,6 +25,7 @@ inline constexpr std::string_view kStop = "STOP";       // the request before it
 inline constexpr std::string_view kBStop = "BSTOP";     // BSTOP <slot>
 inline constexpr std::string_view kLend = "LEND";       // LEND <device> <bytes>: VRAM for the image encoder
 inline constexpr std::string_view kUnlend = "UNLEND";   // the loan given back
+inline constexpr std::string_view kPicture = "PICTURE";   // PICTURE <width> <height>: a picture's places in a prompt?
 inline constexpr std::string_view kQuit = "QUIT";       // the engine ends
 
 // ---- the replies, from the engine
@@ -47,6 +48,7 @@ inline constexpr std::string_view kExperts = "EXPERTS";
 inline constexpr std::string_view kTiers = "TIERS";        // TIERS key=value ...: the expert tiers' counters
 inline constexpr std::string_view kLent = "LENT";          // LENT <address> <bytes> [<slots> <experts out>] [words]
 inline constexpr std::string_view kUnlent = "UNLENT";      // the loan is back
+inline constexpr std::string_view kPlaces = "PLACES";      // PLACES <count>: PICTURE's answer
 inline constexpr std::string_view kErr = "ERR";            // ERR <text>: refused, or failed
 inline constexpr std::string_view kNoLoan = "no loan: ";   // an ERR's text when a LEND is refused
 // an ERR's text for a line that is no request the engine knows

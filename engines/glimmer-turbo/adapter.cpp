@@ -238,6 +238,7 @@ struct Engine {
     std::vector<int32_t> stops;
     lamina_engine_info info{};
     std::atomic<bool> cancelled{false};
+    mtmd_context* pictures = nullptr;   ///< turbo's picture reader, asked for at the first picture
 };
 
 Engine* of(lamina_engine* e) { return reinterpret_cast<Engine*>(e); }
@@ -306,7 +307,10 @@ std::string load_model(Engine& e, const lamina_engine_config& c) {
     e.info.vocab = meta.model_vocab_n_tokens;
     e.info.stop_ids = e.stops.data();
     e.info.n_stop_ids = int32_t(e.stops.size());
-    e.info.pictures = 0;   // not yet
+    e.info.picture_id = -1;
+    if (!e.params.mmproj.path.empty())
+        if (const llama_tokens pad = common_tokenize(vocab, "<|patch|>", false, true); pad.size() == 1)
+            e.info.picture_id = pad[0];
     return "";
 }
 
@@ -357,17 +361,92 @@ int32_t api_info(lamina_engine* h, lamina_engine_info* out) {
     return 0;
 }
 
+/// a task on turbo's one slot, `chat` handed to it through the hooks: "" or why it failed
+std::string slot_task(Engine& e, server_task_type type, lamina_server_hooks::chat_memory* chat,
+                      int64_t* tokens = nullptr) try {
+    if (g_faulted) return "the engine had a GPU fault; restart Lamina";
+    server_task task(type);
+    auto reader = e.ctx->get_response_reader();
+    task.id = reader.get_new_id();
+    task.slot_action.id_slot = 0;
+    g_lamina_hooks.chat = chat;   // read by turbo's thread once the task is posted, and done with before its result
+    reader.post_task(std::move(task));
+    server_task_result_ptr x = reader.next([] { return g_faulted.load(); });
+    g_lamina_hooks.chat = nullptr;
+    if (!x) return "the engine had a GPU fault; restart Lamina";
+    if (x->is_error()) return static_cast<server_task_result_error*>(x.get())->err_msg;
+    if (auto* r = dynamic_cast<server_task_result_slot_save_load*>(x.get()); r && tokens) *tokens = int64_t(r->n_tokens);
+    return "";
+} catch (const std::exception& x) {
+    g_lamina_hooks.chat = nullptr;
+    return x.what();
+}
+
+/// a picture as turbo's piece of a prompt (`rgb` null: only its size counts)
+mtmd::input_chunk_ptr picture_chunk(Engine& e, int32_t width, int32_t height, const uint8_t* rgb, uint64_t key) {
+    if (!e.pictures) {
+        g_lamina_hooks.pictures = &e.pictures;
+        const std::string why = slot_task(e, SERVER_TASK_TYPE_SLOT_SAVE, nullptr);
+        g_lamina_hooks.pictures = nullptr;
+        if (!why.empty()) throw std::runtime_error(why);
+        if (!e.pictures) throw std::runtime_error("no image projector is loaded (--mmproj)");
+    }
+    mtmd::bitmap picture(mtmd_bitmap_init(uint32_t(width), uint32_t(height), rgb));
+    char id[24];
+    std::snprintf(id, sizeof id, "%016llx", (unsigned long long) key);
+    picture.set_id(id);
+    const std::string marker = mtmd_get_marker(e.pictures);
+    const mtmd_input_text text{marker.data(), marker.size(), false, true};
+    mtmd::input_chunks chunks(mtmd_input_chunks_init());
+    const mtmd_bitmap* bitmaps[] = {picture.ptr.get()};
+    if (mtmd_tokenize(e.pictures, chunks.ptr.get(), &text, bitmaps, 1) != 0)
+        throw std::runtime_error("turbo could not read the picture");
+    mtmd::input_chunk_ptr found;
+    for (size_t i = 0; i < chunks.size(); ++i) {
+        if (mtmd_input_chunk_get_type(chunks[i]) != MTMD_INPUT_CHUNK_TYPE_IMAGE) continue;
+        if (found) throw std::runtime_error("turbo reads this picture in several pieces, which Lamina cannot place");
+        found.reset(mtmd_input_chunk_copy(chunks[i]));
+    }
+    if (!found) throw std::runtime_error("turbo found no picture in it");
+    return found;
+}
+
+/// the prompt with its pictures in their places
+server_tokens prompt_tokens(Engine& e, const lamina_engine_request& r) {
+    if (!r.n_pictures) return server_tokens(llama_tokens(r.ids, r.ids + r.n_ids), false);
+    server_tokens out(llama_tokens{}, true);
+    int64_t at = 0;
+    for (int32_t i = 0; i < r.n_pictures; ++i) {
+        const lamina_engine_picture& p = r.pictures[i];
+        const mtmd::input_chunk_ptr chunk = picture_chunk(e, p.width, p.height, p.rgb, p.key);
+        if (int64_t(mtmd_input_chunk_get_n_tokens(chunk.get())) != p.n || p.at < at || p.at + p.n > r.n_ids)
+            throw std::runtime_error("a picture and its places in the prompt do not match");
+        for (; at < p.at; ++at) out.push_back(r.ids[at]);
+        out.push_back(chunk.get());
+        at += p.n;
+    }
+    for (; at < r.n_ids; ++at) out.push_back(r.ids[at]);
+    return out;
+}
+
+int32_t api_picture_places(lamina_engine* h, int32_t width, int32_t height, int64_t* places, char* err,
+                           size_t err_size) try {
+    *places = int64_t(mtmd_input_chunk_get_n_tokens(picture_chunk(*of(h), width, height, nullptr, 0).get()));
+    return 0;
+} catch (const std::exception& x) {
+    return fail(err, err_size, x.what());
+}
+
 int32_t api_generate(lamina_engine* h, const lamina_engine_request* r, lamina_engine_result* out, char* err,
                      size_t err_size) try {
     Engine& e = *of(h);
     if (g_faulted) return fail(err, err_size, "the engine had a GPU fault; restart Lamina");
     e.cancelled = false;
-    if (r->n_pictures) return fail(err, err_size, "this engine takes no pictures yet");
 
     server_task task(SERVER_TASK_TYPE_COMPLETION);
     auto reader = e.ctx->get_response_reader();
     task.id = reader.get_new_id();
-    task.tokens = server_tokens(llama_tokens(r->ids, r->ids + r->n_ids), false);
+    task.tokens = prompt_tokens(e, *r);
     task_params& p = task.params;
     p.sampling = e.params.sampling;
     p.speculative = e.params.speculative;
@@ -438,27 +517,6 @@ int32_t api_generate(lamina_engine* h, const lamina_engine_request* r, lamina_en
 
 void api_cancel(lamina_engine* h) { of(h)->cancelled = true; }
 
-/// a task on turbo's one slot, `chat` handed to it through the hooks: "" or why it failed
-std::string slot_task(Engine& e, server_task_type type, lamina_server_hooks::chat_memory* chat,
-                      int64_t* tokens = nullptr) try {
-    if (g_faulted) return "the engine had a GPU fault; restart Lamina";
-    server_task task(type);
-    auto reader = e.ctx->get_response_reader();
-    task.id = reader.get_new_id();
-    task.slot_action.id_slot = 0;
-    g_lamina_hooks.chat = chat;   // read by turbo's thread once the task is posted, and done with before its result
-    reader.post_task(std::move(task));
-    server_task_result_ptr x = reader.next([] { return g_faulted.load(); });
-    g_lamina_hooks.chat = nullptr;
-    if (!x) return "the engine had a GPU fault; restart Lamina";
-    if (x->is_error()) return static_cast<server_task_result_error*>(x.get())->err_msg;
-    if (auto* r = dynamic_cast<server_task_result_slot_save_load*>(x.get()); r && tokens) *tokens = int64_t(r->n_tokens);
-    return "";
-} catch (const std::exception& x) {
-    g_lamina_hooks.chat = nullptr;
-    return x.what();
-}
-
 int32_t api_kv_size(lamina_engine* h, uint64_t* bytes, int64_t* tokens, char* err, size_t err_size) {
     lamina_server_hooks::chat_memory m;
     const std::string why = slot_task(*of(h), SERVER_TASK_TYPE_SLOT_SAVE, &m, tokens);
@@ -494,7 +552,8 @@ const lamina_engine_api kApi = {sizeof(lamina_engine_api),
                                 api_kv_size,
                                 api_kv_get,
                                 api_kv_set,
-                                api_kv_clear};
+                                api_kv_clear,
+                                api_picture_places};
 
 }   // namespace
 
