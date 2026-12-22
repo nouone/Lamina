@@ -192,8 +192,8 @@ TIME_KEYS = {"created", "created_at", "timings", "started", "uptime_s", "since",
              "last_request_at", "wallclock_s", "queued_at", "admitted_at", "finished_at", "started_at", "completed_at",
              "queue_s", "load_s", "first_token_s", "tok_s", "tok_s_mean"}
 LIVE_KEYS = {"hardware", "hardware_static", "history"}
-# the headers that change from run to run (the length follows the masked values)
-VOLATILE_HEADERS = {"content-length", "date", "keep-alive"}
+# the headers that change from run to run (the length follows the masked values) or with the web app's files
+VOLATILE_HEADERS = {"content-length", "date", "keep-alive", "x-lamina-web"}
 _WS = re.compile(r"[ \t\n\r]*")
 _ATOM = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][-+]?\d+)?|true|false|null")
 
