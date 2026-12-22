@@ -32,9 +32,7 @@ std::filesystem::path program_folder() {
 #endif
 }
 
-std::filesystem::path of_utf8(const std::string& s) {
-    return std::filesystem::path(std::u8string(s.begin(), s.end()));
-}
+std::filesystem::path of_utf8(const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())); }
 
 void* open_file(const std::filesystem::path& file, std::string& why) {
 #ifdef _WIN32
@@ -42,8 +40,9 @@ void* open_file(const std::filesystem::path& file, std::string& why) {
     HMODULE h = LoadLibraryExW(file.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (h == nullptr) {
         const DWORD e = GetLastError();
-        why = e == ERROR_MOD_NOT_FOUND ? "a DLL it needs is missing (CUDA's cublas64_13.dll, or one of its own folder's)"
-                                       : "Windows error " + std::to_string(e);
+        why = e == ERROR_MOD_NOT_FOUND
+                  ? "a DLL it needs is missing (CUDA's cublas64_13.dll, or one of its own folder's)"
+                  : "Windows error " + std::to_string(e);
     }
     return reinterpret_cast<void*>(h);
 #else

@@ -1657,23 +1657,23 @@ std::pair<std::string, int64_t> Vision::encode(const std::string& source, bool i
             throw std::invalid_argument("the image could not be read: it could not be written to " + u8_str(out));
         }
     } else {
-    struct LeaseEnd {   // a picture encoded outside encode_all: its lease ends with it
-        Vision& v;
-        ~LeaseEnd() {
-            if (v.holds_ == 0) v.lease_end();
+        struct LeaseEnd {   // a picture encoded outside encode_all: its lease ends with it
+            Vision& v;
+            ~LeaseEnd() {
+                if (v.holds_ == 0) v.lease_end();
+            }
+        } lease_end_{*this};
+        auto* encoder = (vision::Encoder*) encoder_now(err);
+        if (encoder == nullptr) throw std::invalid_argument("the image could not be read: " + err);
+        if (!encoder->encode(picture, rows, err)) throw std::invalid_argument("the image could not be read: " + err);
+        if (lend_ && loaded_ != nullptr) ++loaded_->pictures;
+        if (!vision::write_rows(u8_str(out), rows)) {
+            std::error_code ec;
+            fs::remove(out, ec);
+            throw std::invalid_argument("the image could not be read: its embeddings could not be written to " +
+                                        u8_str(out));
         }
-    } lease_end_{*this};
-    auto* encoder = (vision::Encoder*) encoder_now(err);
-    if (encoder == nullptr) throw std::invalid_argument("the image could not be read: " + err);
-    if (!encoder->encode(picture, rows, err)) throw std::invalid_argument("the image could not be read: " + err);
-    if (lend_ && loaded_ != nullptr) ++loaded_->pictures;
-    if (!vision::write_rows(u8_str(out), rows)) {
-        std::error_code ec;
-        fs::remove(out, ec);
-        throw std::invalid_argument("the image could not be read: its embeddings could not be written to " +
-                                    u8_str(out));
-    }
-    ntok = rows.n;
+        ntok = rows.n;
     }
 #else
     throw std::invalid_argument(std::string("the image could not be read: ") + vision_not_built());

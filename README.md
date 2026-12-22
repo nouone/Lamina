@@ -35,6 +35,8 @@ Everything upstream had on 2026-12-21, and:
   computes the others, with drafts from the model file's MTP block. On an RTX 3090 and an RTX 5070 Ti the MXFP4 file
   generates about 125 tokens per second with 262,144 tokens of context. The engine is Khoa1661-TDK's, with parts of
   Alesha's Strata and this fork's own kernels: [docs/NEMOCHONK.md](docs/NEMOCHONK.md).
+- **Muse Glimmer 1.5 on glimmer-turbo.** Another project's engine, loaded as a DLL behind a small interface, with
+  Lamina's server, pictures, LoRA adapters and saved conversations around it: [docs/GLIMMER.md](docs/GLIMMER.md).
 - **Learned expert placement for Mistral 5 Nano.** The server counts which experts your chats use and puts those on the
   GPUs at the next start. On the same PC generation went from 123 to 128 tokens per second:
   [docs/NEMOCHONK.md](docs/NEMOCHONK.md#learned-placement).
@@ -210,6 +212,7 @@ keeps the placement the model file has, for native-template compatibility.
 - [docs/SETUP.md](docs/SETUP.md): the build, a model file, the release binaries, the configs, choosing the GPUs,
   Qwen3.6 and Qwen3.8-27B, Inkling 2 Mini, Gemma 4, Mistral 5 Nano.
 - [docs/NEMOCHONK.md](docs/NEMOCHONK.md): Mistral 5 Nano on this fork's engine: setup, options, learned placement, speeds.
+- [docs/GLIMMER.md](docs/GLIMMER.md): Muse Glimmer 1.5: its engine, options, and how another engine is added.
 - [docs/USING.md](docs/USING.md): the server, its API and web app, clients, pictures, image generation, MCP tools.
 - [docs/CONVERSATION-CACHE.md](docs/CONVERSATION-CACHE.md): conversations that survive a restart, their ids, titles
   and deletion.

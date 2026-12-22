@@ -273,6 +273,10 @@ const std::vector<OptionHelp>& engine_options() {
         {"--expert-cache", "auto|SIZE", 0, "Inkling 2: the first card's cache="},
         {"--vram-reserve-mib", "N", 0, "Inkling 2: the first card's reserve= in MiB"},
 
+        {"", "", 0, "Muse Glimmer 1.5 (an engine DLL)"},
+        {"--engine-library", "FILE", 0, "the engine's DLL, in place of engines/glimmer-turbo beside the program"},
+        {"--engine-args", "\"WORDS\"", 0, "the engine's own options, split at spaces"},
+
         {"", "", 0, "Serve mode (lamina sets these)"},
         {"--serve", "", C, "stay resident and take requests on stdin, as lamina sends them"},
         {"--vision", "", C, "--serve takes pictures too, the image encoder's rows beside a request's tokens"},

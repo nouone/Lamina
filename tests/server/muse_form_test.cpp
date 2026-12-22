@@ -85,15 +85,18 @@ int main() {
             CHECK(g.reasoning.empty() && g.content == "Hi there");
         }
         {   // an update, more reasoning, a call, every type of argument
-            const Got g = run(kSelf + "a" + kNext + " to=commentary<|message|>Looking." + kNext + kSelf + "b" + kNext +
-                                  kWeather + param("city", " New \"York\" <b>\n") + param("days", "3") +
-                                  param("hourly", "true") + param("opts", "{\"a\": [1, \"</x>\"]}") +
-                                  param("tags", "[\"x\"]") + kEnd,
-                              true, step);
+            const Got g =
+                run(kSelf + "a" + kNext + " to=commentary<|message|>Looking." + kNext + kSelf + "b" + kNext + kWeather +
+                        param("city", " New \"York\" <b>\n") + param("days", "3") + param("hourly", "true") +
+                        param("opts", "{\"a\": [1, \"</x>\"]}") + param("tags", "[\"x\"]") + kEnd,
+                    true, step);
             CHECK(g.reasoning == "a\n\nb" && g.content == "Looking.");
             CHECK(g.calls.size() == 1 && g.calls[0].first == "get_weather");
-            const json want = {{"city", " New \"York\" <b>\n"}, {"days", 3}, {"hourly", true},
-                               {"opts", {{"a", {1, "</x>"}}}}, {"tags", {"x"}}};
+            const json want = {{"city", " New \"York\" <b>\n"},
+                               {"days", 3},
+                               {"hourly", true},
+                               {"opts", {{"a", {1, "</x>"}}}},
+                               {"tags", {"x"}}};
             CHECK(g.calls[0].second == want);
             CHECK(json::parse(g.args) == want);   // (as streamed)
         }

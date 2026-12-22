@@ -259,9 +259,9 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs0
     const std::string conversation = req != nullptr ? conversation_hash(*req) : std::string();
     json kwargs = kwargs0;
     if (tok.form.muse() && !kwargs.contains("current_date"))   // (its template writes the date first of all)
-        kwargs["current_date"] = conversation_date(
-            conversation, std::none_of(messages.begin(), messages.end(),
-                                       [](const json& m) { return jstr(m, "role") == "assistant"; }));
+        kwargs["current_date"] =
+            conversation_date(conversation, std::none_of(messages.begin(), messages.end(),
+                                                         [](const json& m) { return jstr(m, "role") == "assistant"; }));
     // -> (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context. `force`: without
     // thinking the reply starts with the forced call's opening, so it ends the prompt
     std::map<std::string, Medium> fetched;

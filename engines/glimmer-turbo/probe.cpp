@@ -84,11 +84,13 @@ int main(int argc, char** argv) {
         };
         lamina_engine_result res{sizeof res};
         if (api->generate(e, &r, &res, err, sizeof err)) return std::printf("gen failed: %s\n", err), run.out;
-        std::printf("prompt %lld (reused %lld) %.0f ms, first token %.0f ms; %lld tokens (%zu got) %.0f ms = %.1f tok/s, "
-                    "drafts %lld/%lld, finish %d\n  ids:", (long long) res.prompt, (long long) res.reused, res.prompt_ms,
-                    std::chrono::duration<double, std::milli>(run.first - run.t0).count(), (long long) res.generated,
-                    run.out.size(), res.decode_ms, res.decode_ms > 0 ? res.generated * 1000.0 / res.decode_ms : 0,
-                    (long long) res.drafts_accepted, (long long) res.drafts_offered, res.finish);
+        std::printf(
+            "prompt %lld (reused %lld) %.0f ms, first token %.0f ms; %lld tokens (%zu got) %.0f ms = %.1f tok/s, "
+            "drafts %lld/%lld, finish %d\n  ids:",
+            (long long) res.prompt, (long long) res.reused, res.prompt_ms,
+            std::chrono::duration<double, std::milli>(run.first - run.t0).count(), (long long) res.generated,
+            run.out.size(), res.decode_ms, res.decode_ms > 0 ? res.generated * 1000.0 / res.decode_ms : 0,
+            (long long) res.drafts_accepted, (long long) res.drafts_offered, res.finish);
         for (size_t i = 0; i < run.out.size() && i < 12; ++i) std::printf(" %d", run.out[i]);
         std::printf("\n");
         return run.out;

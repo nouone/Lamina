@@ -15,7 +15,7 @@ concise command reference, and return here for defaults and trade-offs.
   and times include a unit (`55us`, `1.5ms`, `1s`). Command-line paths start at the current folder; config paths
   start beside the config, or at its `cwd`.
 - **Model names:** Flash-Next means Qwen3.8-Flash-Next, Qwen3.6 means Qwen3.6-35B-A3B, Inkling 2 means Inkling 2
-  Mini, Gemma 4 its E2B, E4B, 12B, 26B-A4B and 31B, and Mistral 5 Nano means Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B). An option that names a model applies only to that model; unsupported options stop startup with an error. This fork runs Mistral 5 Nano on an engine of its own: [NEMOCHONK.md](NEMOCHONK.md#options) lists the options it reads, and it ignores the others named for that model here.
+  Mini, Gemma 4 its E2B, E4B, 12B, 26B-A4B and 31B, and Mistral 5 Nano means Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B). An option that names a model applies only to that model; unsupported options stop startup with an error. This fork runs Mistral 5 Nano on an engine of its own: [NEMOCHONK.md](NEMOCHONK.md#options) lists the options it reads, and it ignores the others named for that model here. Muse Glimmer 1.5's are in [GLIMMER.md](GLIMMER.md#running-it).
 - **Measurements:** results come from the development PC and vary with hardware. Benchmark your own setup before
   keeping a tuning change: `lamina bench -m MODEL.gguf` before and after.
 

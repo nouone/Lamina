@@ -659,6 +659,7 @@ public:
         if (family == ModelFamily::Qwen4Exp) flash();
         else if (family == ModelFamily::Inkling2) inkling();
         else if (family == ModelFamily::Gemma4) gemma4();
+        else if (family == ModelFamily::MuseGlimmer) glimmer();
         else layered();   // (NemoChonk too: nemochonk() is the plan of upstream's engine, not built here)
         pictures();
     }
@@ -705,6 +706,7 @@ private:
     void ink_in_ram();
     void ink_whole();
     void layered();
+    void glimmer();
     bool qwen_room();
     void read_kept();
     void read_encoder(bool lends);
@@ -1027,6 +1029,28 @@ void ModelReport::layered() {
     }
     if (hy4) hy4_drafts();
     else mtp_drafts();
+}
+
+void ModelReport::glimmer() {
+    // Muse Glimmer: all of it on one GPU, its files' bytes and what its engine measured beside them
+    json probe = c;
+    (void) resolve_drafter(probe, m.arch);
+    const std::vector<std::string> pa = engine_args(probe);
+    const std::string dflash = drafter_arg(pa), mmproj = jstr(jget(c, "vision"), "mmproj");
+    const auto bytes = [](const std::string& file) {
+        std::error_code ec;
+        const auto n = file.empty() ? 0 : fs::file_size(u8_path(file), ec);
+        return ec ? 0.0 : (double) n;
+    };
+    const double files = (double) m.bytes + bytes(dflash) + bytes(mmproj);
+    const double card = main != nullptr ? (double) main->memory_mib * kMiB : 0.0;
+    say("  VRAM: the model" + std::string(dflash.empty() ? "" : ", its drafter") +
+        (mmproj.empty() ? "" : ", its projector") + " (" + gib(files) + ") on " +
+        (main != nullptr ? "GPU " + std::to_string(main->index) : std::string("its GPU")) + ", of its " + gib(card) +
+        "; K and V take what the context needs beside them");
+    if (card > 0 && files > card) stops.push_back("its GPU does not hold the model");
+    say(dflash.empty() ? "  drafts: none (no DFlash2 drafter, a GGUF named dflash-*, beside the model)"
+                       : "  drafts: DFlash2 (" + dflash + ")");
 }
 
 bool ModelReport::qwen_room() {
@@ -1397,6 +1421,7 @@ void ModelReport::pictures() {
     std::string card = jget(v, "cuda_device").is_null() ? std::string("a GPU") : str_of(v["cuda_device"]);
     if (const int i = jget(v, "cuda_device").is_null() ? -1 : find_gpu(card, gpus); i >= 0)
         if (const GpuInfo* g = gpu_by_index(gpus, i)) card = gpu_line(*g);
+    if (vision::engine_reads_projector(projector_type(mmproj))) card = "the engine's GPU";
     say("  pictures: " + mmproj + ", encoded " +
         (truthy(jget(v, "gpu"))
              ? "on " + card +

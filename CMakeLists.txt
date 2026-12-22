@@ -1240,6 +1240,16 @@ if(LAMINA_ENABLE_CUDA)
   lamina_engine_path(SOCKET lamina_socket lamina-socket src/socket/socket_main.cpp
                      SOURCES src/socket/socket_serve.cpp src/socket/library.cpp
                      LIBS lamina_core lamina_engine lamina_serve_io lamina_spec ${CMAKE_DL_LIBS})
+  if(LAMINA_BUILD_TESTS)
+    # ... and one that computes nothing, for the path's test
+    add_library(lamina-fake MODULE tests/socket/fake_engine.cpp)
+    target_include_directories(lamina-fake PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_executable(socket_test tests/socket/socket_test.cpp)
+    target_link_libraries(socket_test PRIVATE lamina_socket lamina_serve_io CUDA::cudart_static)
+    target_compile_definitions(socket_test PRIVATE LAMINA_FAKE_ENGINE="$<TARGET_FILE:lamina-fake>")
+    add_dependencies(socket_test lamina-fake)
+    add_test(NAME socket_test COMMAND socket_test)
+  endif()
 endif()
 
 if(LAMINA_BUILD_TESTS)

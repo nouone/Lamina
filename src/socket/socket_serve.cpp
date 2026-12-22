@@ -4,6 +4,7 @@
 #include "lamina/artifact/gguf_split.hpp"
 #include "lamina/core/cuda_fault.hpp"
 #include "lamina/core/expert_placement.hpp"
+#include "lamina/core/gpu_select.hpp"
 #include "lamina/core/prompt_cache.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/program/serve_protocol.hpp"
@@ -37,7 +38,8 @@ using lamina::program::serve_print;
 struct Args {
     std::string library;   ///< --engine-library
     std::string model;
-    std::vector<std::string> files;   ///< the drafter's, the projector's and the adapters': the saved conversations depend on them
+    std::vector<std::string> files;    ///< the drafter's, the projector's and the adapters': the saved conversations
+                                       ///< depend on them
     std::vector<std::string> engine;   ///< the engine's settings
     std::vector<std::pair<std::string, double>> loras;
     lamina::core::CacheOptions cache;
@@ -47,12 +49,20 @@ struct Args {
 /// The settings of Lamina's other paths, which its presets and its server may write into any model's line: `value`,
 /// whether one follows
 bool not_for_us(const std::string& a, bool& value) {
-    static const char* const flags[] = {"--file-cache",    "--no-file-cache",    "--arena-place",   "--no-arena-place",
-                                        "--kv-grow",       "--no-kv-grow",       "--ssd-keepalive", "--tier-doorbell",
+    static const char* const flags[] = {"--file-cache",       "--no-file-cache", "--arena-place",   "--no-arena-place",
+                                        "--kv-grow",          "--no-kv-grow",    "--ssd-keepalive", "--tier-doorbell",
                                         "--no-ssd-keepalive", "--vision"};
-    static const char* const values[] = {"--expert-cache", "--expert-profile", "--expert-profile-save",
-                                         "--expert-profile-save-every", "--arena-pin", "--adapt-every", "--ple-io",
-                                         "--pcie-mode", "--pcie-frac", "--cpu-threads", "--pool-workers"};
+    static const char* const values[] = {"--expert-cache",
+                                         "--expert-profile",
+                                         "--expert-profile-save",
+                                         "--expert-profile-save-every",
+                                         "--arena-pin",
+                                         "--adapt-every",
+                                         "--ple-io",
+                                         "--pcie-mode",
+                                         "--pcie-frac",
+                                         "--cpu-threads",
+                                         "--pool-workers"};
     const auto in = [&](const auto& list) {
         return std::any_of(std::begin(list), std::end(list), [&](const char* f) { return a == f; });
     };
@@ -140,6 +150,7 @@ void host_fault(void* user, const char* text) {
     std::fprintf(stderr, "lamina: the engine cannot go on: %s\n", text);
     std::string line(text);
     std::replace(line.begin(), line.end(), '\n', ' ');
+    lamina::core::report_cuda_fault(line);   // no engine starts in this process again: the server says what it was
     serve_print("FAULT %s\n", line.c_str());
 }
 
@@ -293,8 +304,9 @@ private:
             std::memcpy(&n, host, sizeof n);
             bad = l_.api->kv_set(l_.e, host + sizeof n, n, l_.err, sizeof l_.err);
         }
-        if (bad) std::fprintf(stderr, "lamina serve: prompt cache: a conversation was not %s: %s\n",
-                              to_host ? "copied" : "brought back", l_.err);
+        if (bad)
+            std::fprintf(stderr, "lamina serve: prompt cache: a conversation was not %s: %s\n",
+                         to_host ? "copied" : "brought back", l_.err);
         else if (!to_host) bytes_ = n;
         return bad == 0;
     }
@@ -408,8 +420,7 @@ void serve(Loaded& l, const Args& o) {
         serve_print("ADAPTER {\"id\":%zu,\"path\":\"%s\",\"scale\":%.9g}\n", i, path.c_str(), o.loras[i].second);
     }
     std::string stops;
-    for (int32_t i = 0; i < l.info.n_stop_ids; ++i)
-        stops += (i ? "," : " eos=") + std::to_string(l.info.stop_ids[i]);
+    for (int32_t i = 0; i < l.info.n_stop_ids; ++i) stops += (i ? "," : " eos=") + std::to_string(l.info.stop_ids[i]);
     serve_print("READY %lld stop%s\n", (long long) l.info.context, stops.c_str());
     l.host.ready = true;
     cache.print();   // the conversations an earlier run saved
@@ -435,7 +446,8 @@ void serve(Loaded& l, const Args& o) {
         if (proto::has_fields(line, proto::kPicture)) {
             int width = 0, height = 0;
             int64_t places = 0;
-            const bool asked = std::sscanf(proto::fields_of(line, proto::kPicture).data(), "%d %d", &width, &height) == 2;
+            const bool asked =
+                std::sscanf(proto::fields_of(line, proto::kPicture).data(), "%d %d", &width, &height) == 2;
             if (l.info.picture_id < 0) serve_print("ERR no image projector is loaded\n");
             else if (!asked || width < 1 || height < 1) serve_print("ERR expected PICTURE <width> <height>\n");
             else if (l.api->picture_places(l.e, width, height, &places, l.err, sizeof l.err) != 0)
@@ -458,7 +470,8 @@ void serve(Loaded& l, const Args& o) {
         if (bad.empty()) bad = lamina::program::gen_fits(rq, l.info.vocab, l.info.context);
         Pictures pictures;
         if (bad.empty() && geni)
-            bad = l.info.picture_id < 0 ? "no image projector is loaded" : read_pictures(rq, l.info.picture_id, pictures);
+            bad =
+                l.info.picture_id < 0 ? "no image projector is loaded" : read_pictures(rq, l.info.picture_id, pictures);
         if (bad.empty() && !rq.score.empty()) bad = std::string(l.api->name) + " gives no token scores";
         std::vector<lamina_engine_lora> loras;
         if (bad.empty() && !read_scales(scales, o.loras.size(), loras))
@@ -470,8 +483,9 @@ void serve(Loaded& l, const Args& o) {
         }
         input.start_request();
         // (all as loaded: the same state as no list at all)
-        if (std::all_of(loras.begin(), loras.end(),
-                        [&](const lamina_engine_lora& x) { return x.scale == float(o.loras[size_t(x.adapter)].second); }))
+        if (std::all_of(loras.begin(), loras.end(), [&](const lamina_engine_lora& x) {
+                return x.scale == float(o.loras[size_t(x.adapter)].second);
+            }))
             loras.clear();
         uint64_t tag = 0;
         for (const lamina_engine_lora& x : loras) {
@@ -490,7 +504,8 @@ void serve(Loaded& l, const Args& o) {
             std::vector<lamina::core::ImgKey> keys;
             for (const lamina_engine_picture& p : pictures.list) keys.push_back({p.at, p.key});
             cache.begin(track ? std::vector<int64_t>(rq.ids.begin(), rq.ids.end()) : std::vector<int64_t>(),
-                        track ? keys : std::vector<lamina::core::ImgKey>(), tag, 0, nullptr, track ? rq.conversation_hash : std::string());
+                        track ? keys : std::vector<lamina::core::ImgKey>(), tag, 0, nullptr,
+                        track ? rq.conversation_hash : std::string());
             if (track) cache.print();   // the Monitor shows the conversation in VRAM from here
         }
 
@@ -587,6 +602,7 @@ int run(int argc, char** argv, const char* library, const char* title) {
     int gpu = 0;
     cudaGetDevice(&gpu);
     std::fprintf(stderr, "lamina: %s: the engine %s %s\n", title, l.api->name, l.api->version);
+    lamina::core::gpu_keep(gpu, true);   // the DLL's own CUDA state stays with it after an unload: no reset of this GPU
     if (!l.load(o, gpu)) {
         std::fprintf(stderr, "lamina: %s: %s\n", title, l.err);
         return l.host.faulted ? lamina::core::kCudaFault : 1;

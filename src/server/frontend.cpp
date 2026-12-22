@@ -257,7 +257,9 @@ json ChatTemplate::detect_caps() const {
                          {"arguments", {{"arg", "lamina_caps_arg_" + std::to_string(i)}}}};
             calls.push_back(call);
             tool_calls.push_back({{"function", call}});
-            if (form_.muse()) tool_calls.back()["id"] = "lamina_caps_id_" + std::to_string(i);   // (its template names a result by its call's id)
+            if (form_.muse())
+                tool_calls.back()["id"] = "lamina_caps_id_" + std::to_string(i);   // (its template names a result by
+                                                                                   // its call's id)
         }
         json messages = json::array({user, {{"role", "assistant"}, {"content", ""}, {"tool_calls", tool_calls}}});
         std::vector<std::string> replies;
@@ -327,8 +329,8 @@ json ChatTemplate::detect_caps() const {
          {{"role", "assistant"}, {"content", "lamina_caps_answer"}, {"reasoning_content", "lamina_caps_reasoning"}},
          user});
     auto has = [&](const std::string& s, std::string_view x) { return s.find(x) != std::string::npos; };
-    const bool calls_unseen = form_.blocks() != nullptr || form_.gemma4() || form_.mistral() ||
-                              form_.muse();   // (in their prompt)
+    const bool calls_unseen =
+        form_.blocks() != nullptr || form_.gemma4() || form_.mistral() || form_.muse();   // (in their prompt)
     return {{"supports_tools", has(tool_prompt, "lamina_caps_call_0") && has(tool_prompt, "lamina_caps_description") &&
                                    (calls_unseen || (has(tool_prompt, kCallStart) && has(tool_prompt, kFuncStart)))},
             {"supports_tool_calls", calls_supported(1)},
@@ -1332,9 +1334,7 @@ namespace {
 class MuseParser final : public OutputParser {
 public:
     MuseParser(bool thinking, const json& tools, bool stream_tools, bool recover)
-        : OutputParser(thinking, tools, stream_tools, recover),
-          at_(thinking ? At::kHeader : At::kText),
-          texts_(false),
+        : OutputParser(thinking, tools, stream_tools, recover), at_(thinking ? At::kHeader : At::kText), texts_(false),
           calls_(false, tools, stream_tools, recover) {}
 
     std::vector<Event> feed(std::string_view delta) override {

@@ -923,8 +923,8 @@ json mistral_kwargs(const json& kwargs) {
 // ---- Muse's form
 namespace {
 constexpr std::string_view kMuStart = "<|start|>", kMuMessage = "<|message|>", kMuEom = "<|eom|>", kMuEot = "<|eot|>",
-                           kMuBos = "<|begin_of_text|>", kMuPatch = "<|patch|>",
-                           kMuImage = "<|image_start|>", kMuImageEnd = "<|image_end|>";
+                           kMuBos = "<|begin_of_text|>", kMuPatch = "<|patch|>", kMuImage = "<|image_start|>",
+                           kMuImageEnd = "<|image_end|>";
 constexpr std::string_view kMuCalls = "<atem:function_calls>", kMuInvoke = "<atem:invoke name=\"",
                            kMuInvokeEnd = "</atem:invoke>", kMuParam = "<atem:parameter name=\"",
                            kMuParamEnd = "</atem:parameter>";
@@ -936,8 +936,8 @@ constexpr std::pair<std::string_view, std::string_view> kMuEscapes[] = {
 std::string muse_attr(std::string_view s) {
     std::string out;
     for (const char c : s) {
-        const auto* e = std::find_if(std::begin(kMuEscapes), std::end(kMuEscapes),
-                                     [&](const auto& x) { return x.first[0] == c; });
+        const auto* e =
+            std::find_if(std::begin(kMuEscapes), std::end(kMuEscapes), [&](const auto& x) { return x.first[0] == c; });
         if (e == std::end(kMuEscapes)) out += c;
         else out += e->second;
     }
@@ -1110,9 +1110,8 @@ std::string muse_control(std::string_view s) {
         {kMuStart, kBlkModel}, {kMuMessage, kBlkText}, {kMuEom, kBlkEnd}, {kMuEot, kBlkEnd}};
     std::string out;
     for (size_t i = 0; i < s.size();) {
-        const auto* t = std::find_if(std::begin(tags), std::end(tags), [&](const auto& x) {
-            return s.compare(i, x.first.size(), x.first) == 0;
-        });
+        const auto* t = std::find_if(std::begin(tags), std::end(tags),
+                                     [&](const auto& x) { return s.compare(i, x.first.size(), x.first) == 0; });
         if (t != std::end(tags)) {
             out += t->second;
             i += t->first.size();
@@ -1316,7 +1315,7 @@ std::optional<bool> ChatForm::thinks_after(std::string_view last_piece) const {
             if (last_piece == g4::kChannelClose || last_piece == g4::kResponseClose) return false;
             break;
         case Kind::kMistral: return last_piece != kMsThinkEnd;   // (every effort level thinks)
-        case Kind::kMuse: return last_piece != kMuMessage;   // (its answer opened)
+        case Kind::kMuse: return last_piece != kMuMessage;       // (its answer opened)
         case Kind::kBlocks:
         case Kind::kQwen: break;
     }

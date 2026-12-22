@@ -1,8 +1,8 @@
 // src/program/family_switch.cpp - lamina-engine's family switch: the command line read for its model file's family
 // (the GGUF header read once), and a file of Qwen3.6-35B-A3B or Qwen3.8-27B (src/qwen35), Hy4-flash (src/hy4),
-// Inkling 2 (src/inkling2), Gemma 4 (src/gemma4), NemoChonk (src/nemochonk) or a model of an engine DLL (src/socket) handed to that path, the --gpu cards
-// written as the path's own flags; Qwen3.8-Flash-Next's file, or one not readable here (its own parse says why), stays
-// with generate.cpp's engine.
+// Inkling 2 (src/inkling2), Gemma 4 (src/gemma4), NemoChonk (src/nemochonk) or a model of an engine DLL (src/socket)
+// handed to that path, the --gpu cards written as the path's own flags; Qwen3.8-Flash-Next's file, or one not readable
+// here (its own parse says why), stays with generate.cpp's engine.
 #include "family_switch.hpp"
 
 #if defined(LAMINA_HAVE_QWEN35)

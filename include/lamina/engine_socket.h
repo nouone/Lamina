@@ -26,8 +26,8 @@ extern "C" {
 
 typedef enum {
     LAMINA_LOG_DEBUG = 0,
-    LAMINA_LOG_INFO = 1,   /* the engine's detail: Lamina's log file */
-    LAMINA_LOG_WARN = 2,   /* the user should know: the console too */
+    LAMINA_LOG_INFO = 1, /* the engine's detail: Lamina's log file */
+    LAMINA_LOG_WARN = 2, /* the user should know: the console too */
     LAMINA_LOG_ERROR = 3
 } lamina_log_level;
 
@@ -46,30 +46,30 @@ typedef struct {
 
 typedef struct {
     uint32_t size;
-    int32_t argc;               /* the model's settings in Lamina's spelling (--native FILE, --max-context N, --drafter
-                                 * FILE, --lora FILE, --lora-scaled FILE:SCALE, --kv q8_0...), then the engine's own */
+    int32_t argc; /* the model's settings in Lamina's spelling (--native FILE, --max-context N, --drafter
+                   * FILE, --lora FILE, --lora-scaled FILE:SCALE, --kv q8_0...), then the engine's own */
     const char* const* argv;
-    int32_t envc;               /* NAME=value pairs the engine reads as its environment, set before it starts */
+    int32_t envc; /* NAME=value pairs the engine reads as its environment, set before it starts */
     const char* const* envv;
-    int32_t gpu;                /* the GPU to use, its index in PCI bus order; the engine touches no other */
+    int32_t gpu; /* the GPU to use, its index in PCI bus order; the engine touches no other */
 } lamina_engine_config;
 
 typedef struct {
     uint32_t size;
-    int64_t context;            /* tokens a conversation may hold */
+    int64_t context; /* tokens a conversation may hold */
     int64_t vocab;
-    const int32_t* stop_ids;    /* the tokens an answer ends with; valid until unload() */
+    const int32_t* stop_ids; /* the tokens an answer ends with; valid until unload() */
     int32_t n_stop_ids;
-    int32_t picture_id;         /* the token a picture's places in a prompt hold; below 0: it takes no pictures */
+    int32_t picture_id; /* the token a picture's places in a prompt hold; below 0: it takes no pictures */
 } lamina_engine_info;
 
 typedef struct {
     int32_t id;
-    float bias;                 /* -INFINITY: never */
+    float bias; /* -INFINITY: never */
 } lamina_engine_bias;
 
 typedef struct {
-    int32_t adapter;            /* its place among the loaded ones */
+    int32_t adapter; /* its place among the loaded ones */
     float scale;
 } lamina_engine_lora;
 
@@ -78,8 +78,8 @@ typedef struct {
     int64_t at;
     int64_t n;
     int32_t width, height;
-    const uint8_t* rgb;         /* width x height x 3 bytes, the rows from the top */
-    uint64_t key;               /* the same picture's, whenever it is sent */
+    const uint8_t* rgb; /* width x height x 3 bytes, the rows from the top */
+    uint64_t key;       /* the same picture's, whenever it is sent */
 } lamina_engine_picture;
 
 typedef struct {
@@ -87,19 +87,19 @@ typedef struct {
     const int32_t* ids;
     int64_t n_ids;
     int64_t max_new;
-    float temperature;          /* 0: the likeliest token */
+    float temperature; /* 0: the likeliest token */
     float top_p;
     float min_p;
-    int32_t top_k;              /* 0: all */
-    float repeat_penalty;       /* 1: none */
+    int32_t top_k;        /* 0: all */
+    float repeat_penalty; /* 1: none */
     float presence_penalty;
     float frequency_penalty;
-    int32_t penalty_window;     /* the last tokens the penalties look at */
+    int32_t penalty_window; /* the last tokens the penalties look at */
     int32_t has_seed;
     uint32_t seed;
     const lamina_engine_bias* biases;
     int32_t n_biases;
-    const lamina_engine_lora* loras;   /* the scales for this request; none: as loaded */
+    const lamina_engine_lora* loras; /* the scales for this request; none: as loaded */
     int32_t n_loras;
     const lamina_engine_picture* pictures;
     int32_t n_pictures;
@@ -111,8 +111,8 @@ typedef struct {
 } lamina_engine_request;
 
 typedef enum {
-    LAMINA_FINISH_STOP = 0,     /* a stop token */
-    LAMINA_FINISH_LENGTH = 1,   /* max_new, or the context is full */
+    LAMINA_FINISH_STOP = 0,   /* a stop token */
+    LAMINA_FINISH_LENGTH = 1, /* max_new, or the context is full */
     LAMINA_FINISH_CANCEL = 2
 } lamina_engine_finish;
 

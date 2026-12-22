@@ -90,6 +90,7 @@ lamina_engine_host g_host{};
 bool g_has_host = false;
 std::atomic<bool> g_faulted{false};
 std::string g_last_error;   // llama.cpp's last error line: why a load failed
+std::string g_cuda_error;   // ggml's "CUDA error: out of memory", which it logs before it aborts
 
 void host_log(int level, const std::string& text) {
     lamina_engine_host h;
@@ -105,11 +106,14 @@ void host_log(int level, const std::string& text) {
 void on_abort(const char* message) {
     if (!g_faulted.exchange(true)) {
         lamina_engine_host h{};
+        std::string what = message ? message : "unknown error";
+        if (const size_t folder = what.find_last_of("/\\"); folder != std::string::npos) what.erase(0, folder + 1);
         {
             std::lock_guard<std::mutex> lk(g_host_mu);
             if (g_has_host) h = g_host;
+            if (!g_cuda_error.empty()) what = g_cuda_error + ", " + what;
         }
-        if (h.fault) h.fault(h.user, message ? message : "unknown error");
+        if (h.fault) h.fault(h.user, what.c_str());
     }
     for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
 }
@@ -120,6 +124,7 @@ void on_llama_log(ggml_log_level level, const char* text, void* user) {
         g_last_error = text;
         while (!g_last_error.empty() && (g_last_error.back() == '\n' || g_last_error.back() == ' '))
             g_last_error.pop_back();
+        if (g_last_error.rfind("CUDA error", 0) == 0) g_cuda_error = g_last_error;
     }
     common_log_default_callback(level, text, user);   // turbo's own log: stderr, Lamina's log file for this model
 }
@@ -131,24 +136,83 @@ int32_t fail(char* err, size_t size, const std::string& why) {
 
 /// turbo's start script's settings for one conversation at a time (its 512k mode), which the config's own come after.
 /// Its prompt cache is off: Lamina keeps the conversations
-const char* const kDefaultArgs[] = {
-    "-ngl", "999", "-fa", "on", "-np", "1", "-b", "2048", "-ub", "2048", "-ctk", "q8_0", "-ctv", "q8_0",
-    "--cache-type-k-swa", "q8_0", "--cache-type-v-swa", "q8_0", "--cache-ram", "0", "-t", "4", "--poll", "0",
-    "--image-max-tokens", "4096", "--no-ui"};
+const char* const kDefaultArgs[] = {"-ngl",
+                                    "999",
+                                    "-fa",
+                                    "on",
+                                    "-np",
+                                    "1",
+                                    "-b",
+                                    "2048",
+                                    "-ub",
+                                    "2048",
+                                    "-ctk",
+                                    "q8_0",
+                                    "-ctv",
+                                    "q8_0",
+                                    "--cache-type-k-swa",
+                                    "q8_0",
+                                    "--cache-type-v-swa",
+                                    "q8_0",
+                                    "--cache-ram",
+                                    "0",
+                                    "-t",
+                                    "4",
+                                    "--poll",
+                                    "0",
+                                    "--image-max-tokens",
+                                    "4096",
+                                    "--no-ui"};
 const char* const kDraftArgs[] = {"-ngld", "999", "--spec-type", "draft-dflash", "--spec-draft-n-max", "15"};
-const char* const kDefaultEnv[] = {
-    "GLIMMER_Q8_ATTN=1", "GLIMMER_Q8_SWA_PREFILL=1", "GLIMMER_MASK_FREE=1", "GLIMMER_MASKFREE_SKIP=auto",
-    "GLIMMER_TREE_MASK_FREE=1", "GLIMMER_U4_S8=1", "GLIMMER_U4_P2=0", "GLIMMER_S1_ATTN=1", "GLIMMER_CASCADE_ATTN=1",
-    "GLIMMER_W16_DBUF=0", "GLIMMER_W16_TARGET82=1", "GLIMMER_PREFILL_W8A8_MIN_M=768",
-    "GLIMMER_PREFILL_W8A8_BUDGET_MB=384", "GLIMMER_W8A8_PAIR_DEQUANT=1", "GLIMMER_W8A8_FUSE_DOWN=1",
-    "GLIMMER_PREFILL_PARTS_MB=96", "GLIMMER_HIDRAFT=1", "GLIMMER_HIDRAFT_HOST_MB=2048", "GLIMMER_PINNED_CACHE_MB=2048",
-    "SPEC_TREE_N=32", "SPEC_TREE_GROW=0.01,0.5,0.8", "SPEC_TREE_SFX=1"};
+const char* const kDefaultEnv[] = {"GLIMMER_Q8_ATTN=1",
+                                   "GLIMMER_Q8_SWA_PREFILL=1",
+                                   "GLIMMER_MASK_FREE=1",
+                                   "GLIMMER_MASKFREE_SKIP=auto",
+                                   "GLIMMER_TREE_MASK_FREE=1",
+                                   "GLIMMER_U4_S8=1",
+                                   "GLIMMER_U4_P2=0",
+                                   "GLIMMER_S1_ATTN=1",
+                                   "GLIMMER_CASCADE_ATTN=1",
+                                   "GLIMMER_W16_DBUF=0",
+                                   "GLIMMER_W16_TARGET82=1",
+                                   "GLIMMER_PREFILL_W8A8_MIN_M=768",
+                                   "GLIMMER_PREFILL_W8A8_BUDGET_MB=384",
+                                   "GLIMMER_W8A8_PAIR_DEQUANT=1",
+                                   "GLIMMER_W8A8_FUSE_DOWN=1",
+                                   "GLIMMER_PREFILL_PARTS_MB=96",
+                                   "GLIMMER_HIDRAFT=1",
+                                   "GLIMMER_HIDRAFT_HOST_MB=2048",
+                                   "GLIMMER_PINNED_CACHE_MB=2048",
+                                   "SPEC_TREE_N=32",
+                                   "SPEC_TREE_GROW=0.01,0.5,0.8",
+                                   "SPEC_TREE_SFX=1"};
 
 /// turbo's parser ends the process on these, or they start what the socket has no use for
-const char* const kRefusedArgs[] = {"-h", "--help", "--usage", "--version", "--license", "--list-devices",
-                                    "--completion-bash", "-cl", "--cache-list", "-hf", "-hfr", "--hf-repo", "-mu",
-                                    "--model-url", "-dr", "--docker-repo", "--device", "-dev", "--spec-draft-device",
-                                    "-devd", "--device-draft", "-mmdev", "--mmproj-device", "-np", "--parallel"};
+const char* const kRefusedArgs[] = {"-h",
+                                    "--help",
+                                    "--usage",
+                                    "--version",
+                                    "--license",
+                                    "--list-devices",
+                                    "--completion-bash",
+                                    "-cl",
+                                    "--cache-list",
+                                    "-hf",
+                                    "-hfr",
+                                    "--hf-repo",
+                                    "-mu",
+                                    "--model-url",
+                                    "-dr",
+                                    "--docker-repo",
+                                    "--device",
+                                    "-dev",
+                                    "--spec-draft-device",
+                                    "-devd",
+                                    "--device-draft",
+                                    "-mmdev",
+                                    "--mmproj-device",
+                                    "-np",
+                                    "--parallel"};
 
 void set_env(const std::string& pair, bool replace) {
     const size_t eq = pair.find('=');
@@ -375,7 +439,8 @@ std::string slot_task(Engine& e, server_task_type type, lamina_server_hooks::cha
     g_lamina_hooks.chat = nullptr;
     if (!x) return "the engine had a GPU fault; restart Lamina";
     if (x->is_error()) return static_cast<server_task_result_error*>(x.get())->err_msg;
-    if (auto* r = dynamic_cast<server_task_result_slot_save_load*>(x.get()); r && tokens) *tokens = int64_t(r->n_tokens);
+    if (auto* r = dynamic_cast<server_task_result_slot_save_load*>(x.get()); r && tokens)
+        *tokens = int64_t(r->n_tokens);
     return "";
 } catch (const std::exception& x) {
     g_lamina_hooks.chat = nullptr;

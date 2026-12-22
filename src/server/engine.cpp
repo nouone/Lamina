@@ -433,10 +433,10 @@ void* LaminaEngine::lend(int device, uint64_t bytes, std::string& why) {
 
 int64_t LaminaEngine::picture_places(int width, int height, std::string& why) {
     try {
-        const std::string l = alive() ? ask(std::string(proto::kPicture) + " " + std::to_string(width) + " " +
-                                                std::to_string(height),
-                                            proto::kPlaces, kLendWaitS)
-                                      : "";
+        const std::string l =
+            alive() ? ask(std::string(proto::kPicture) + " " + std::to_string(width) + " " + std::to_string(height),
+                          proto::kPlaces, kLendWaitS)
+                    : "";
         if (proto::has_fields(l, proto::kPlaces)) return std::atoll(proto::fields_of(l, proto::kPlaces).data());
         why = l.empty() ? "the engine did not answer" : std::string(strip(proto::fields_of(l, proto::kErr)));
     } catch (const EngineDied& e) {
