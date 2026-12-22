@@ -488,7 +488,10 @@ void get_models_routed(Exchange& x) {
         } else {
             m["status"] = {{"value", i == coming ? "loading" : !err.empty() ? "failed" : "unloaded"}};
             if (!err.empty() && i != coming) m["status"]["message"] = err;
+            if (i == coming) m["status"]["elapsed_s"] = std::round(r.loading_elapsed_s() * 10) / 10;
         }
+        // its usual load: the Monitor's Loading bar fills against it (none before the model's first load)
+        if (const double usual = r.usual_load_s(i); usual > 0) m["load_s"] = std::round(usual * 10) / 10;
         data.push_back(m);
     }
     x.reply(200, {{"object", "list"}, {"data", data}});

@@ -1693,6 +1693,10 @@ int serve_routed(json& file_cfg, const ServerOptions& so, const CommandLine& cl)
         }},
         so.max_queue.is_null() ? std::nullopt : std::optional<int64_t>(so.max_queue.get<int64_t>()),
         so.queue_timeout.is_null() ? std::nullopt : std::optional<double>(so.queue_timeout.get<double>()));
+    // the models' load times last across restarts (the Monitor's Loading bar); a mock engine's would mislead it
+    bool any_mock = jstr(file_cfg, "engine") == "mock";
+    for (const json& p : profiles) any_mock = any_mock || jstr(p, "engine") == "mock";
+    if (!any_mock) router.remember_load_times(lamina_data_file("model-load-times.tsv"));
     // the first model in the list starts loaded: a request naming it runs at once, the others swap it in on demand
     // (the router says itself whether the load worked, on the console)
     if (!specs.empty()) {

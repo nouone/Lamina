@@ -224,13 +224,15 @@ body[data-switching] #app-header .st-card, body[data-switching] #view-monitor .s
 [data-theme="dark"] .switch-note__head b { color: var(--st-cache-gpu); }
 .switch-note__sub { font-size: var(--st-fs-sm); color: var(--st-ink-muted); }
 .switch-note__track { height: 4px; }
-.switch-note__track .st-progress__bar { width: 28%; animation: state-flow 1.8s ease-in-out infinite; }
-body[data-switch-stopped] .switch-note__track .st-progress__bar { width: 100%; animation: none; background: var(--st-danger); }
+.switch-note__track[data-mode="flow"] .st-progress__bar { width: 28%; animation: state-flow 1.8s ease-in-out infinite; }
+.switch-note__track[data-mode="fill"] .st-progress__bar { transition: width 250ms linear; }   /* against its usual load */
+/* the server died or the load failed: the bar stops where it is and turns red */
+body[data-switch-stopped] .switch-note__track .st-progress__bar { animation-play-state: paused; background: var(--st-danger); }
 .st-pill[data-state="switching"] .st-pill__dot { background: var(--st-accent); }
 @media (prefers-reduced-motion: reduce) {
   #state-progress .st-progress__bar { animation: none; }
   #state-progress[data-mode="flow"] .st-progress__bar { width: 100%; opacity: .45; }
-  .switch-note__track .st-progress__bar { animation: none; width: 100%; opacity: .45; }
+  .switch-note__track[data-mode="flow"] .st-progress__bar { animation: none; width: 100%; opacity: .45; }
 }
 .hardware { display: grid; gap: 6px; padding: 8px 12px 10px; }
 .hardware h2 { margin: 0; display: flex; align-items: center; gap: 10px; }

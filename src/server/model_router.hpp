@@ -143,6 +143,13 @@ public:
     int64_t refused_timeout() const;
     /// the model loads done since the start: the first one and every swap's
     int64_t swaps() const;
+    /// a model's usual load (its last few, the loaded model's stop included), in seconds: 0 before its first.
+    /// The Monitor fills its Loading bar against it
+    double usual_load_s(int index) const;
+    /// how long the swap running now has run, in seconds (0 when none runs)
+    double loading_elapsed_s() const;
+    /// keep the load times in this file across restarts (read now, written after each load); none: memory only
+    void remember_load_times(std::string path);
 
     /// a request's turn on model `index`: granted at once when it is the loaded model and nothing waits, else after
     /// the swap. `cancel` (a client that hung up) leaves the queue. Blocks: never call it holding a lease for
@@ -184,6 +191,9 @@ private:
     bool stopping_ = false;
     std::string broken_;   ///< an engine that did not stop: the process cannot load another (empty: none)
     int64_t refused_full_ = 0, refused_timeout_ = 0, swaps_ = 0;
+    std::map<std::string, std::vector<double>> load_times_;   ///< by model id: its last loads, oldest first
+    double swap_t0_ = 0.0;                                    ///< when the swap running now started (mono)
+    std::string load_times_file_;
     std::thread worker_;
 };
 

@@ -304,6 +304,8 @@ bool needs_model_title(const json& record, const std::string& opening) {
 std::vector<std::string> key_set(const std::string& hash) { return {hash, sha256_hex("client:" + hash)}; }
 }   // namespace
 
+std::string lamina_data_file(const std::string& name) { return (metadata_dir() / name).string(); }
+
 void title_diag(const std::string& line) {
     static std::mutex mu;
     const std::lock_guard<std::mutex> lock(mu);

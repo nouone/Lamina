@@ -8,6 +8,8 @@
 namespace lamina {
 
 std::string conversation_hash(const json& request);
+/// a file of the server's own beside the conversations' names (%LOCALAPPDATA%\\Lamina, $XDG_DATA_HOME/lamina)
+std::string lamina_data_file(const std::string& name);
 /// The request's conversation id, always the 8-character canonical form (Lumina's session-id convention): an id
 /// that already is exactly 8 valid characters passes through untouched; any other identifier (a longer client id,
 /// a Codex thread, the opening-derived fallback) is mapped to a deterministic 8-character form, recorded in

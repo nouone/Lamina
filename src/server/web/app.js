@@ -136,6 +136,18 @@ let modelsAt = 0;
 let switchingTo = "";   // the model a pick is loading: the bar shows its dot until the router settles it
 // the Monitor's switch note: the model being loaded, and why it stopped when the server died or the load failed
 let switchShown = "", switchStopped = "", switchName = "", switchFade = 0;
+// the Loading bar fills against the model's usual load (the server keeps its last few): the swap's elapsed
+// seconds as the server last said them, counted on here between reads; no usual load yet: the flowing bar
+let switchUsual = 0, switchSince = null, switchTick = 0;
+function switchFill(done) {
+  const track = $("switch-note-track"), bar = track.firstElementChild;
+  const fill = switchUsual > 0 && switchSince != null;
+  track.dataset.mode = fill || done ? "fill" : "flow";
+  if (done) { bar.style.width = "100%"; return; }
+  if (!fill) { bar.style.width = ""; return; }
+  const elapsed = switchSince.el + (Date.now() - switchSince.at) / 1000;
+  bar.style.width = `${(100 * Math.min(elapsed / switchUsual, 0.95)).toFixed(1)}%`;   // a long load waits near the end
+}
 function renderSwitch(loadingId, failed) {
   const title = (id) => { const m = routedModels.find((x) => x.id === id); return modelTitle((m && (m.name || m.id)) || id).title; };
   const dead = " ";   // a dead server: the bar stops, no words needed (the header pill says it is unreachable)
@@ -148,12 +160,22 @@ function renderSwitch(loadingId, failed) {
   } else if (switchStopped && metricsFailures === 0 && routedModels.some((m) => modelState(m) === "loaded")) {
     switchShown = switchStopped = "";   // a model came up after all (the server restarted, another pick)
   }
+  const row = switchShown ? routedModels.find((m) => m.id === switchShown) : null;
+  switchUsual = (row && row.load_s) || 0;
+  if (row && modelState(row) === "loading" && row.status.elapsed_s != null) switchSince = {el: row.status.elapsed_s, at: Date.now()};
+  else if (!switchShown || switchSince == null) switchSince = switchShown && switchUsual ? {el: 0, at: Date.now()} : null;
   const on = switchShown !== "", note = $("switch-note");
   document.body.toggleAttribute("data-switching", on);   // the cards' blur eases out by itself (a transition)
   document.body.toggleAttribute("data-switch-stopped", on && switchStopped !== "");
   clearTimeout(switchFade);
-  if (!on) {   // done: the note fades out with the blur, then leaves the page
-    if (!note.hidden) { note.classList.add("is-leaving"); switchFade = setTimeout(() => { note.hidden = true; }, 400); }
+  clearInterval(switchTick);
+  if (!on) {   // done: the bar fills, then the note fades out with the blur and leaves the page
+    switchSince = null;
+    if (!note.hidden && !note.classList.contains("is-leaving")) {
+      switchFill(true);
+      note.classList.add("is-leaving");
+      switchFade = setTimeout(() => { note.hidden = true; }, 400);
+    }
     return;
   }
   note.classList.remove("is-leaving");
@@ -163,7 +185,11 @@ function renderSwitch(loadingId, failed) {
     ? `Could not load <b>${esc(switchName)}</b>` : `Loading <b>${esc(switchName)}</b>`;
   $("switch-note-sub").textContent = switchStopped.trim() || (switchStopped ? "" : "The figures come back when it has loaded.");
   $("switch-note-sub").hidden = switchStopped !== "" && !switchStopped.trim();
-  if (!switchStopped) setPill("switching", `Loading · ${switchName}`);
+  if (!switchStopped) {
+    setPill("switching", `Loading · ${switchName}`);
+    switchFill(false);
+    if (switchUsual > 0) switchTick = setInterval(() => switchFill(false), 250);
+  }
 }
 function kt(n) { return n >= 1048576 ? `${+(n / 1048576).toFixed(1)}M` : n >= 1024 ? `${Math.round(n / 1024)}k` : String(n); }
 async function loadModels(force) {

@@ -8,6 +8,9 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -39,6 +42,44 @@ struct Loader {
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+
+    {   // the load times: none before a model's first load; each load is remembered, kept in the file, read back
+        namespace fs = std::filesystem;
+        const fs::path file = fs::temp_directory_path() / "lamina-model-router-test-load-times.tsv";
+        {
+            std::ofstream seed(file, std::ios::binary | std::ios::trunc);
+            seed << "beta\t2.0,4.0\nbad line\n\tno-id\n";
+        }
+        Loader l;
+        ModelRouter r(two(), {[&l](int i) {
+                          std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                          return l(i);
+                      }});
+        r.remember_load_times(file.string());
+        CHECK(r.usual_load_s(0) == 0.0);   // never loaded
+        CHECK(r.usual_load_s(1) == 3.0);   // the file's two loads
+        CHECK(r.usual_load_s(7) == 0.0);
+        CHECK(r.loading_elapsed_s() == 0.0);
+        auto j = r.join(0);
+        CHECK(j.outcome == JoinOutcome::kGranted);
+        CHECK(r.usual_load_s(0) >= 0.1 && r.usual_load_s(0) < 5.0);
+        CHECK(r.loading_elapsed_s() == 0.0);   // no swap runs now
+        j.lease.release();
+        std::string text;   // (the swap's thread writes the file just after it grants: a moment later)
+        for (int tries = 0; tries < 100 && text.find("alpha") == std::string::npos; ++tries) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            std::ifstream back(file, std::ios::binary);
+            text.assign(std::istreambuf_iterator<char>(back), std::istreambuf_iterator<char>());
+        }
+        CHECK(text.find("alpha\t0.1") == 0 || text.find("alpha\t0.2") == 0);
+        CHECK(text.find("beta\t2.0,4.0\n") != std::string::npos);
+        CHECK(text.find("bad") == std::string::npos);
+        ModelRouter again(two(), {[&l](int i) { return l(i); }});
+        again.remember_load_times(file.string());
+        CHECK(again.usual_load_s(0) > 0.0);
+        std::error_code ec;
+        fs::remove(file, ec);
+    }
 
     {   // one configured model: the only one a request can mean, its alias too; nothing is loaded until joined
         Loader l;

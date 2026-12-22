@@ -8,7 +8,11 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 
 namespace lamina {
 
@@ -265,6 +269,48 @@ int64_t ModelRouter::swaps() const {
     return swaps_;
 }
 
+namespace {
+constexpr size_t kLoadTimesKept = 5;   // a model's last loads: the mean follows a new disk or config soon
+}
+
+double ModelRouter::usual_load_s(int index) const {
+    if (index < 0 || index >= (int) specs_.size()) return 0.0;
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = load_times_.find(specs_[(size_t) index].id);
+    if (it == load_times_.end() || it->second.empty()) return 0.0;
+    double sum = 0.0;
+    for (double s : it->second) sum += s;
+    return sum / (double) it->second.size();
+}
+
+double ModelRouter::loading_elapsed_s() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return loading_ >= 0 ? std::max(0.0, mono() - swap_t0_) : 0.0;
+}
+
+void ModelRouter::remember_load_times(std::string path) {
+    // one line a model: its id, a tab, its seconds comma-separated (an id holds no tab: config keys)
+    std::map<std::string, std::vector<double>> read;
+    std::ifstream in(path, std::ios::binary);
+    for (std::string line; std::getline(in, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        const size_t tab = line.find('\t');
+        if (tab == std::string::npos || tab == 0) continue;
+        std::vector<double> secs;
+        std::stringstream rest(line.substr(tab + 1));
+        for (std::string v; std::getline(rest, v, ',');) {
+            char* end = nullptr;
+            const double s = std::strtod(v.c_str(), &end);
+            if (end != v.c_str() && std::isfinite(s) && s >= 0.0) secs.push_back(s);
+        }
+        if (secs.size() > kLoadTimesKept) secs.erase(secs.begin(), secs.end() - (std::ptrdiff_t) kLoadTimesKept);
+        if (!secs.empty()) read[line.substr(0, tab)] = std::move(secs);
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    load_times_file_ = std::move(path);
+    for (auto& [id, secs] : read) load_times_.emplace(id, std::move(secs));   // (a load before this call wins)
+}
+
 /// whether a turn for `index` waits: it is not the loaded model, a swap is under way, or a queued request names
 /// another model (one model loaded at a time, that waiter needs this one gone: later arrivals queue behind it, so a
 /// stream of requests for the loaded model cannot starve the swap - Basalt's _held_back). Called with the lock held
@@ -429,6 +475,7 @@ void ModelRouter::run() {
                 }
                 swapping_ = true;
                 loading_ = target;   // (the list says which model is coming up, whatever was loaded)
+                swap_t0_ = mono();
                 break;
             }
         }
@@ -472,11 +519,26 @@ void ModelRouter::run() {
             }
         }
         bool broken_now = false;
+        std::string save_times, save_body;
         {
             std::lock_guard<std::mutex> lk(mu_);
             swapping_ = false;
             loading_ = -1;
             if (error.empty()) {
+                std::vector<double>& times = load_times_[specs_[(size_t) target].id];
+                times.push_back(mono() - swap_t0_);   // the whole wait: the loaded model's stop and this start
+                if (times.size() > kLoadTimesKept) times.erase(times.begin());
+                save_times = load_times_file_.empty() ? "" : load_times_file_;
+                if (!save_times.empty())
+                    for (const auto& [id, secs] : load_times_) {
+                        save_body += id + "\t";
+                        for (size_t k = 0; k < secs.size(); ++k) {
+                            char v[32];
+                            std::snprintf(v, sizeof v, "%s%.1f", k ? "," : "", secs[k]);
+                            save_body += v;
+                        }
+                        save_body += "\n";
+                    }
                 handles_[(size_t) target] = built;
                 errors_[(size_t) target].clear();
                 current_ = target;
@@ -489,6 +551,15 @@ void ModelRouter::run() {
                 fail_locked(target, error);
             }
             cv_.notify_all();
+        }
+        if (!save_times.empty()) {   // written outside the lock, whole or not at all (a temp file, then a rename)
+            const std::string temp = save_times + ".tmp";
+            {
+                std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+                out << save_body;
+            }
+            std::error_code ec;
+            std::filesystem::rename(temp, save_times, ec);
         }
         // the swap's outcome on the console, where the operator sees it without reading a request's answer
         const std::string& name = specs_[(size_t) target].id;
