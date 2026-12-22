@@ -111,7 +111,7 @@ private:
     /// --expert-profile-save: the counted routing blended with the profile the engine started from
     /// (blend_learned_profile), written through <P>.tmp
     void save_profile(const char* why);
-    void print_cache();   ///< the CACHE line (the server's Conversation cache card): at READY, then before each DONE
+    void print_cache();     ///< the CACHE line (the server's Conversation cache card): at READY, then before each DONE
     void print_experts();   ///< the EXPERTS line (the Monitor's experts column): at READY, then before each DONE
     /// The lent slots' refill the last answer did not finish, a batch at a time while no request waits.
     void finish_refill();
