@@ -188,8 +188,8 @@ function renderSwitch(loadingId, failed) {
   note.hidden = false;
   switchName = title(switchShown);
   $("switch-note-head").innerHTML = switchStopped
-    ? `Could not load <b>${esc(switchName)}</b>` : `Loading <b>${esc(switchName)}</b>`;
-  $("switch-note-sub").textContent = switchStopped.trim() || (switchStopped ? "" : "The figures come back when it has loaded.");
+    ? `Could not load <b>${esc(switchName)}</b>` : `<b>${esc(switchName)}</b>`;
+  $("switch-note-sub").textContent = switchStopped.trim() || (switchStopped ? "" : "Loading…");
   $("switch-note-sub").hidden = switchStopped !== "" && !switchStopped.trim();
   if (!switchStopped) {
     setPill("switching", `Loading · ${switchName}`);
