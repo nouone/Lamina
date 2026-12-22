@@ -229,7 +229,10 @@ body[data-switching] #app-header .st-card, body[data-switching] #view-monitor .s
 .switch-note__track[data-mode="fill"] .st-progress__bar { transition: width 250ms linear; }   /* against its usual load */
 /* the server died or the load failed: the bar stops where it is and turns red */
 body[data-switch-stopped] .switch-note__track .st-progress__bar { animation-play-state: paused; background: var(--st-danger); }
-.st-pill[data-state="switching"] .st-pill__dot { background: var(--st-accent); }
+.st-pill[data-state="switching"] .st-pill__dot { background: var(--st-accent); animation: blink 1s steps(2) infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .st-pill[data-state="switching"] .st-pill__dot { animation: none; }
+}
 /* one loading dot: on the Monitor the pill's says it, so the picker's steps back (it stays on the other pages) */
 body[data-tab="monitor"][data-switching] .model-pick[data-loading]::before { display: none; }
 @media (prefers-reduced-motion: reduce) {
