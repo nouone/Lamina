@@ -61,6 +61,14 @@ Everything upstream had on 2026-12-21, and:
   On Flash-Next, Qwen4 and Mistral 5 Nano it also counts the model's experts on each GPU and those left to the CPU,
   which then has a row of its own.
 - **A summary on top** shows the model, its quant, context and K/V format, average speeds and how much the cache saved.
+- **While a model loads**, the cards blur behind a bar that fills against that model's usual load time, kept from its
+  last loads and the previous model's unloads. A model's first load shows a moving bar instead. A failed load says why.
+
+![The Monitor page with a conversation cache across VRAM, RAM and disk, and recent requests](docs/images/monitor.png)
+
+![The Monitor page while a model loads: the cards blur behind a progress bar](docs/images/monitor-loading.png)
+
+*The screenshots show sample data: the chats, requests and figures are made up.*
 
 **Tools**
 
