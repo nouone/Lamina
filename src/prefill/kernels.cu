@@ -4,6 +4,7 @@
 #include "lamina/kernels/bf16_bits.hpp"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/gdn_norm.cuh"
+#include "lamina/kernels/gr_read_row.cuh"
 #include "lamina/kernels/launch.hpp"
 #include "lamina/kernels/mrope.hpp"
 #include "lamina/kernels/native_router.hpp"
@@ -32,6 +33,10 @@ using lamina::kernels::cp_async4;
 using lamina::kernels::cp_commit;
 using lamina::kernels::cp_wait;
 using lamina::kernels::gated;
+using lamina::kernels::gr_inject;
+using lamina::kernels::gr_read_row;
+using lamina::kernels::GrReadRow;
+using lamina::kernels::GrReadShared;
 using lamina::kernels::h2;
 using lamina::kernels::ldsm4;
 using lamina::kernels::ldsm4t;
@@ -50,7 +55,8 @@ constexpr bool shared_widths() {
             return false;
     return true;
 }
-static_assert(shared_widths(), "the prompt path's kernels are compiled for core/geometry.hpp");
+static_assert(shared_widths() && HC == lamina::kernels::kGrStreams,
+              "the prompt path's kernels are compiled for core/geometry.hpp");
 // and those of compiled shape SH: the kernels that fix one are templates of SH
 template <int SH> struct Dims {
     static constexpr int N = (int) lamina::core::kCompiledShapes[SH].n_embd, D = N * HC;
@@ -87,7 +93,7 @@ template <class F> void on_shape(int shape, const char* what, F&& f) {
 }
 
 // ---------------------------------------------------------------- hyper-connection
-constexpr int kGrNormThreads = 256;   // the GR norms' block: their reduction order, rs's bits
+constexpr int kGrNormThreads = lamina::kernels::kGrRowThreads;
 template <int SH>
 __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restrict__ w, float eps,
                                float* __restrict__ xn, uint16_t* __restrict__ xn16) {
@@ -105,21 +111,22 @@ __global__ void gr_norm_kernel(const float* __restrict__ R, const float* __restr
         xn16[row * N + d] = bf(v);
     }
 }
-// gr_norm_kernel's row scale and BF16 image; gr_mix_r_kernel recomputes r * rs * w in the same order, so the FP32
-// copy of the normalized rows is neither written nor read
+// gr_norm_kernel's row scale and BF16 image, and the read's inject (gr_read_row); gr_mix_r_kernel recomputes r * rs * w
+// in the same order, so the FP32 copy of the normalized rows is neither written nor read
 template <int SH>
-__global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __restrict__ w, float eps,
-                                  float* __restrict__ rs_out, uint16_t* __restrict__ xn16) {
-    constexpr int N = Dims<SH>::N;
-    __shared__ float sh[32];
+__global__ void __launch_bounds__(kGrNormThreads) gr_norm_rs_kernel(const float* __restrict__ R, GrReadRow o) {
+    constexpr int N = Dims<SH>::N, PER = N / kGrNormThreads;
+    __shared__ GrReadShared sh;
     const int64_t row = blockIdx.x;   // t * 4 + c
-    const int c = (int) (row % HC);
     const float* r = R + row * N;
+    float v[PER];
     float ss = 0.0f;
-    for (int d = threadIdx.x; d < N; d += blockDim.x) ss += r[d] * r[d];
-    const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
-    if (threadIdx.x == 0) rs_out[row] = rs;
-    for (int d = threadIdx.x; d < N; d += blockDim.x) xn16[row * N + d] = bf(r[d] * rs * w[c * N + d]);
+#pragma unroll
+    for (int k = 0; k < PER; ++k) {
+        v[k] = r[threadIdx.x + kGrNormThreads * k];
+        ss += v[k] * v[k];
+    }
+    gr_read_row<N>(v, ss, row, o, sh);
 }
 template <int SH>
 __global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
@@ -253,26 +260,23 @@ gr_upmix_kernel(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ 
             }
         }
 }
-// gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next read's norm weights:
-// the same thread-to-element mapping (kGrNormThreads threads and stride) and block_sum, so rs and the BF16 image are
-// the same bits, and R is not read back
+// gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's end over it with the next read's weights: the same
+// bits, and R is not read back
 template <int SH>
 __global__ void __launch_bounds__(kGrNormThreads)
 gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj,
-                        int64_t inj_ld, const float* __restrict__ w, float eps, float* __restrict__ rs_out,
-                        uint16_t* __restrict__ xn16, const uint16_t* __restrict__ partial) {
-    constexpr int N = Dims<SH>::N, GRW_PER = N / kGrNormThreads;
-    static_assert(N % kGrNormThreads == 0, "a row in whole strides");
-    __shared__ float sh[32];
+                        const uint16_t* __restrict__ partial, GrReadRow o) {
+    constexpr int N = Dims<SH>::N, PER = N / kGrNormThreads;
+    __shared__ GrReadShared sh;
     const int64_t row = blockIdx.x;   // t * 4 + c
     const int64_t t = row / HC;
     const int c = (int) (row % HC);
     float* r = R + row * N;
-    const float sc = 2.0f * sigmoid_rn(inj[t * inj_ld + c] / (float) HC);
-    float v[GRW_PER];
+    const float sc = 2.0f * sigmoid_rn(gr_inject(inj, t, c) / (float) HC);
+    float v[PER];
     float ss = 0.0f;
 #pragma unroll
-    for (int k = 0; k < GRW_PER; ++k) {
+    for (int k = 0; k < PER; ++k) {
         const int d = threadIdx.x + kGrNormThreads * k;
         const float b = partial ? bo[t * N + d] + __half2float(__ushort_as_half(partial[t * N + d])) : bo[t * N + d];
         const float x = fmaf(b, sc, r[d]);
@@ -280,13 +284,7 @@ gr_write_norm_rs_kernel(float* __restrict__ R, const float* __restrict__ bo, con
         v[k] = x;
         ss += x * x;
     }
-    const float rs = rsqrtf(block_sum(ss, sh) / (float) N + eps);
-    if (threadIdx.x == 0) rs_out[row] = rs;
-#pragma unroll
-    for (int k = 0; k < GRW_PER; ++k) {
-        const int d = threadIdx.x + kGrNormThreads * k;
-        xn16[row * N + d] = bf(v[k] * rs * w[c * N + d]);
-    }
+    gr_read_row<N>(v, ss, row, o, sh);
 }
 __global__ void gr_silu_kernel(const float* __restrict__ lo, uint16_t* __restrict__ lo16, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -314,13 +312,14 @@ __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restr
 }
 template <int SH>
 __global__ void gr_write_kernel(float* __restrict__ R, const float* __restrict__ bo, const float* __restrict__ inj,
-                                int64_t inj_ld, int64_t T, const uint16_t* __restrict__ partial) {
+                                int64_t T, const uint16_t* __restrict__ partial) {
     constexpr int N = Dims<SH>::N, D = Dims<SH>::D;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * D) return;
-    const int64_t t = i / D, c = (i % D) / N, d = i % N;
+    const int64_t t = i / D, d = i % N;
+    const int c = (int) ((i % D) / N);
     const float b = partial ? bo[t * N + d] + __half2float(__ushort_as_half(partial[t * N + d])) : bo[t * N + d];
-    R[i] = fmaf(b, 2.0f * sigmoid_rn(inj[t * inj_ld + c] / (float) HC), R[i]);
+    R[i] = fmaf(b, 2.0f * sigmoid_rn(gr_inject(inj, t, c) / (float) HC), R[i]);
 }
 template <int SH> __global__ void gr_broadcast_kernel(const float* __restrict__ e, float* __restrict__ R, int64_t T) {
     constexpr int N = Dims<SH>::N, D = Dims<SH>::D;
@@ -913,11 +912,9 @@ void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t
     });
     check("gr_norm");
 }
-void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
-                int shape) {
+void gr_norm_rs(const float* R, const GrReadRow& read, int64_t T, void* stream, int shape) {
     on_shape(shape, "gr_norm_rs", [&](auto sh) {
-        gr_norm_rs_kernel<sh>
-            <<<(unsigned) (T * HC), kGrNormThreads, 0, (cudaStream_t) stream>>>(R, w_norm, eps, rs, xn16);
+        gr_norm_rs_kernel<sh><<<(unsigned) (T * HC), kGrNormThreads, 0, (cudaStream_t) stream>>>(R, read);
     });
     check("gr_norm_rs");
 }
@@ -955,11 +952,11 @@ void gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     });
     check("gr_upmix");
 }
-void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm, float eps,
-                      float* rs, uint16_t* xn16, int64_t T, void* stream, const uint16_t* partial, int shape) {
+void gr_write_norm_rs(float* R, const float* bo, const float* inj, const GrReadRow& read, int64_t T, void* stream,
+                      const uint16_t* partial, int shape) {
     on_shape(shape, "gr_write_norm_rs", [&](auto sh) {
-        gr_write_norm_rs_kernel<sh><<<(unsigned) (T * HC), kGrNormThreads, 0, (cudaStream_t) stream>>>(
-            R, bo, inj, inj_ld, w_norm, eps, rs, xn16, partial);
+        gr_write_norm_rs_kernel<sh>
+            <<<(unsigned) (T * HC), kGrNormThreads, 0, (cudaStream_t) stream>>>(R, bo, inj, partial, read);
     });
     check("gr_write_norm_rs");
 }
@@ -979,12 +976,11 @@ void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16
     });
     check("gr_mix");
 }
-void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream,
-              const uint16_t* partial, int shape) {
+void gr_write(float* R, const float* bo, const float* inj, int64_t T, void* stream, const uint16_t* partial,
+              int shape) {
     on_shape(shape, "gr_write", [&](auto sh) {
         constexpr int SH = sh;
-        gr_write_kernel<SH>
-            <<<blocks_for(T * Dims<SH>::D), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, T, partial);
+        gr_write_kernel<SH><<<blocks_for(T * Dims<SH>::D), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, T, partial);
     });
     check("gr_write");
 }

@@ -4,6 +4,7 @@
 #include "family.hpp"
 #include "lamina/artifact/draft_layer.hpp"
 #include "lamina/artifact/drafter.hpp"
+#include "lamina/core/device_memory.hpp"
 #include "lamina/core/expert_cache.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/gemma4/geometry.hpp"
@@ -810,6 +811,8 @@ std::vector<GpuInfo> nvidia_gpus() {
                     if (g.memory_mib < 0 && same_bus(g.bus_id, c.bus_id)) g.memory_mib = (int64_t) (c.memory >> 20);
         }
     }
+    if (const int64_t cap = (int64_t) (core::vram_cap_bytes() >> 20); cap > 0)
+        for (GpuInfo& g : out) g.memory_mib = std::min(g.memory_mib, cap);
     return out;
 }
 

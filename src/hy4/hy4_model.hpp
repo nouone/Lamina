@@ -142,8 +142,11 @@ bool load(const std::string& path, Model& m, int threads, double pin_gib, bool w
 /// correction, the final norm.  Matrices made Q8_0 as the MTP block's.
 bool load_dfly(const std::string& path, Model& m, std::string& err);
 
-/// An HY4P profile's shares: each MoE layer's (n_dense .. n_layers - 1) for its experts, as the file has them; false
-/// where the file is missing, is of another model's shape or ends short
+/// An HY4P profile: the magic, the layers, the experts a layer (int32 each), then each MoE layer's experts' shares
+inline constexpr int32_t kHy4pMagic = 0x50345948;
+/// An HY4P profile's shares: each MoE layer's (n_dense .. n_layers - 1) for its experts, as the file has them (`path`
+/// kBuiltinExpertProfile: the one of this shape built into the programs, data/expert-profiles); false where the file
+/// is missing, is of another model's shape or ends short
 bool read_hy4p(const std::string& path, int64_t n_layers, int64_t n_dense, int64_t n_expert,
                std::vector<std::vector<float>>& shares);
 

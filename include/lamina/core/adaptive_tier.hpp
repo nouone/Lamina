@@ -104,8 +104,19 @@ public:
     bool pump_all(std::string& err);
 
     /// Moves into slots outside its free lists (the prompt path's lent slots, given back): (layer, expert, slot)
-    /// each, sent at once in batches of about `batch` bytes; each is admitted by apply_pending once its batch lands.
-    bool refill(const std::vector<std::array<int32_t, 3>>& moves, uint64_t batch, std::string& err);
+    /// each, in batches of about `batch` bytes, each admitted by apply_pending once its batch lands.  `by_window`: they
+    /// stay queued, and a pump that would send every move sends one batch of them, since a window's transfers wait
+    /// behind the copies queued before them; no update is ranked until they are sent.  Else they are all sent now.
+    bool refill(const std::vector<std::array<int32_t, 3>>& moves, uint64_t batch, bool by_window, std::string& err);
+    /// A refill has moves left to send, its GPU awake.
+    bool refill_left() const { return on() && refilling() && !asleep_; }
+    /// One batch of them sent and landed (between requests).
+    bool refill_step(std::string& err);
+    /// Gives up the queued moves whose residents are still in place (none in a deterministic mode, whose updates are
+    /// sent whole): before slots are lent, which would overwrite what they bring.
+    void drop_queued() {
+        if (on() && !deterministic_) drop_unstaged();
+    }
 
     /// A running average of the copies' measured rate (bytes per ms), 0 until the first timed ones have landed.
     double copy_rate() const { return rate_; }
@@ -146,6 +157,9 @@ private:
     std::vector<Move> queued_;
     std::vector<std::pair<int32_t, int32_t>> pending_;
     size_t admitted_ = 0, sent_ = 0, staged_ = 0;
+    size_t refill_end_ = 0;   // a refill's moves end here in the queue, sent `refill_batch_` bytes a pump
+    uint64_t refill_batch_ = 0;
+    bool refilling() const { return sent_ < refill_end_; }
     // The moves whose batch has landed, [0, landed_): retire() runs inside the pumps too (they retire batches to free
     // staging blocks and flight slots), so what it learns is kept here for apply_pending rather than returned and lost.
     size_t landed_ = 0;

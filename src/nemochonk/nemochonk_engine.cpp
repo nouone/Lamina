@@ -59,8 +59,8 @@ std::vector<uint64_t> cell_cost(const Engine& e) {
     const Model& m = *e.m;
     std::vector<uint64_t> c((size_t) e.n_cards(), 0);
     for (size_t li = 0; li < m.layers.size(); ++li)
-        if (m.layers[li].attn) c[(size_t) m.stages.of((int64_t) li)] += cell_bytes(m.g);
-    if (e.mtp()) c.back() += cell_bytes(m.g);
+        if (m.layers[li].attn) c[(size_t) m.stages.of((int64_t) li)] += cell_bytes(m.g, m.kv_q8);
+    if (e.mtp()) c.back() += cell_bytes(m.g, m.kv_q8);
     for (uint64_t& b : c) b += card_cell_bytes(e.tmax);
     return c;
 }
@@ -194,6 +194,8 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
             logits = dzero<float>((size_t) kMaxT * g.n_vocab);
             pick = dzero<int32_t>(kMaxT);
             argmax_scratch = dzero<uint8_t>(K::argmax_rows_scratch_bytes(kMaxT));
+            pick_prob = dzero<float>(1);
+            prob_scratch = dzero<uint8_t>(K::row_top_prob_scratch_bytes(1));
         }
         if (!use_mmq) return;
         pr.mctx = std::make_unique<MMQ::Context>();
@@ -204,19 +206,17 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         rmax = dzero<int32_t>(1);
     });
     // the context: --max-context's, else what each card's free VRAM above its reserve and its rows' buffers holds
-    // (the drafts': the MTP block's buffers, the verify windows' inputs)
+    // (the verify windows' inputs, the MTP block's or the prompt lookup's; the drafts' buffers)
     std::vector<uint64_t> keep = reserve;
     each_card([&](int s) {
         lamina::core::CountBytes c;
         row_buffers(tmax, 0, c);
         keep[(size_t) s] += c.bytes + kCardSlack + ram_stage_bytes(g, ram_blob(s));
     });
-    const size_t slots = mtp() ? window_slots(g, tmax) : 0;
-    if (mtp()) {
-        keep.back() += mtp_buffer_bytes(g.n_embd, tmax);
-        for (size_t li = slots; li < m->layers.size(); ++li)
-            if (!m->layers[li].attn) keep[(size_t) m->stages.of((int64_t) li)] += gdp_window_bytes(g);
-    }
+    const size_t slots = window_slots(g, tmax);
+    if (mtp()) keep.back() += mtp_buffer_bytes(g.n_embd, tmax);
+    for (size_t li = slots; li < m->layers.size(); ++li)
+        if (!m->layers[li].attn) keep[(size_t) m->stages.of((int64_t) li)] += gdp_window_bytes(g);
     if (max_ctx <= 0) max_ctx = fitting_context(*this, keep);
     ctx = std::max<int64_t>(kCellGrain, (std::min(max_ctx, g.n_ctx) + kCellGrain - 1) / kCellGrain * kCellGrain);
     score_rows = held_score_rows(tmax);
@@ -228,23 +228,23 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, const std::vector<
         if (use_mmq) MMQ::iota(ident, ident_rows, st);   // (after ident's zeros: dzero's landed)
     });
     // each attention block's cells (the MTP block's last) and each DeltaProduct layer's state on its card, its
-    // verify windows' inputs where the MTP block drafts
+    // verify windows' inputs
     cells.resize(m->layers.size() + (mtp() ? 1 : 0));
     states.resize(m->layers.size());
-    wins.resize(mtp() ? m->layers.size() : 0);
+    wins.resize(m->layers.size());
     for (size_t li = 0; li < cells.size(); ++li) {
         use_card(cells_card(li));
         if (li == m->layers.size() || m->layers[li].attn) {
             AttnCells& c = cells[li];
-            c.k = dzero<__half>((size_t) ctx * g.head_dim);
-            c.v = dzero<__half>((size_t) ctx * g.head_dim);
+            const size_t kv = (size_t) ctx * kv_row_bytes(g, m->kv_q8);   // (bytes)
+            c.k = reinterpret_cast<__half*>(dzero<uint8_t>(kv));
+            c.v = reinterpret_cast<__half*>(dzero<uint8_t>(kv));
             c.ik = dzero<__half>((size_t) ctx * g.idx_dim);
             continue;
         }
         GdpState& s = states[li];
         s.s = dzero<float>((size_t) g.ssm_heads * g.ssm_state * g.ssm_v());
         s.conv = dzero<float>((size_t) (g.ssm_conv - 1) * g.ssm_channels());
-        if (!mtp()) continue;
         const size_t count = gdp_window_bytes(g) / sizeof(float);
         wins[li] = gdp_window(g, li < slots ? static_cast<float*>(mq_hq) + li * count : dzero<float>(count));
     }
@@ -402,9 +402,9 @@ std::vector<int32_t> Engine::draft(int32_t tok, int n) {
     mtok_stage.put(mpos0, pos - (R - 1), rows.data(), R, st);
     mtp_rows(pos - (R - 1), R, false);
     unread.clear();
+    double joint = 1.0;
     for (int i = 0; i < n; ++i) {
-        int32_t t = -1;
-        host_picks(1, &t);
+        const int32_t t = next_draft(joint);
         if (t < 0) break;
         out.push_back(t);
         if (i + 1 == n) break;
@@ -412,6 +412,15 @@ std::vector<int32_t> Engine::draft(int32_t tok, int n) {
         mtp_rows(pos + 1 + i, 1, true);
     }
     return out;
+}
+
+int32_t Engine::next_draft(double& joint) {
+    int32_t t = -1;
+    float p = 1.f;
+    CK(cudaMemcpyAsync(&t, pick, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    if (draft_min_p > 0.f) CK(cudaMemcpyAsync(&p, pick_prob, sizeof(float), cudaMemcpyDeviceToHost, st));
+    CK(cudaStreamSynchronize(st));
+    return t < 0 || (joint *= p) < draft_min_p ? -1 : t;
 }
 
 void Engine::commit(int n) {
@@ -426,6 +435,7 @@ void Engine::keep_rows(const std::vector<int32_t>& win, int n) {
     commit(n);   // (the last card current after)
     seq.insert(seq.end(), win.begin(), win.begin() + n);
     advance(n);
+    if (!mtp()) return;
     // the MTP block's rows of the kept drafts: their tokens, the trunk's outputs of the rows before them, and the
     // last kept row's (the next row's)
     unread.assign(win.begin() + 1, win.begin() + n);
@@ -487,21 +497,22 @@ bool Engine::state_in(int64_t p_at, const uint8_t* host) {
     return true;
 }
 
-uint64_t Engine::kv_bytes(int64_t n) const {
+uint64_t Engine::kv_bytes(int64_t n, int card) const {
     uint64_t b = 0;
-    for (const AttnCells& c : cells)
-        if (c.k != nullptr) b += cell_bytes(m->g) * (uint64_t) n;
+    for (size_t li = 0; li < cells.size(); ++li)
+        if (cells[li].k != nullptr && (card < 0 || cells_card(li) == card))
+            b += cell_bytes(m->g, m->kv_q8) * (uint64_t) n;
     return b;
 }
 
-bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) {
+bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card) {
     const Geometry& g = m->g;
-    const size_t kv = (size_t) g.head_dim * sizeof(__half), ik = (size_t) g.idx_dim * sizeof(__half);
+    const size_t kv = kv_row_bytes(g, m->kv_q8), ik = (size_t) g.idx_dim * sizeof(__half);
     if (to_host) mtp_settle();
     bool ok = true;
     for (size_t li = 0; li < cells.size(); ++li) {
         const AttnCells& c = cells[li];
-        if (c.k == nullptr) continue;
+        if (c.k == nullptr || (card >= 0 && cells_card(li) != card)) continue;
         use_card(cells_card(li));
         const size_t cap = (size_t) ctx;
         ok = ok && lamina::core::kv_rows_copy(c.k, 1, cap, kv, lo, hi, held, host, to_host, st) &&
@@ -513,7 +524,7 @@ bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool 
 
 void Engine::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const {
     const Geometry& g = m->g;
-    const size_t kv = (size_t) g.head_dim * sizeof(__half), ik = (size_t) g.idx_dim * sizeof(__half);
+    const size_t kv = kv_row_bytes(g, m->kv_q8), ik = (size_t) g.idx_dim * sizeof(__half);
     for (const AttnCells& c : cells) {
         if (c.k == nullptr) continue;
         lamina::core::kv_rows_pack(copy, 2, kv, lo, hi, held, out);

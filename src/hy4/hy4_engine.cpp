@@ -601,7 +601,7 @@ void Engine::relax() {
     const int64_t target = std::min<int64_t>(ctx, (pos() + 2 * kKvStep + kKvStep - 1) / kKvStep * kKvStep);
     if (kv_mapped <= target || gpus[0].S >= s_max) return;
     {
-        const WarmPause wp(*this);
+        const lamina::core::WarmUp::Pause wp(&warm);
         CK(cudaDeviceSynchronize());
     }
     for (Layer& l : cl) {
@@ -1001,10 +1001,8 @@ void Engine::mtp_catch_up(const int32_t* toks, int64_t n, int64_t p0) {
 std::vector<int32_t> Engine::look_up(int32_t x, int n) {
     std::vector<int32_t> out;
     if (!sfx || n <= 0) return out;
-    sfx->sync(seq.data(), seq.size(), sfx_ok);
-    sfx->append(x);   // not in the state yet: the next sync takes it out
     out.resize(kMaxT - 1);
-    const int k = sfx->propose(kMaxT - 1, out.data());
+    const int k = sfx->propose_after(seq.data(), seq.size(), sfx_ok, x, kMaxT - 1, out.data());
     out.resize(k > n ? (size_t) k : 0);
     return out;
 }

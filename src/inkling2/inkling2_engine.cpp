@@ -253,6 +253,7 @@ void Engine::chunk_parts(Rows& R, std::vector<void*>& devs) {
 }
 
 void Engine::chunk_alloc(int rows) {
+    const lamina::core::WarmUp::Pause wp(warm);
     const size_t d0 = owned_count(&Owned::dev), h0 = owned_count(&Owned::pinned);
     P = Rows{};
     make_rows(P, rows, true);
@@ -292,6 +293,7 @@ void Engine::chunk_alloc(int rows) {
 }
 
 void Engine::chunk_free() {
+    const lamina::core::WarmUp::Pause wp(warm);
     CK(cudaStreamSynchronize(st));
     if (lg_rows == &P || lg_rows == &P2) {
         CK(cudaMemcpy(D.logits, lg_rows->logits, (size_t) m->g.n_vocab * 4, cudaMemcpyDeviceToDevice));

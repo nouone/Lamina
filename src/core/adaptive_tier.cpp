@@ -234,6 +234,7 @@ bool AdaptiveTier::pump_bytes(uint64_t bytes, std::string& err) {
 
 bool AdaptiveTier::pump(uint64_t budget, uint64_t& sent, std::string& err) {
     sent = 0;
+    if (refilling()) budget = refill_batch_;
     if (!room_to_send()) return true;
     size_t n = 0;
     for (uint64_t want = 0; sent_ + n < queued_.size(); ++n) {
@@ -263,26 +264,34 @@ bool AdaptiveTier::pump(uint64_t budget, uint64_t& sent, std::string& err) {
     return send(err) && end_batch(timed, sent, err);
 }
 
-bool AdaptiveTier::refill(const std::vector<std::array<int32_t, 3>>& moves, uint64_t batch, std::string& err) {
+bool AdaptiveTier::refill(const std::vector<std::array<int32_t, 3>>& moves, uint64_t batch, bool by_window,
+                          std::string& err) {
     if (moves.empty()) return true;
     for (const auto& m : moves) {
         queued_.push_back({m[0], m[1], -1, m[2]});
         pending_.emplace_back(m[0] * (int32_t) n_expert_ + m[1], m[2]);
         ++fills;
     }
-    if (paced_) {
-        for (uint64_t sent = 1; sent > 0 && sent_ < queued_.size();)
-            if (!pump(batch, sent, err)) return false;
-    } else {
-        stage(UINT64_MAX);
-        while (sent_ < staged_) {
-            const size_t s0 = sent_;
-            const uint64_t o0 = off_;
-            if (!pump_bytes(batch, err)) return false;
-            if (sent_ == s0 && off_ == o0) break;   // a guarded pump at its flight cap: the windows' pumps go on
-        }
+    refill_batch_ = batch;
+    refill_end_ = queued_.size();
+    while (!by_window && refilling()) {
+        const size_t s0 = sent_;
+        const uint64_t o0 = off_;
+        if (!pump_all(err)) return false;
+        if (sent_ == s0 && off_ == o0) break;   // a guarded pump at its flight cap: the windows' pumps go on
     }
     return true;
+}
+
+bool AdaptiveTier::refill_step(std::string& err) {
+    const OnDevice on(dev_, dev_ >= 0);
+    const bool sent = pump_all(err);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess && sent) {
+        err = kSyncFailed;
+        return false;
+    }
+    apply_pending(false);
+    return sent;
 }
 
 bool AdaptiveTier::adapt(std::vector<float>& usage, std::string& err, bool decay) {
@@ -291,10 +300,12 @@ bool AdaptiveTier::adapt(std::vector<float>& usage, std::string& err, bool decay
     apply_pending(deterministic_);
     if (latched(err)) return false;
     if (wait_ && admitted_ < queued_.size()) return true;   // the last update's moves still under way
-    drop_unstaged();
-    forget_admitted();
-    if (!asleep_) rank(usage);   // no new move while its GPU sleeps (the unstaged ones went above)
-    if (decay)                   // the counts decay as ever
+    if (asleep_ || !refilling()) {
+        drop_unstaged();
+        forget_admitted();
+        if (!asleep_) rank(usage);   // no new move while its GPU sleeps (the unstaged ones went above)
+    }
+    if (decay)   // the counts decay as ever
         for (float& v : usage) v *= decay_;
     if (!asleep_ && deterministic_ && !submit_now(err)) return false;
     ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -321,6 +332,7 @@ void AdaptiveTier::drop_unstaged() {
     dropped += (int64_t) (queued_.size() - staged_);
     queued_.resize(staged_);
     pending_.resize(staged_);
+    refill_end_ = std::min(refill_end_, staged_);
 }
 
 // the admitted moves out of the queue, the ring's and the queue's indices rebased
@@ -331,6 +343,7 @@ void AdaptiveTier::forget_admitted() {
     landed_ -= admitted_;   // apply_pending admitted every landed move before this, so landed_ == admitted_ here
     sent_ -= admitted_;
     staged_ -= admitted_;
+    refill_end_ -= std::min(refill_end_, admitted_);
     admitted_ = 0;
 }
 
@@ -425,8 +438,9 @@ bool AdaptiveTier::pump_all(std::string& err) {
         uint64_t sent = 0;
         return pump(UINT64_MAX, sent, err);
     }
-    stage(UINT64_MAX);
-    return pump_bytes(UINT64_MAX, err);
+    const uint64_t bytes = refilling() ? refill_batch_ : UINT64_MAX;
+    stage(bytes);
+    return pump_bytes(bytes, err);
 }
 
 // Retires the batches whose events have landed: advances the ring, frees their staging blocks and raises `landed_` to

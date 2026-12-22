@@ -36,6 +36,7 @@ using Clock = std::chrono::steady_clock;
 namespace {
 
 constexpr int kReadAheadThreads = 8;   // the file's reads in flight (GgufLoader::read_ahead)
+constexpr size_t kExpertAlign = 256;   // an expert blob's alignment
 
 constexpr const char* kWeights = "Gemma 4's weights";   // (the uploads' errors name them)
 
@@ -73,8 +74,8 @@ void attention(Loader& L, const Heads& h, int64_t l, Layer& y) {
 }
 
 /// The 26B-A4B's routed experts of layer l as native blobs [gate | up | down] (the fused gate/up tensor's rows are the
-/// gate's, then the up's), uploaded as they are filled; the router and its norms
-bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, std::string& err) {
+/// gate's, then the up's), on the current device or in `ram` (CardLoader::expert_blobs); the router and its norms
+bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, lamina::core::Mapped<uint8_t>* ram, std::string& err) {
     const std::string p = lamina::block_prefix(l);
     y.router = L.vec(p + "ffn_gate_inp.weight");
     y.router_scale = L.vec(p + "ffn_gate_inp.scale");
@@ -86,23 +87,12 @@ bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, std::string& err
     const lamina::TensorInfo* td = L.find(p + "ffn_down_exps.weight");
     y.gl = K::native_expert_layout((int) tg->type, (int) td->type, g.n_embd, g.n_ff_exp);
     y.gl.act = lamina::kernels::ExpertAct::gelu;
-    y.stride = lamina::core::expert_stride(y.gl.gu_type, y.gl.d_type, y.gl.bytes, 256);
-    const uint8_t* gu = L.host(p + "ffn_gate_up_exps.weight");
-    const uint8_t* dn = L.host(p + "ffn_down_exps.weight");
-    const size_t gu_bytes = y.gl.down_off, dn_bytes = y.gl.bytes - y.gl.down_off;
-    // (MMQ's k loop reads past the last expert's down rows: zeros there, as after every weight)
-    y.experts = L.arena.take((uint64_t) g.n_expert * y.stride + lamina::kWeightPad);
-    CK(cudaMemset(y.experts + (size_t) g.n_expert * y.stride, 0, lamina::kWeightPad));
-    L.bytes += (uint64_t) g.n_expert * y.stride;
-    return lamina::core::upload_filled(
-        y.experts, (size_t) g.n_expert, y.stride,
-        [&](size_t e, uint8_t* stage, std::string&) {
-            std::memcpy(stage, gu + e * gu_bytes, gu_bytes);
-            std::memcpy(stage + gu_bytes, dn + e * dn_bytes, dn_bytes);
-            std::memset(stage + y.gl.bytes, 0, y.stride - y.gl.bytes);
-            return true;
-        },
-        "Gemma 4's experts", err);
+    y.stride = lamina::core::expert_stride(y.gl.gu_type, y.gl.d_type, y.gl.bytes, kExpertAlign);
+    y.experts =
+        L.expert_blobs(p + "ffn_gate_up_exps.weight", y.gl.down_off, p + "ffn_down_exps.weight",
+                       y.gl.bytes - y.gl.down_off, (size_t) g.n_expert, y.stride, ram, "Gemma 4's experts", err);
+    y.in_ram = ram != nullptr;
+    return y.experts != nullptr;
 }
 
 /// E2B's and E4B's per-layer inputs' table in pinned RAM the GPU maps: a forward reads a row a token (5-6 KiB) across
@@ -125,11 +115,58 @@ bool ple_table(Loader& L, Model& m) {
     return true;
 }
 
+/// The plan's bytes (RamSplit): each layer's weights, routed experts and cells (a full layer's a cell, a window
+/// layer's its ring), the last GPU's (the embedding and what a split's takes for the first card, the final norm, the
+/// logits, the drafter), each GPU's free VRAM less its reserve, the engine's buffers there at a context
+/// (Engine::card_bytes at a prompt chunk of where.chunk rows)
+RamSplit split_bytes(const lamina::GgufModel& gm, const Model& m, const Placement& where, const std::vector<int>& devs,
+                     uint64_t draft_bytes) {
+    const Geometry& g = m.g;
+    const size_t nl = (size_t) g.n_layers;
+    RamSplit b;
+    b.weights.assign(nl, 0);
+    b.per_cell.assign(nl, 0);
+    b.experts.assign(nl, 0);
+    b.ram.assign(nl, 0);
+    b.n_expert = std::max<int64_t>(1, g.n_expert);
+    b.window = window_blobs(g);
+    b.last = draft_bytes + (uint64_t) kMaxT * g.n_vocab * sizeof(float);   // (the logits too)
+    bool floats = false, bf16_experts = false;   // (as init finds them: the router is read as floats)
+    for (size_t si = 0; si < gm.size(); ++si)
+        for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
+            const uint64_t n = lamina::tensor_payload_bytes(t);
+            const bool f16 = t.type == lamina::GgmlType::F16 || t.type == lamina::GgmlType::BF16,
+                       exps = t.name.find("_exps") != std::string::npos,
+                       router = t.name.find("ffn_gate_inp") != std::string::npos;
+            floats = floats || (f16 && t.shape.size() == 2 && !exps && !router);
+            bf16_experts = bf16_experts || (t.type == lamina::GgmlType::BF16 && exps);
+            if (const int64_t l = lamina::block_layer(t.name); l >= 0 && l < (int64_t) nl) {
+                b.weights[(size_t) l] += n;
+                if (t.name.ends_with("_exps.weight")) b.experts[(size_t) l] += n;
+            } else b.last += n;
+        }
+    for (size_t l = 0; l < nl; ++l)
+        (g.full((int64_t) l) ? b.per_cell : b.weights)[l] += cell_bytes(g, (int64_t) l, m.kv_q8);
+    const int rows = std::max(kMaxT, where.chunk);
+    if (devs.size() > 1) b.last += split_embed_bytes(g, rows);
+    b.buffers = [&m, rows, floats, bf16_experts](int64_t cells) {
+        return Engine::card_bytes(m, rows, cells, floats, bf16_experts);
+    };
+    for (size_t i = 0; i < devs.size(); ++i) {
+        CK(cudaSetDevice(devs[i]));
+        size_t fr = 0, tot = 0;
+        CK(lamina::core::device_mem_info(&fr, &tot));
+        b.room.push_back(fr > where.reserve[i] ? fr - where.reserve[i] : 0);
+    }
+    CK(cudaSetDevice(devs[0]));
+    return b;
+}
+
 /// The layer split (m.stage_dev, m.stage_end) by `where`: its layer counts, else the fewest of its GPUs that hold the
-/// model, each its share by its room (split_stages): its free VRAM less its reserve and the engine's buffers there
-/// (Engine::card_bytes at a prompt chunk of where.chunk rows and where.ctx cells, kPlanCells where it names none), a
-/// layer's weights and its cells, the last GPU the embedding and the drafter too.  E2B and E4B stay on one GPU
-/// (one_card).
+/// model, each its share by its room (split_stages) at where.ctx's cells (kPlanCells where it names none).  Where they
+/// do not hold the 26B-A4B so, the experts of its last MoE layers stay in RAM (Layer::in_ram), a layer at a time
+/// (RamSplit::fill_ram), the layers' cards reading them across their links.  E2B and E4B stay on one GPU (one_card),
+/// as a dense model on one GPU: the context what the card holds.
 bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, uint64_t draft_bytes,
                  std::string& err) {
     const Geometry& g = m.g;
@@ -141,46 +178,25 @@ bool plan_stages(const lamina::GgufModel& gm, Model& m, const Placement& where, 
     }
     m.stage_dev = {devs[0]};
     m.stage_end = {nl};
-    if (devs.size() == 1 || one_card(g)) return true;
-    const int last_from = last_card_from(g, draft_bytes > 0);
-    std::vector<int> ends;
+    m.layers.resize((size_t) nl);   // (their in_ram flags the plan's)
+    if (one_card(g) || (devs.size() == 1 && !g.moe())) return true;
+    std::vector<int> fixed;   // --layer-split's stages
     if (!where.split.empty()) {
-        ends = counted_stages(where.split, devs.size(), nl, last_from, err);
-        if (ends.empty()) return false;
-    } else {
-        const int64_t cells = where.ctx > 0 ? where.ctx : std::min<int64_t>(g.n_ctx, kPlanCells);
-        std::vector<uint64_t> cost((size_t) nl, 0);
-        uint64_t last = draft_bytes + (uint64_t) kMaxT * g.n_vocab * sizeof(float);   // (the logits too)
-        bool floats = false, bf16_experts = false;   // (as init finds them: the router is read as floats)
-        for (size_t si = 0; si < gm.size(); ++si)
-            for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
-                const uint64_t b = lamina::tensor_payload_bytes(t);
-                const bool f16 = t.type == lamina::GgmlType::F16 || t.type == lamina::GgmlType::BF16,
-                           exps = t.name.find("_exps") != std::string::npos,
-                           router = t.name.find("ffn_gate_inp") != std::string::npos;
-                floats = floats || (f16 && t.shape.size() == 2 && !exps && !router);
-                bf16_experts = bf16_experts || (t.type == lamina::GgmlType::BF16 && exps);
-                if (const int64_t l = lamina::block_layer(t.name); l >= 0 && l < nl) cost[(size_t) l] += b;
-                else last += b;
-            }
-        for (int l = 0; l < nl; ++l) cost[(size_t) l] += cell_bytes(g, l) * (uint64_t) (g.full(l) ? cells : 1);
-        std::vector<uint64_t> room;
-        for (size_t i = 0; i < devs.size(); ++i) {
-            CK(cudaSetDevice(devs[i]));
-            size_t fr = 0, tot = 0;
-            CK(lamina::core::device_mem_info(&fr, &tot));
-            const uint64_t keep =
-                where.reserve[i] + Engine::card_bytes(m, std::max(kMaxT, where.chunk), cells, floats, bf16_experts);
-            room.push_back(fr > keep ? fr - keep : 0);
-        }
-        CK(cudaSetDevice(devs[0]));
-        ends = split_stages(cost, room, last, last_from);
-        if (ends.empty()) {
-            err = "the GPUs do not hold the model at a context of " + std::to_string(cells) +
-                  " cells: --max-context sets a shorter one, --layer-split the layers each takes, or another GPU";
-            return false;
-        }
+        fixed = counted_stages(where.split, devs.size(), nl, last_card_from(g, draft_bytes > 0), err);
+        if (fixed.empty()) return false;
     }
+    const int64_t cells = where.ctx > 0 ? where.ctx : std::min<int64_t>(g.n_ctx, kPlanCells);
+    RamSplit b = split_bytes(gm, m, where, devs, draft_bytes);
+    b.last_from = last_card_from(g, draft_bytes > 0);
+    b.fill_ram(fixed, cells);
+    for (int l = 0; l < nl; ++l) m.layers[(size_t) l].in_ram = b.ram[(size_t) l] != 0;
+    std::vector<int> ends = fixed.empty() ? b.split_at(cells) : fixed;
+    if (ends.empty() && devs.size() > 1) {
+        err = "the GPUs do not hold the model at a context of " + std::to_string(cells) +
+              " cells: --max-context sets a shorter one, --layer-split the layers each takes, or another GPU";
+        return false;
+    }
+    if (ends.empty()) ends = {nl};   // (one GPU: the context what it holds)
     m.stage_dev.assign(devs.begin(), devs.begin() + (std::ptrdiff_t) ends.size());
     m.stage_end = ends;
     for (size_t i = ends.size(); i < devs.size(); ++i) lamina::core::gpu_reset_unused(devs[i]);   // (the plan's query)
@@ -263,7 +279,9 @@ bool load(const std::string& path, Model& m, const Placement& where, uint64_t dr
         const uint64_t before = L.bytes;
         if (!L.read_ahead([&](const std::string& n) { return n.starts_with(p) && n.ends_with("_exps.weight"); },
                           kReadAheadThreads, false, err) ||
-            !experts(L, g, l, m.layers[(size_t) l], err) || !L.send(kWeights, err))
+            !experts(L, g, l, m.layers[(size_t) l],
+                     m.layers[(size_t) l].in_ram ? &m.ram_experts.emplace_back() : nullptr, err) ||
+            !L.send(kWeights, err))
             return false;
         stage_bytes[(size_t) s] += L.bytes - before;
         L.drop_ahead();
@@ -271,6 +289,12 @@ bool load(const std::string& path, Model& m, const Placement& where, uint64_t dr
     CK(cudaSetDevice(m.stage_dev.back()));
     m.end_ids = end_ids(gm.meta());
     m.image_pad = (int32_t) gm.meta().token_id(std::string(kImagePad));
+    const auto tag = [&](std::string_view t) { return (int32_t) gm.meta().token_id(std::string(t)); };
+    m.chat.starts = {tag(kTurnOpen)};   // a message: kTurnOpen, its role and a newline, its text, kTurnClose
+    m.chat.ends = {tag(kTurnClose)};
+    m.chat.bos = tag(kBos);
+    m.chat.head = 3;
+    m.chat.gen_prompt = true;
     m.gib = (double) L.bytes / (double) lamina::kGiB;
     std::fprintf(stderr, "lamina: %s: %.2f GiB on the GPU%s in %.1f s\n", path.c_str(), m.gib, S > 1 ? "s" : "",
                  ms_since(t0) / 1000.0);
@@ -279,6 +303,7 @@ bool load(const std::string& path, Model& m, const Placement& where, uint64_t dr
                      m.stage_end[(size_t) s] - 1, m.stage_dev[(size_t) s],
                      (double) stage_bytes[(size_t) s] / (double) lamina::kGiB,
                      s + 1 == S ? " with the embedding (the head's)" : "");
+    lamina::core::say_ram_experts(m.layers, g.n_expert);
     if (m.ple_host.h != nullptr)
         std::fprintf(stderr, "lamina: the per-layer inputs' table in pinned RAM, %.2f GiB\n",
                      (double) m.ple.n_out * (double) m.ple_row / (double) lamina::kGiB);

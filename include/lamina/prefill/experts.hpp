@@ -10,15 +10,15 @@
 // ones the routing picks that did not make it stream batch by batch.
 //
 // Local: on the prompt path's own GPU and stream, reading the chunk's MoE input and adding into its MoE output there.
-// Remote: on another GPU. The first GPU copies the chunk's MoE input (FP16) to pinned host memory; the second copies it
-// in, computes the experts the first one's cache lacks - from its own cache when it holds them - and returns their sums
-// (FP16: they stay below ~20) the same way, while the first computes the experts its cache holds.  Where the two GPUs
-// have peer access (core::PeerLinks; Windows gives GeForce cards none) the input and the sums cross by peer copies
-// instead, one buffer straight into the other (set_peer).  A remote runner without staging (`streams` false) is
-// a later tier's: it takes the experts its cache holds alone, from the same host copy of the input (set_host_input), so
-// the second GPU streams fewer (Prefill::set_helpers); on a card behind an x4 link its rows cross two such links, which
-// pays where the experts it spares the second GPU are large (UD-Q4_K_XL's: a 2-4K-token part 15% sooner; IQ3_S's 4-10%
-// later).
+// Remote: on another GPU. The first GPU copies the chunk's MoE input (FP16, or a short chunk's rounded to q8_1 as the
+// experts read it: rounds_input) to pinned host memory; the second copies it in, computes the experts the first one's
+// cache lacks - from its own cache when it holds them - and returns their sums (FP16: they stay below ~20) the same
+// way, while the first computes the experts its cache holds.  Where the two GPUs have peer access (core::PeerLinks;
+// Windows gives GeForce cards none) the input and the sums cross by peer copies instead, one buffer straight into the
+// other (set_peer).  A remote runner without staging (`streams` false) is a later tier's: it takes the experts its
+// cache holds alone, from the same host copy of the input (set_host_input), so the second GPU streams fewer
+// (Prefill::set_helpers); on a card behind an x4 link its rows cross two such links, which pays where the experts it
+// spares the second GPU are large (UD-Q4_K_XL's: a 2-4K-token part 15% sooner; IQ3_S's 4-10% later).
 #pragma once
 
 #include "lamina/core/expert_cache.hpp"
@@ -127,18 +127,26 @@ public:
     /// Remote, before a layer's stage_input and run_layer calls: `input`, the caller's FP16 MoE input [T, n_embd] on
     /// its GPU (init's main_device), which stage_input copies the rows from, and `sums`, the caller's FP16 buffer
     /// [T, n_embd], which run_layer copies its sums into: peer copies, made by the card whose context has the other's
-    /// memory (core::PeerLinks).  Null: through host memory (host_input, host_sum).
-    void set_peer(const uint16_t* input, uint16_t* sums);
+    /// memory (core::PeerLinks).  Null: through host memory (host_input, host_sum).  `input_q8`: the caller's rows of
+    /// round_input, for a stage_input of those (or null).
+    void set_peer(const uint16_t* input, uint16_t* sums, const void* input_q8 = nullptr);
     /// Whether set_peer gave it the caller's buffers: its sums reach the caller's own at piece_done
     bool peer() const;
     /// Its GPU (init's device)
     int device() const;
+    /// Whether `layer`'s experts read their input rounded to q8_1, at any count of a kInputPieceTokens chunk's rows:
+    /// its rows can cross to it as round_input's, 44% fewer bytes than in FP16.
+    bool rounds_input(int64_t layer) const;
+    /// Local: `rows` rows of the MoE input `x` (FP16) rounded once for `layer`'s experts, their signs in them, into
+    /// `out` (mmq::q8_row_bytes a row), on the prompt path's stream.
+    void round_input(int64_t layer, const uint16_t* x, void* out, int64_t rows);
     /// Whether its cache holds `layer`'s expert `e`.
     bool holds(int64_t layer, int32_t e) const;
     /// Remote, before run_layer of the same layer: rows [t0, t0 + rows) of the input, copied in once `ready` (an
     /// event of the first GPU, recorded once host_input holds them, or with set_peer's input once they are written
-    /// there) has passed; a chunk's rows in pieces, as they reach host_input or are written.
-    void stage_input(int64_t t0, int64_t rows, cudaEvent_t ready);
+    /// there) has passed; a chunk's rows in pieces, as they reach host_input or are written.  `q8`: rows of
+    /// round_input (every runner's rounds_input), a chunk's one piece.
+    void stage_input(int64_t t0, int64_t rows, cudaEvent_t ready, bool q8 = false);
 
     /// Layer `layer` of a chunk of T tokens, the rows `pass` holds of tokens [t_begin, t_end): each row times its
     /// weight adds to its token's sum.  Local: reads `input` [T, n_embd] (FP16) and adds into `sum` [T, n_embd],

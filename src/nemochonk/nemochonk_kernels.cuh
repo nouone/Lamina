@@ -5,6 +5,8 @@
 #pragma once
 
 #include "lamina/kernels/activation.cuh"
+#include "lamina/kernels/fa_q8.cuh"
+#include "lamina/kernels/q8_rows.hpp"
 #include "lamina/kernels/warp.cuh"
 #include "lamina/nemochonk/geometry.hpp"
 #include "lamina/nemochonk/kernel_sizes.hpp"
@@ -22,6 +24,8 @@ using lamina::kernels::sigmoid_fast;
 using lamina::kernels::silu_fast;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
+namespace fa_q8 = lamina::kernels::fa_q8;
+namespace q8_rows = lamina::kernels::q8_rows;
 
 constexpr int kThreads = 256;
 constexpr unsigned kFull = 0xffffffffu;
@@ -154,54 +158,6 @@ __global__ void k_relu2(float* x, int64_t n) {
 __global__ void k_add(float* y, const float* a, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = y[i] + a[i];
-}
-
-// k_stage_blobs: a copy by a few blocks, each thread's next loads issued before its stores (an RTX 5070 Ti's x16 link
-// read 41-42 GB/s from 2-4 blocks, 30 from the whole card's; a window's scattered blobs ~31 at any grid)
-constexpr int kStageBlocks = 2;
-constexpr int kStageThreads = 1024;
-constexpr int kStageLoads = 4;   // a thread's 16-byte loads in flight
-
-/// A window's expert blobs in RAM (grp_ptr's, mapped) into the card's stage, back to back: group g's `per` 16-byte
-/// pieces at stage + g per, its address there in staged[g]; each block a contiguous share of them
-__global__ void __launch_bounds__(kStageThreads) k_stage_blobs(const unsigned long long* grp_ptr,
-                                                               const int32_t* n_groups, uint32_t per, int4* stage,
-                                                               unsigned long long* staged) {
-    const uint32_t ng = (uint32_t) *n_groups, total = ng * per;
-    if (blockIdx.x == 0)
-        for (uint32_t g = threadIdx.x; g < ng; g += blockDim.x)
-            staged[g] = (unsigned long long) (stage + (size_t) g * per);
-    const uint32_t lo = (uint32_t) ((uint64_t) total * blockIdx.x / gridDim.x),
-                   hi = (uint32_t) ((uint64_t) total * (blockIdx.x + 1) / gridDim.x);
-    const uint32_t span = blockDim.x * kStageLoads;
-    const auto piece = [&](uint32_t j) {
-        const uint32_t g = j / per;
-        return reinterpret_cast<const int4*>(grp_ptr[g])[j - g * per];
-    };
-    int4 v[kStageLoads];
-#pragma unroll
-    for (int k = 0; k < kStageLoads; ++k)
-        if (const uint32_t j = lo + k * blockDim.x + threadIdx.x; j < hi) v[k] = piece(j);
-    for (uint32_t i = lo; i < hi; i += span) {
-        int4 w[kStageLoads];
-#pragma unroll
-        for (int k = 0; k < kStageLoads; ++k)
-            if (const uint32_t j = i + span + k * blockDim.x + threadIdx.x; j < hi) w[k] = piece(j);
-#pragma unroll
-        for (int k = 0; k < kStageLoads; ++k) {
-            if (const uint32_t j = i + k * blockDim.x + threadIdx.x; j < hi) stage[j] = v[k];
-            v[k] = w[k];
-        }
-    }
-}
-
-/// x's rows that take a picture's row: row t from img's row map[t] where it is one (a block a row)
-__global__ void k_picture_rows(float* x, const float* img, const int32_t* map, int n) {
-    const int32_t r = map[blockIdx.x];
-    if (r < 0) return;
-    float* xr = x + (size_t) blockIdx.x * n;
-    const float* ir = img + (size_t) r * n;
-    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) xr[i] = ir[i];
 }
 
 /// The MTP block's input rows (a block a row): cat[t] = [rms(e[t]) enorm | rms(h(t)) hnorm], h(t) row t of h0 for
@@ -402,19 +358,38 @@ __global__ void __launch_bounds__(kSsmV) k_gdp_norm(float* y, const float* z, co
 }
 
 // ------------------------------------------------------------------------------------------- attention
-/// An attention layer's cells: K and V [cap][kHeadDim], the indexer's keys [cap][kIdxDim], all F16
+/// An attention layer's cells: K and V [cap][kHeadDim] (F16, or q8_0 rows: lamina/kernels/q8_rows.hpp), the
+/// indexer's keys [cap][kIdxDim] in F16
 struct Cells {
     __half *k = nullptr, *v = nullptr, *ik = nullptr;
+    bool q8 = false;
 };
+constexpr int kQ8Row = (int) q8_rows::row_bytes(kHeadDim);   // a q8_0 cell's K (V) bytes
 
-/// Row t's K, V and the indexer's key (layer-normed by w, b) into the cells at position pos0 + t (a row a block of
-/// kIdxDim threads)
+/// a q8_0 cell's row
+__device__ __forceinline__ uint8_t* q8_row(__half* cells, size_t cell) {
+    return reinterpret_cast<uint8_t*>(cells) + cell * kQ8Row;
+}
+/// dims 2 w2 and 2 w2 + 1 of a q8_0 cell's row, each times its block's scale, as a half2's bits (fa_q8::pairs)
+__device__ __forceinline__ uint32_t q8_pair(const __half* cells, size_t cell, int w2) {
+    const uint8_t* row = reinterpret_cast<const uint8_t*>(cells) + cell * kQ8Row;
+    const uint32_t b = reinterpret_cast<const uint16_t*>(row)[w2];
+    return fa_q8::pairs(b, __half2half2(reinterpret_cast<const __half*>(row + kHeadDim)[2 * w2 / q8_rows::kBlock])).x;
+}
+
+/// Row t's K, V (F16, or q8_0 rows: a warp a block of 32 values) and the indexer's key (layer-normed by w, b) into the
+/// cells at position pos0 + t (a row a block of kIdxDim threads)
 __global__ void __launch_bounds__(kIdxDim) k_put_cells(const float* k, const float* v, const float* ik,
                                                        const float* ikw, const float* ikb, float eps, Cells c,
                                                        const int32_t* pos0) {
     __shared__ float sh[32];
     const size_t t = blockIdx.x, cell = (size_t) *pos0 + t;
     for (int d = threadIdx.x; d < kHeadDim; d += blockDim.x) {
+        if (c.q8) {
+            fa_q8::put(q8_row(c.k, cell), kHeadDim, d, k[t * kHeadDim + d]);
+            fa_q8::put(q8_row(c.v, cell), kHeadDim, d, v[t * kHeadDim + d]);
+            continue;
+        }
         c.k[cell * kHeadDim + d] = __float2half_rn(k[t * kHeadDim + d]);
         c.v[cell * kHeadDim + d] = __float2half_rn(v[t * kHeadDim + d]);
     }
@@ -622,8 +597,8 @@ __global__ void __launch_bounds__(kAttnThreads) k_attn(const float* q, Cells c, 
             uint32_t kw = 0, vw = 0;
             if (r < nt) {
                 const size_t cell = (size_t) (list ? list[b + r] : b + r);
-                kw = reinterpret_cast<const uint32_t*>(c.k + cell * kHeadDim)[w2];
-                vw = reinterpret_cast<const uint32_t*>(c.v + cell * kHeadDim)[w2];
+                kw = c.q8 ? q8_pair(c.k, cell, w2) : reinterpret_cast<const uint32_t*>(c.k + cell * kHeadDim)[w2];
+                vw = c.q8 ? q8_pair(c.v, cell, w2) : reinterpret_cast<const uint32_t*>(c.v + cell * kHeadDim)[w2];
             }
             ks[r * kTileStride + w2] = kw;
             vs[r * kTileStride + w2] = vw;

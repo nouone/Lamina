@@ -642,7 +642,7 @@ void Engine::save_profile(bool force) {
     FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) return;
     const auto& g = m->g;
-    const int32_t hdr[3] = {0x50345948, (int32_t) g.n_layers, (int32_t) g.n_expert};
+    const int32_t hdr[3] = {kHy4pMagic, (int32_t) g.n_layers, (int32_t) g.n_expert};
     bool ok = std::fwrite(hdr, 4, 3, f) == 3;
     std::vector<float> share((size_t) g.n_expert);
     for (const Layer& l : m->layers) {

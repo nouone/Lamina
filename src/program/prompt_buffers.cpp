@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 
 namespace lamina::program {
@@ -247,6 +248,10 @@ bool PromptBuffers::give_back_tiers(lamina::core::AdaptiveTier* t1, lamina::core
                                     lamina::core::AdaptiveTier* t3, const std::vector<uint32_t>* routed,
                                     lamina::core::ExpertSource& src, const std::function<double(int)>& gbps_of,
                                     std::string& err) {
+    static const bool by_window = [] {
+        const char* v = std::getenv("LAMINA_REFILL_BY_WINDOW");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
     std::vector<uint8_t> taken(loan.res ? loan.res->size() : loan2.res ? loan2.res->size() : 0, 0);
     for (const SlotLoan* l : {&loan, &loan2, &loan3})
         if (l->res != nullptr)
@@ -262,12 +267,28 @@ bool PromptBuffers::give_back_tiers(lamina::core::AdaptiveTier* t1, lamina::core
             const lamina::core::OnDevice on(l->device);
             cudaDeviceSynchronize();   // the prompt path's last use of the slots
         }
-        const auto moves = refill_plan(*l, routed, taken, g->n_expert, src);
+        auto moves = refill_plan(*l, routed, taken, g->n_expert, src);
+        if (routed != nullptr) {   // the prompt's most routed first
+            auto uses = [&](const std::array<int32_t, 3>& m) {
+                return (*routed)[(size_t) m[0] * (size_t) g->n_expert + (size_t) m[1]];
+            };
+            std::stable_sort(moves.begin(), moves.end(),
+                             [&](const auto& a, const auto& b) { return uses(a) > uses(b); });
+        }
         l->lent.clear();
         // the refill's batches: what the card's link moves in ~8 ms, 64 to 256 MiB (an RTX 3090's x4: 64; an RTX
         // 5070 Ti's x16: 256)
         const double batch = gbps_of(l->device) * 1e9 * 0.008;
-        if (!t->refill(moves, (uint64_t) std::clamp(batch, (double) (64ull << 20), (double) (256ull << 20)), err))
+        // a card without a tier behind it: at once where its link is through in kAtOnceMs, which costs the answer less
+        // than the CPU's work on the experts still missing (an RTX 5070 Ti's x16: ~30 ms, answers 1% sooner; an RTX
+        // 3090's x4, over 100 ms: up to 12% later)
+        constexpr double kAtOnceMs = 50;
+        uint64_t bytes = 0;
+        for (const auto& m : moves) bytes += lay->blob_bytes(m[0]);
+        const bool alone = l == &loan && (t2 == nullptr || !t2->on());
+        const bool paced = by_window && !(alone && (double) bytes < gbps_of(l->device) * 1e6 * kAtOnceMs);
+        if (!t->refill(moves, (uint64_t) std::clamp(batch, (double) (64ull << 20), (double) (256ull << 20)), paced,
+                       err))
             return false;
     }
     return true;

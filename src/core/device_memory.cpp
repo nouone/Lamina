@@ -46,12 +46,9 @@ cudaError_t device_mem_info(size_t* free_b, size_t* total_b) {
         *free_b = uma_free(*free_b, avail, (uint64_t) gib << 30);
     }
 #endif
-    // LAMINA_VRAM_CAP_MIB (tests): every card as one of that many MiB, its free memory less what it lacks of its own: a
-    // smaller card's stand-in (under WDDM another process's allocations do not lower a process's free memory)
-    static const uint64_t cap = [] {
-        const char* v = std::getenv("LAMINA_VRAM_CAP_MIB");
-        return v != nullptr ? (uint64_t) std::strtoull(v, nullptr, 10) << 20 : 0;
-    }();
+    // a capped card's free memory less what it lacks of its own (under WDDM another process's allocations do not lower
+    // a process's free memory)
+    const uint64_t cap = vram_cap_bytes();
     if (cap > 0 && *total_b > cap) {
         const size_t lack = *total_b - (size_t) cap;
         *free_b = *free_b > lack ? *free_b - lack : 0;

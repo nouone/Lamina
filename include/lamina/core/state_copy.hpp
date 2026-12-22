@@ -20,9 +20,8 @@ inline bool kv_rows_copy(void* dev, size_t heads, size_t cap, size_t cell, int64
                          uint8_t*& host, bool to_host, cudaStream_t st) {
     const size_t w = (size_t) (hi - lo) * cell, mine = (size_t) (held - lo) * cell, row = cap * cell;
     uint8_t* const at = static_cast<uint8_t*>(dev) + (size_t) lo * cell;
-    const bool ok =
-        w == 0 || soft(to_host ? cudaMemcpy2DAsync(host, mine, at, row, w, heads, cudaMemcpyDeviceToHost, st)
-                               : cudaMemcpy2DAsync(at, row, host, mine, w, heads, cudaMemcpyHostToDevice, st));
+    const bool ok = w == 0 || soft(to_host ? cudaMemcpy2DAsync(host, mine, at, row, w, heads, cudaMemcpyDefault, st)
+                                           : cudaMemcpy2DAsync(at, row, host, mine, w, heads, cudaMemcpyDefault, st));
     host += heads * mine;
     return ok;
 }

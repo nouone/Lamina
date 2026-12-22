@@ -58,13 +58,16 @@ template <class Self, class Card> struct SplitCards {
     /// `bytes` of the current card's `src` to card `to`'s `dst`, its stream after them, and they after its earlier
     /// work (its reads of `dst`)
     void hand_off(int to, void* dst, const void* src, size_t bytes) {
-        Card& here = card();
+        hand_off(to, dst, src, bytes, card().st, card().ev);
+    }
+    /// The same from `src` as stream `st` of the current card leaves it, `ev` that card's event for it
+    void hand_off(int to, void* dst, const void* src, size_t bytes, cudaStream_t st, cudaEvent_t ev) {
         Card& c = cards[(size_t) to];
         LAMINA_CK(cudaEventRecord(c.ev, c.st));
-        LAMINA_CK(cudaStreamWaitEvent(here.st, c.ev, 0));
-        LAMINA_CK(cudaMemcpyPeerAsync(dst, c.dev, src, here.dev, bytes, here.st));
-        LAMINA_CK(cudaEventRecord(here.ev, here.st));
-        LAMINA_CK(cudaStreamWaitEvent(c.st, here.ev, 0));
+        LAMINA_CK(cudaStreamWaitEvent(st, c.ev, 0));
+        LAMINA_CK(cudaMemcpyPeerAsync(dst, c.dev, src, card().dev, bytes, st));
+        LAMINA_CK(cudaEventRecord(ev, st));
+        LAMINA_CK(cudaStreamWaitEvent(c.st, ev, 0));
     }
 
 private:

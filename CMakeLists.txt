@@ -320,7 +320,7 @@ if(LAMINA_ENABLE_CUDA)
     src/core/prompt_cache.cpp src/core/conversation_spill.cpp src/core/conversation_disk_policy.cpp
     src/core/adaptive_tier.cpp src/core/tier_gpu.cpp src/core/arena_place.cpp
     src/core/split_head.cpp src/core/gpu_select.cpp src/core/peer_link.cpp src/core/boot_cache.cpp
-    src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/pack_image.cpp
+    src/core/peer_rules.cpp src/core/gpu_usable.cu src/core/warm_up.cu src/core/pack_image.cpp
     src/core/control_vector.cpp src/core/model_check.cpp src/core/ggml_floats.cpp
     ${CMAKE_CURRENT_BINARY_DIR}/embedded_profile.cpp)
   # the architectures a GPU the build has no kernels for is told of (a definition's value cannot hold a ';')
@@ -384,6 +384,9 @@ if(LAMINA_ENABLE_CUDA)
   # the adaptive tier's guard: on for an expert in pageable RAM, not for one only in VRAM (CPU only)
   add_executable(adaptive_guard_test tests/core/adaptive_guard_test.cpp)
   target_link_libraries(adaptive_guard_test PRIVATE lamina_engine)
+  # the lent slots' refill through a tier: by window, given up for a new loan, at once (a GPU)
+  add_executable(adaptive_refill_test tests/core/adaptive_refill_test.cpp)
+  target_link_libraries(adaptive_refill_test PRIVATE lamina_engine)
   # #477: the learned expert profile (--expert-profile-save): its order and make_profile.py's file format (CPU only)
   add_executable(expert_profile_save_test tests/core/expert_profile_save_test.cpp)
   target_link_libraries(expert_profile_save_test PRIVATE lamina_engine)
@@ -546,6 +549,7 @@ if(LAMINA_ENABLE_CUDA)
     add_test(NAME effort_end_marks_test COMMAND effort_end_marks_test)
     add_test(NAME adaptive_policy_test COMMAND adaptive_policy_test)
     add_test(NAME adaptive_guard_test COMMAND adaptive_guard_test)
+    add_test(NAME adaptive_refill_test COMMAND adaptive_refill_test)
     add_test(NAME transfer_policy_test COMMAND transfer_policy_test)
     add_test(NAME split_stages_test COMMAND split_stages_test)
     add_test(NAME gemma4_split_test COMMAND gemma4_split_test)
@@ -646,6 +650,9 @@ if(LAMINA_ENABLE_CUDA)
   # OnDevice on a thread that chose no GPU, and the fault probe there: no context made on GPU 0
   lamina_kernel_test(on_device_test tests/core/on_device_test.cpp LIBS lamina_core)
   set_tests_properties(on_device_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
+  # the warm-up after a pause: which requests it warms, a sync under its Pause not waiting for it
+  lamina_kernel_test(warm_up_test tests/core/warm_up_test.cpp LIBS lamina_engine)
+  set_tests_properties(warm_up_test PROPERTIES SKIP_RETURN_CODE 77)   # no device
   # a request's logit_bias: the GEN key parsed and checked (gen_fits), BiasRow's device row request after request
   lamina_kernel_test(logit_bias_test tests/core/logit_bias_test.cpp LIBS lamina_serve_io lamina_core)
   # a profile's sized slots: a fill and a read back bounded by their own slot, not by the largest
@@ -746,6 +753,10 @@ if(LAMINA_BUILD_TESTS)
   add_executable(prompt_plan_test tests/core/prompt_plan_test.cpp)
   target_include_directories(prompt_plan_test PRIVATE include)
   add_test(NAME prompt_plan_test COMMAND prompt_plan_test)
+  # a read's checkpoint marks in the split paths' chat grammars, Gemma 4's and Mistral's (header-only, CPU)
+  add_executable(chat_marks_test tests/core/chat_marks_test.cpp)
+  target_include_directories(chat_marks_test PRIVATE include)
+  add_test(NAME chat_marks_test COMMAND chat_marks_test)
 endif()
 
 # ---- lamina_kernels_cpu ----
@@ -996,40 +1007,11 @@ if(LAMINA_ENABLE_CUDA)
     foreach(_t tqp5 tqp6 tqp7)
       target_sources(lamina_mmq PRIVATE ${_lamina_mmq_inst}/mmq-instance-${_t}.cu)
     endforeach()
+    target_sources(lamina_mmq PRIVATE src/prefill/mmq_fixup.cu)   # every type's stream-k fixup (the overlay's)
     target_include_directories(lamina_mmq BEFORE PRIVATE ${_lamina_tq_dir} ${_lamina_tq_dir}/include)
-    target_compile_definitions(lamina_mmq PRIVATE LAMINA_MMQ_TQP=1)
+    # the overlay's kernels: the trellis types, each expert's matrix read where it lies (mmq_args.x_tab)
+    target_compile_definitions(lamina_mmq PRIVATE LAMINA_MMQ_OVERLAY=1)
     target_include_directories(lamina_mmq_fp4 BEFORE PRIVATE ${_lamina_tq_dir} ${_lamina_tq_dir}/include)
-  endif()
-  # MMQ with a pointer per expert (src/prefill/moe_mmq_tab.cuh, upstream's copy of mmq.cuh's scheduler): the prompt
-  # experts read in place.  The copy mirrors mmq.cuh from mul_mat_q_process_tile through mul_mat_q_case; another
-  # ggml tree (another fingerprint of that text) leaves it out, and the experts are gathered as before.  The
-  # gate/up and down types of ISTA-DASLab's IQ3_S and unsloth's files, one TU each.
-  file(READ ${_lamina_mmq}/mmq.cuh _lamina_mmq_src)
-  string(REPLACE "\r\n" "\n" _lamina_mmq_src "${_lamina_mmq_src}")
-  string(FIND "${_lamina_mmq_src}" "static __device__ __forceinline__ void mul_mat_q_process_tile" _lamina_tab_a)
-  string(FIND "${_lamina_mmq_src}" "#define DECL_MMQ_CASE" _lamina_tab_b)
-  set(_lamina_tab_hash "")
-  if(_lamina_tab_a GREATER -1 AND _lamina_tab_b GREATER _lamina_tab_a)
-    math(EXPR _lamina_tab_len "${_lamina_tab_b} - ${_lamina_tab_a}")
-    string(SUBSTRING "${_lamina_mmq_src}" ${_lamina_tab_a} ${_lamina_tab_len} _lamina_tab_region)
-    string(SHA256 _lamina_tab_hash "${_lamina_tab_region}")
-  endif()
-  unset(_lamina_mmq_src)
-  unset(_lamina_tab_region)
-  if(_lamina_tab_hash STREQUAL "1d00d9d32b336a6dc4b965db2a9f28c9547c6c83b106b63966c01fd1d0c68cfc")   # ggml 4b326040
-    set(_lamina_tab_cuh ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_mmq_tab.cuh)
-    set(_lamina_tab_types iq2_s iq3_xxs iq3_s iq4_xs q4_k q5_k q2_0 iq4_nl q4_0 q5_0 q5_1 q8_0)
-    if(LAMINA_TQ_OVERLAY_OK)
-      list(APPEND _lamina_tab_types tqp5 tqp6 tqp7)
-    endif()
-    foreach(_t ${_lamina_tab_types})
-      string(TOUPPER ${_t} _lamina_tab_T)
-      configure_file(src/prefill/mmq_tab_instance.cu.in ${CMAKE_BINARY_DIR}/mmq_tab/mmq-tab-${_t}.cu @ONLY)
-      target_sources(lamina_mmq PRIVATE ${CMAKE_BINARY_DIR}/mmq_tab/mmq-tab-${_t}.cu)
-    endforeach()
-    target_compile_definitions(lamina_mmq PRIVATE LAMINA_MMQ_TAB=1)
-  else()
-    message(STATUS "pointer-table MMQ left out: mmq.cuh's scheduler differs from the mirrored one (${_lamina_tab_hash})")
   endif()
   target_include_directories(lamina_mmq PRIVATE ${_lamina_gg}/include ${_lamina_gg}/src ${_lamina_mmq}
                              PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1497,7 +1479,7 @@ if(LAMINA_BUILD_TESTS)
   # the build-time guard for the serve loop's tracking gate (tools/track_wiring_check.mjs): no compile, no GPU
   add_test(NAME track_wiring_check COMMAND node "${CMAKE_CURRENT_SOURCE_DIR}/tools/track_wiring_check.mjs")
   set_tests_properties(track_wiring_check PROPERTIES LABELS cpu)
-  foreach(_t suffix_drafter_test accept_drafts_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
+  foreach(_t suffix_drafter_test accept_drafts_test gpu_cards_test bf16_bits_test prompt_plan_test chat_marks_test tool_args_test block_form_test
  qwen_form_test effort_position_end_test chat_template_effort_test gemma4_form_test mistral_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test gemma4_pictures_test gemm_plan_test expert_profile_save_test expert_placement_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test conversation_persistence_test saved_conversations_test disk_tier_test
              sequence_cache_spill_test conversation_titles_test conversation_titles_restart_test

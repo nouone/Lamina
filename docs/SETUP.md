@@ -620,15 +620,22 @@ they come without a drafter, and the one in unsloth's QAT repository of the size
 not hold has its layers split over the fewest of the config's cards that hold them at a context of 32,768 cells
 (`--max-context N` another; the preset's cards: an RTX 3090, then `auto`, every other GPU), each card's share in
 proportion to its free VRAM, the last with the embedding, the head and the drafter; a forward's rows go from card to
-card (`--layer-split N,N` sets the layers each takes). A split gives one card's numbers; spread so, the 31B's Q8_0 over
-three cards decoded 14% faster than with each card filled in turn. E2B's and E4B's per-layer inputs' table (1.2 and
+card (`--layer-split N,N` sets the layers each takes), and a prompt's chunks overlap on the cards (each card runs the
+next chunk while the one after it runs this one): the 31B over two RTX 3090s reads a 78K-token prompt at 1,457 tok/s,
+737 a chunk at a time (BF16 experts still wait for the host at each layer). A split gives one card's numbers, but for
+the rounding of the 26B-A4B's experts in prompts; spread so, the 31B's Q8_0 over three cards decoded 14% faster than
+with each card filled in turn. Where the cards do not hold the 26B-A4B at those
+cells, the routed experts of its last layers stay in pinned RAM, as Mistral 5 Nano's (below), the drafts kept: on a
+12 GB card's stand-in 13-15 of its 30 layers', thinking at 107 tok/s on an RTX 5070 Ti's x16 link and 23 on an RTX
+3090's x4 one ([COMPARISON.md](COMPARISON.md#gemma-4)). E2B's and E4B's per-layer inputs' table (1.2 and
 1.5 GiB; Google's, in Q6_K, 1.8 and 2.2) stays in pinned RAM, a row a token read across the bus, as fast as from VRAM,
 and their layers on one card. Five layers of six attend their last 1,024 tokens and the
 sixth every token (E2B: four of five, E4B five of six, over 512 tokens), so K and V are kept whole for those alone;
 E2B's and E4B's later layers read the K and V of the last layers before them: 6 KiB a token on E2B, 16 on E4B and the
-12B, 20 on the 26B-A4B, 80 on the 31B, in FP16. The context is what the card's VRAM holds above its reserve beside the
+12B, 20 on the 26B-A4B, 80 on the 31B, in FP16 (`--kv q8_0`: the full layers' K and V in llama.cpp's q8_0 rounding,
+the 31B's 42.5 KiB a token). The context is what the card's VRAM holds above its reserve beside the
 model, up to the trained 262,144 tokens (E2B's and E4B's 131,072; `--max-context N` sets fewer): on a 24 GB card every
-size but the 31B holds all of it, the 31B ~55,000; `lamina check` says how much fits.
+size but the 31B holds all of it, the 31B ~55,000 (~102,000 in q8_0); `lamina check` says how much fits.
 
 A prompt is read in chunks of 1,024 rows that grow to 4,096 where the card holds the whole context beside their
 buffers (the 12B and the 26B-A4B on a 24 GB card: a 78K-token prompt 9% and 27% faster; `--prefill N` fixes N), the
@@ -638,7 +645,10 @@ cores too, split over chunks of cells (flash-decoding). Drafts come from the mod
 `--drafter FILE` names another): it drafts from the model's own states, up to 3 tokens a step (`--drafts-per-step N`, 0-7; 3 was the
 fastest on each size), and a step's last token and drafts go through the model in one window, which keeps the drafts
 the model itself picks. The prompt cache keeps conversations as on the other paths, with a checkpoint (the window
-layers' last cells) at each 8,192 cells of a read ([PARAMETERS.md](PARAMETERS.md#the-prompt-cache)).
+layers' last cells) at each 8,192 cells of a read and where a chat's turns leave a prompt: at the model's turn, before
+the last message, where it parts from the request before ([PARAMETERS.md](PARAMETERS.md#the-prompt-cache)); a
+conversation another request replaces keeps its K and V on a card whose free VRAM holds them, else in RAM
+(`--park-vram 0`: in RAM at once).
 
 Its chat form is its own: the server reads its thinking channel as reasoning and its calls (their arguments in
 Gemma's own notation) as tool calls, and writes its tool results. Thinking is on unless a request turns it off
@@ -669,7 +679,7 @@ cards that hold them at the longest context they hold (the preset's cards: an RT
 in turn, the last with the head; the embedding (0.8 GiB) stays in pinned RAM, a row a token read across the bus. A
 forward's rows go from card to card, and a prompt's chunks of 1,024 rows overlap on the cards (each card runs the next
 chunk while the one after it runs this one). The attention layers keep K, V and the indexer's keys, 10 KiB a token in
-FP16, the DeltaProduct layers a state of a fixed size: on three cards of 24, 24 and 16 GB, the last keeping 4 GiB free,
+FP16 (6.25 with `--kv q8_0`: K and V in llama.cpp's q8_0 rounding), the DeltaProduct layers a state of a fixed size: on three cards of 24, 24 and 16 GB, the last keeping 4 GiB free,
 the MXFP4_MOE holds 188,672 tokens without drafts. Each card reuses the same workspace for attention, DeltaProduct,
 routed experts and the MLP, which run in sequence.
 
@@ -689,7 +699,10 @@ row the model keeps into cells of its own; a step chains it from the token after
 (`--draft-vocab`), and verifies them in one window. The block adds 1.7 GiB and its own cells on the last card.
 Verification reuses the prompt's expert buffer where it fits. On the three cards above the context is 152,320
 tokens with drafts, and answers come 1.4-1.9x as fast ([COMPARISON.md](COMPARISON.md#mistral-5-nano)). The prompt cache keeps conversations as on the other paths, with a
-checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read. Each card runs a part of every token and its
+checkpoint (the DeltaProduct layers' states) at each 8,192 cells of a read, before a prompt's last message, where it
+parts from the request before, and at a prompt's end, which a request that edits the next message continues from;
+a parked conversation keeps its cells on the cards as Gemma 4's do.
+Each card runs a part of every token and its
 clocks drop between the parts: a card's `clocks=` locks them while a request runs (9% faster answers for 9% more power:
 [PARAMETERS.md](PARAMETERS.md)).
 

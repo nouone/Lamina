@@ -9,8 +9,11 @@
 // scale 1 (the q norm scales), probabilities in FP16, the outputs in FP32.  A window layer's chunk keeps its own K and
 // V apart (Src::sk, sv) until the chunk is done: its ring holds the cells before the chunk.  The full layers' decode
 // attention (k_fa_dec) is the same arithmetic split over chunks of cells (flash-decoding).  The queries' fragments and
-// the online softmax: lamina/kernels/fa_frag.cuh.  Included by gemma4_engine.cu after its headers (fa_frag.cuh and
-// fa_tile64.cuh among them), inside its anonymous namespace.
+// the online softmax: lamina/kernels/fa_frag.cuh.  A full layer's cells in q8_0 rows (--kv q8_0, Q8; the window layers'
+// rings stay FP16) go through a raw stage into the FP16 tiles (lamina/kernels/fa_q8.cuh), loaded where the FP16 tiles'
+// are and turned into them by the thread that copied them before the barrier that hands the tile over.  Included by
+// gemma4_engine.cu after its headers (fa_frag.cuh, fa_tile64.cuh and fa_q8.cuh among them), inside its anonymous
+// namespace.
 #pragma once
 
 namespace g4fa {
@@ -24,9 +27,11 @@ using lamina::kernels::ldsm4t;
 using lamina::kernels::mma16816;
 namespace fa64 = lamina::kernels::fa64;
 namespace fa_frag = lamina::kernels::fa_frag;
+namespace fa_q8 = lamina::kernels::fa_q8;
 
-constexpr int kBc = 32;          // cells a tile
-constexpr int kSRow = kBc + 8;   // a row's floats in the halves' scores: a half-warp's four rows on distinct banks
+constexpr int kBc = 32;            // cells a tile
+constexpr int kSRow = kBc + 8;     // a row's floats in the halves' scores: a half-warp's four rows on distinct banks
+constexpr int kSRowQ8 = kBc + 4;   // ... beside q8_0's raw stage, within the shared memory a block may take
 constexpr int kWarps = lamina::gemma4::sizes::kFaWarps;   // warps a block
 constexpr int kThreads = 32 * kWarps;                     // threads a block
 constexpr int kDW = lamina::gemma4::sizes::kFaWarpDims;   // a warp's dims of its rows
@@ -37,11 +42,14 @@ constexpr int kOTiles = kDW / 8;                          // a warp's 8-dim outp
 template <int HD> __host__ __device__ constexpr int halves() { return HD / kDW; }
 template <int HD> __host__ __device__ constexpr int rows() { return lamina::gemma4::sizes::fa_rows(HD); }
 
-template <int HD> struct Smem {
+template <int HD, bool Q8 = false> struct Smem {
+    static constexpr int SR = Q8 ? kSRowQ8 : kSRow;
     __half k[kBc * HD];
     __half v[kBc * HD];
-    float s[halves<HD>() > 1 ? halves<HD>() * rows<HD>() * kSRow : 1];   // each half's scores [half][row][cell]
+    float s[halves<HD>() > 1 ? halves<HD>() * rows<HD>() * SR : 1];   // each half's scores [half][row][cell]
 };
+/// The prompt attention's dynamic shared memory: q8_0's raw stage (a K or V tile's values) after Smem
+template <int HD, bool Q8> constexpr size_t smem_bytes() { return sizeof(Smem<HD, Q8>) + (Q8 ? kBc * HD : 0); }
 
 /// A layer's cells as the prompt attention reads them: [HKV][cap][HD] FP16 by position (a window layer's ring by
 /// position modulo `ring`); a window layer's chunk's own rows at positions p0 + t in sk / sv [T][HKV][HD] (null: in the
@@ -125,14 +133,15 @@ __device__ __forceinline__ void load(__half* dst, const __half* cells, const __h
 /// T query rows' heads at positions p0 + t (q: [T][H][HD], FP32) over their cells into out [T][H][HD].  `window` > 0: a
 /// row sees the positions within `window` of its own.  PICTURES: `see` holds the last position row t sees, past its own
 /// for a picture's rows (its picture's last: the chunk's own cells); else causal (a kernel of its own: the text's
-/// prompts ran 2% slower through the checks).  grid (ceil(T / (rows<HD>() / G)), HKV), block kThreads, dynamic shared
-/// sizeof(Smem<HD>).
-template <int HD, bool PICTURES>
+/// prompts ran 2% slower through the checks).  Q8: src's cells in q8_0 rows (a full layer's: no ring, no chunk of its
+/// own).  grid (ceil(T / (rows<HD>() / G)), HKV), block kThreads, dynamic shared smem_bytes<HD, Q8>().
+template <int HD, bool PICTURES, bool Q8>
 __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q, Src src, float* __restrict__ out,
                                                     int T, int H, int p0, int window, const int32_t* __restrict__ see) {
-    constexpr int R = rows<HD>(), NH = halves<HD>(), MT = kWarps / NH;
+    constexpr int R = rows<HD>(), NH = halves<HD>(), MT = kWarps / NH, SR = Smem<HD, Q8>::SR;
     extern __shared__ __align__(16) unsigned char fa_raw[];
-    Smem<HD>& sm = *reinterpret_cast<Smem<HD>*>(fa_raw);
+    Smem<HD, Q8>& sm = *reinterpret_cast<Smem<HD, Q8>*>(fa_raw);
+    uint8_t* const raw = fa_raw + sizeof(Smem<HD, Q8>);   // (Q8)
     const int w = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31, tig = lane & 3;
     const int li = lane >> 3, lr = lane & 7;   // ldmatrix: this lane's matrix and row in it
     const int mt = w % MT, hf = w / MT;        // the warp's m-tile and its half of the dims
@@ -169,11 +178,30 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
     float o[kOTiles][4];   // n-tile n: dims 8 n .. + 7 of the warp's half, rows rA (0, 1) and rB (2, 3)
 #pragma unroll
     for (int n = 0; n < kOTiles; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
-    load<HD>(sm.k, src.k, src.sk, src, kvh, HKV, lo, min(kBc, hi - lo), p0);
+    // a tile's K or V from base: FP16 into its stage; q8_0 into the raw stage, which land() turns into the stage
+    __half2 d[Q8 ? fa_q8::pieces<HD, kBc, kThreads>() : 1];   // (q8_0: the raw pieces' scales)
+    constexpr size_t RB = fa_q8::row_bytes<HD>();
+    const auto fetch = [&](__half* dst, bool is_v, int base) {
+        const int n = min(kBc, hi - base);
+        if constexpr (Q8) {
+            const auto* cells = reinterpret_cast<const uint8_t*>(is_v ? src.v : src.k);
+            fa_q8::load<HD, kBc, kThreads>(raw, cells + ((size_t) kvh * src.cap + base) * RB, n, d);
+        } else {
+            load<HD>(dst, is_v ? src.v : src.k, is_v ? src.sv : src.sk, src, kvh, HKV, base, n, p0);
+        }
+    };
+    const auto land = [&](__half* dst) {
+        if constexpr (Q8) fa_q8::store<HD, kBc, kThreads>(dst, raw, d);
+    };
+    fetch(sm.k, false, lo);
     cp_commit();
-    load<HD>(sm.v, src.v, src.sv, src, kvh, HKV, lo, min(kBc, hi - lo), p0);
+    if constexpr (Q8) {   // (one raw stage: K's turned into its stage before V's come)
+        cp_wait<0>();
+        land(sm.k);
+    }
+    fetch(sm.v, true, lo);
     cp_commit();
-    cp_wait<1>();
+    if constexpr (!Q8) cp_wait<1>();
     __syncthreads();
     for (int it = 0; it < n_tiles; ++it) {
         const int base = lo + it * kBc;
@@ -191,25 +219,26 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
                 mma16816(s[2 * np + 1], qa[k], b[2], b[3]);
             }
         if constexpr (NH > 1) {   // this half's scores for the other's warp
-            float* mine = sm.s + hf * R * kSRow;
+            float* mine = sm.s + hf * R * SR;
 #pragma unroll
             for (int n = 0; n < 4; ++n) {
                 const int c = 8 * n + 2 * tig;
-                *reinterpret_cast<float2*>(mine + rA * kSRow + c) = make_float2(s[n][0], s[n][1]);
-                *reinterpret_cast<float2*>(mine + rB * kSRow + c) = make_float2(s[n][2], s[n][3]);
+                *reinterpret_cast<float2*>(mine + rA * SR + c) = make_float2(s[n][0], s[n][1]);
+                *reinterpret_cast<float2*>(mine + rB * SR + c) = make_float2(s[n][2], s[n][3]);
             }
         }
-        cp_wait<0>();      // this tile's V (loaded while the scores were taken)
+        cp_wait<0>();   // this tile's V (loaded while the scores were taken)
+        land(sm.v);
         __syncthreads();   // K read, V in place (and the halves' scores written): the next tile's K into its stage
-        if (it + 1 < n_tiles) load<HD>(sm.k, src.k, src.sk, src, kvh, HKV, base + kBc, min(kBc, hi - base - kBc), p0);
+        if (it + 1 < n_tiles) fetch(sm.k, false, base + kBc);
         cp_commit();
         if constexpr (NH > 1) {   // the other half's scores added (the same sum on both warps)
-            const float* other = sm.s + (1 - hf) * R * kSRow;
+            const float* other = sm.s + (1 - hf) * R * SR;
 #pragma unroll
             for (int n = 0; n < 4; ++n) {
                 const int c = 8 * n + 2 * tig;
-                const float2 a = *reinterpret_cast<const float2*>(other + rA * kSRow + c);
-                const float2 b = *reinterpret_cast<const float2*>(other + rB * kSRow + c);
+                const float2 a = *reinterpret_cast<const float2*>(other + rA * SR + c);
+                const float2 b = *reinterpret_cast<const float2*>(other + rB * SR + c);
                 s[n][0] += a.x;
                 s[n][1] += a.y;
                 s[n][2] += b.x;
@@ -229,9 +258,10 @@ __global__ void __launch_bounds__(kThreads, 1) k_fa(const float* __restrict__ q,
                 mma16816(o[2 * n2], pa[kk], b[0], b[1]);
                 mma16816(o[2 * n2 + 1], pa[kk], b[2], b[3]);
             }
-        cp_wait<0>();      // the next tile's K
+        cp_wait<0>();   // the next tile's K
+        if (it + 1 < n_tiles) land(sm.k);
         __syncthreads();   // V read, the next K in place: the next tile's V into its stage
-        if (it + 1 < n_tiles) load<HD>(sm.v, src.v, src.sv, src, kvh, HKV, base + kBc, min(kBc, hi - base - kBc), p0);
+        if (it + 1 < n_tiles) fetch(sm.v, true, base + kBc);
         cp_commit();
     }
     // the output divided by the rows' sums
@@ -258,21 +288,27 @@ template <int HD, int MT> struct DecSmem {
     __half v[kDecBc * HD];
     float s[dec_parts<HD>() * MT * 16 * kDecBc];   // each part's scores [part][row][cell]
 };
+/// The decode attention's dynamic shared memory: q8_0's raw stage (a K or V tile's values) after DecSmem
+template <int HD, int MT, bool Q8> constexpr size_t dec_smem_bytes() {
+    return sizeof(DecSmem<HD, MT>) + (Q8 ? kDecBc * HD : 0);
+}
 
 /// Decode attention on the tensor cores (flash-decoding): T <= kMaxT rows at positions *pos0 + t, each seeing the cells
 /// [lo_r, p_r] (a full layer: from 0; a window layer: its last `window` positions).  A block takes one chunk of
 /// `chunk` cells of one KV head for MT m-tiles of the T G query rows (row r: token r / G, query head r % G; grid z:
 /// the next MT m-tiles), the layout of k_fa: a warp a part of the dims (kDecDW) of its m-tile, the parts' scores summed
 /// through shared memory, K and V in tiles of kDecBc cells.  Writes each row's partial accumulator, maximum and sum for
-/// the chunk as k_attn_dec does (k_attn_merge combines them); a chunk past a row's cells writes nothing for it.  grid
-/// (n_chunk, HKV, ceil(T G / (16 MT))), block dec_threads<HD, MT>(), dynamic shared sizeof(DecSmem<HD, MT>).
-template <int HD, int MT>
+/// the chunk as k_attn_dec does (k_attn_merge combines them); a chunk past a row's cells writes nothing for it.  Q8:
+/// c's cells in q8_0 rows (a full layer's).  grid (n_chunk, HKV, ceil(T G / (16 MT))), block dec_threads<HD, MT>(),
+/// dynamic shared dec_smem_bytes<HD, MT, Q8>().
+template <int HD, int MT, bool Q8>
 __global__ void __launch_bounds__(dec_threads<HD, MT>())
 k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, int T, int H, int window, int chunk,
          int n_chunk, float* __restrict__ pacc, float* __restrict__ pm, float* __restrict__ pl) {
-    constexpr int NP = dec_parts<HD>(), KS = kDecDW / 16, OT = kDecDW / 8, R = 16 * MT;
+    constexpr int NP = dec_parts<HD>(), KS = kDecDW / 16, OT = kDecDW / 8, R = 16 * MT, TH = dec_threads<HD, MT>();
     extern __shared__ __align__(16) unsigned char dec_raw[];
     DecSmem<HD, MT>& sm = *reinterpret_cast<DecSmem<HD, MT>*>(dec_raw);
+    uint8_t* const raw = dec_raw + sizeof(DecSmem<HD, MT>);   // (Q8)
     const int w = (int) threadIdx.x >> 5, lane = (int) threadIdx.x & 31, tig = lane & 3;
     const int li = lane >> 3, lr = lane & 7;
     const int mt = w % MT, part = w / MT;
@@ -290,9 +326,21 @@ k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, i
     // every row of the block sees the cells [open_lo, open_hi): a tile within them needs no mask
     const int open_hi = p_first + t_first + 1, open_lo = window > 0 ? p_first + t_last - window + 1 : 0;
     const SeenCells seenA{okA, posA, posA, window}, seenB{okB, posB, posB, window};
-    auto load = [&](__half* dst, const __half* cells, int base) {   // a tile's cells from base, zeros past `end`
+    // a tile's cells from base, zeros past `end`: FP16 into its stage; q8_0 into the raw stage, which land() turns
+    // into the stage
+    __half2 d[Q8 ? fa_q8::pieces<HD, kDecBc, TH>() : 1];   // (q8_0: the raw pieces' scales)
+    constexpr size_t RB = fa_q8::row_bytes<HD>();
+    auto load = [&](__half* dst, const __half* cells, int base) {
         const int n = min(kDecBc, end - base);
-        load_each<HD, kDecBc, dec_threads<HD, MT>()>(dst, cells, nullptr, c, kvh, HKV, base, n, 0);
+        if constexpr (Q8) {
+            const auto* rows = reinterpret_cast<const uint8_t*>(cells) + ((size_t) kvh * c.cap + base) * RB;
+            fa_q8::load<HD, kDecBc, TH>(raw, rows, n, d);
+        } else {
+            load_each<HD, kDecBc, TH>(dst, cells, nullptr, c, kvh, HKV, base, n, 0);
+        }
+    };
+    const auto land = [&](__half* dst) {
+        if constexpr (Q8) fa_q8::store<HD, kDecBc, TH>(dst, raw, d);
     };
     const size_t qA = okA ? ((size_t) tA * H + kvh * G + rA % G) * HD + part * kDecDW : 0;
     const size_t qB = okB ? ((size_t) tB * H + kvh * G + rB % G) * HD + part * kDecDW : 0;
@@ -304,9 +352,13 @@ k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, i
     for (int n = 0; n < OT; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
     load(sm.k, c.k, c0);
     cp_commit();
+    if constexpr (Q8) {   // (one raw stage: K's turned into its stage before V's come)
+        cp_wait<0>();
+        land(sm.k);
+    }
     load(sm.v, c.v, c0);
     cp_commit();
-    cp_wait<1>();
+    if constexpr (!Q8) cp_wait<1>();
     __syncthreads();
     for (int base = c0; base < end; base += kDecBc) {
         float s[2][4] = {};   // n-tile n: cells base + 8 n .. + 7
@@ -324,7 +376,8 @@ k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, i
             *reinterpret_cast<float2*>(mine + (lane >> 2) * kDecBc + cell) = make_float2(s[n][0], s[n][1]);
             *reinterpret_cast<float2*>(mine + ((lane >> 2) + 8) * kDecBc + cell) = make_float2(s[n][2], s[n][3]);
         }
-        cp_wait<0>();      // this tile's V
+        cp_wait<0>();   // this tile's V
+        land(sm.v);
         __syncthreads();   // K read, V in place, the parts' scores written: the next tile's K into its stage
         if (base + kDecBc < end) load(sm.k, c.k, base + kDecBc);
         cp_commit();
@@ -353,7 +406,8 @@ k_fa_dec(const float* __restrict__ q, Src c, const int32_t* __restrict__ pos0, i
             mma16816(o[2 * n2], pa[0], b[0], b[1]);
             mma16816(o[2 * n2 + 1], pa[0], b[2], b[3]);
         }
-        cp_wait<0>();      // the next tile's K
+        cp_wait<0>();   // the next tile's K
+        if (base + kDecBc < end) land(sm.k);
         __syncthreads();   // V and the scores read, the next K in place: the next tile's V into its stage
         if (base + kDecBc < end) load(sm.v, c.v, base + kDecBc);
         cp_commit();

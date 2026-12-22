@@ -1,9 +1,9 @@
 // src/gemma4/gemma4_kernels.cuh - the Gemma 4 path's own kernels beside the shared ones: the embedding's scale, the
 // per-layer inputs (E2B, E4B), the norms (each fused with the residual add before it and the norm after it), the
-// attention's preparation (q, k and v normed, RoPE, the cells' store), the 256-wide heads' decode attention
-// (flash-decoding over chunks, a window layer's over its ring; the 512-wide heads': gemma4_fa.cuh) and its merge,
-// GEGLU, the router's top-k, the experts' combine, the head's soft cap (the prompt attention: gemma4_fa.cuh).  A part
-// of gemma4_engine.cu: included there alone, inside an anonymous namespace, after the headers it reads.
+// attention's preparation (q, k and v normed, RoPE, the cells' store, FP16 or q8_0), the 256-wide heads' decode
+// attention (flash-decoding over chunks, a window layer's over its ring; the 512-wide heads': gemma4_fa.cuh) and its
+// merge, GEGLU, the router's top-k, the experts' combine, the head's soft cap (the prompt attention: gemma4_fa.cuh).  A
+// part of gemma4_engine.cu: included there alone, inside an anonymous namespace, after the headers it reads.
 //
 // The arithmetic is ggml's where llama.cpp has the op (src/models/gemma4.cpp): an RMS norm is x * rsqrt(mean(x^2) +
 // eps) then times its weight; RoPE is NEOX's with ggml-cuda's theta (pos * theta_scale^i / freq_factor); GELU is the
@@ -15,6 +15,8 @@ namespace g4k {
 using lamina::kernels::gelu_tanh;
 using lamina::kernels::warp_max;
 using lamina::kernels::warp_sum;
+namespace fa_q8 = lamina::kernels::fa_q8;
+namespace q8_rows = lamina::kernels::q8_rows;
 
 constexpr int kThreads = 256;       // an element-wise kernel's block
 constexpr int kRowThreads = 1024;   // a row kernel's block (a row a block: a window's few rows read at once)
@@ -139,17 +141,23 @@ __global__ void k_ple_gate(float* g, const float* in, int l, int L, int P, int64
 struct Cells {
     __half* k = nullptr;
     __half* v = nullptr;
-    int cap = 0;    // cells a KV head (the context, or the ring)
-    int ring = 0;   // > 0: a window layer's ring of that many cells
+    int cap = 0;       // cells a KV head (the context, or the ring)
+    int ring = 0;      // > 0: a window layer's ring of that many cells
+    bool q8 = false;   // q8_0 rows (lamina/kernels/fa_q8.cuh: a full layer's with --kv q8_0), else FP16
     __device__ __forceinline__ size_t at(int kvh, int pos, int hd) const {
         return ((size_t) kvh * cap + g4fa::cell_slot(pos, ring)) * hd;
+    }
+    /// a q8_0 cell's row (no ring)
+    __device__ __forceinline__ uint8_t* q8_row(__half* cells, int kvh, int pos, int hd) const {
+        return reinterpret_cast<uint8_t*>(cells) + ((size_t) kvh * cap + pos) * (size_t) q8_rows::row_bytes(hd);
     }
 };
 
 /// q, k and v of T rows at positions *pos0 + t: each head RMS-normed (q and k with their weights, v without), q and k
 /// rotated (NEOX over n_rot dims; ff: the frequencies' divisors, or null), q to q_out [T][H][hd], k and v to their
-/// cells in FP16, or to sk / sv [T][HKV][hd] where given (a window layer's prompt chunk: gemma4_fa.cuh).  v_in null: v
-/// is k's projection.  grid (H + 2 HKV, T), block hd (256 or 512).
+/// cells in FP16 or q8_0 (c.q8: a warp a block of 32 values), or to sk / sv [T][HKV][hd] in FP16 where given (a window
+/// layer's prompt chunk: gemma4_fa.cuh).  v_in null: v is k's projection.  grid (H + 2 HKV, T), block hd (256 or
+/// 512).
 __global__ void k_qkv(const float* q_in, const float* k_in, const float* v_in, const float* qw, const float* kw,
                       float* q_out, Cells c, __half* sk, __half* sv, int H, int HKV, int hd, int n_rot,
                       float theta_scale, const float* ff, const int32_t* pos0, float eps) {
@@ -165,8 +173,10 @@ __global__ void k_qkv(const float* q_in, const float* k_in, const float* v_in, c
     const float r = rsqrtf(block_sum(v0 * v0) / (float) hd + eps);
     float v = v0 * r;
     const size_t at = sk != nullptr ? ((size_t) t * HKV + hh) * hd : c.at(hh, pos, hd);
+    const bool q8 = c.q8 && sk == nullptr;
     if (kind == 2) {
-        (sv != nullptr ? sv : c.v)[at + i] = __float2half(v);
+        if (q8) fa_q8::put(c.q8_row(c.v, hh, pos, hd), hd, i, v);
+        else (sv != nullptr ? sv : c.v)[at + i] = __float2half(v);
         return;
     }
     v *= kind == 0 ? qw[i] : kw[i];
@@ -181,6 +191,7 @@ __global__ void k_qkv(const float* q_in, const float* k_in, const float* v_in, c
         v = i < half ? buf[i] * cs - buf[i + half] * sn : buf[i - half] * sn + buf[i] * cs;
     }
     if (kind == 0) q_out[((size_t) t * H + hh) * hd + i] = v;
+    else if (q8) fa_q8::put(c.q8_row(c.k, hh, pos, hd), hd, i, v);
     else (sk != nullptr ? sk : c.k)[at + i] = __float2half(v);
 }
 

@@ -10,9 +10,6 @@
 #include "common.cuh"
 #include "mmq.cuh"
 #include "quantize.cuh"
-#if defined(LAMINA_MMQ_TAB)
-#include "moe_mmq_tab.hpp"   // declarations: the kernels are in the per-type mmq-tab-*.cu TUs
-#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -151,10 +148,12 @@ __global__ void tile_spec_kernel(const int32_t* __restrict__ bounds, int n, int 
 unsigned blocks(int64_t n) { return (unsigned) ((n + 255) / 256); }
 
 // llama.cpp's quantize_mmq_q8_1 (quantize.cu, MIT) from its values on: a thread's four `xi` at i0 of row blockIdx.x
-// (rotated first in blocks of 128 of the row's `ne` values) into the MMQ q8_1 blocks at vy, of ne1 rows
+// (rotated first in blocks of 128 of the row's `ne` values) into the MMQ q8_1 blocks at vy, a row's next block
+// block_step blocks on and the next row's row_step (MMQ's order: the rows' count and 1)
 template <mmq_q8_1_ds_layout ds_layout, bool rotated>
 __device__ __forceinline__ void store_mmq_q8_1(float4 xi, const int64_t i0, const int64_t ne, void* __restrict__ vy,
-                                               const int ne1, const float* __restrict__ signs, const float scale) {
+                                               const int block_step, const int row_step,
+                                               const float* __restrict__ signs, const float scale) {
     constexpr int vals_per_scale = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 64 : 32;
     constexpr int vals_per_sum = ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6 ? 16 : 32;
     block_q8_1_mmq* y = (block_q8_1_mmq*) vy;
@@ -182,7 +181,7 @@ __device__ __forceinline__ void store_mmq_q8_1(float4 xi, const int64_t i0, cons
             sum_q += __shfl_xor_sync(0xFFFFFFFF, sum_q, offset, WARP_SIZE);
         sum = d * float(sum_q);
     }
-    const int64_t ib = k_block * ne1 + blockIdx.x;
+    const int64_t ib = k_block * block_step + (int64_t) blockIdx.x * row_step;
     ((char4*) y[ib].qs)[iqs / 4] = q;
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
         if (iqs % 16 == 0 && iqs < 96) {
@@ -200,7 +199,8 @@ __device__ __forceinline__ void store_mmq_q8_1(float4 xi, const int64_t i0, cons
 template <mmq_q8_1_ds_layout ds_layout, bool rotated>
 __global__ void quantize_mmq_q8_1_f16(const half* __restrict__ x, const int32_t* __restrict__ ids,
                                       void* __restrict__ vy, const int64_t ne00, const int64_t s01, const int64_t ne0,
-                                      const int ne1, const float* __restrict__ signs, const float scale) {
+                                      const int block_step, const int row_step, const float* __restrict__ signs,
+                                      const float scale) {
     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
     if (i0 >= ne0) return;
     float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -209,7 +209,19 @@ __global__ void quantize_mmq_q8_1_f16(const half* __restrict__ x, const int32_t*
         const float2 a = __half22float2(h[0]), b = __half22float2(h[1]);
         xi = make_float4(a.x, a.y, b.x, b.y);
     }
-    store_mmq_q8_1<ds_layout, rotated>(xi, i0, ne00, vy, ne1, signs, scale);
+    store_mmq_q8_1<ds_layout, rotated>(xi, i0, ne00, vy, block_step, row_step, signs, scale);
+}
+
+// Row ids[blockIdx.x] of rows whose blocks lie together, `words` uint4 each, into MMQ's order over ne1 rows
+constexpr int kBlockWords = sizeof(block_q8_1_mmq) / sizeof(uint4);
+static_assert(kBlockWords * sizeof(uint4) == sizeof(block_q8_1_mmq));
+__global__ void gather_q8_rows_kernel(const uint4* __restrict__ rows, const int32_t* __restrict__ ids,
+                                      uint4* __restrict__ y, const int words, const int ne1) {
+    const int64_t src = (int64_t) ids[blockIdx.x] * words;
+    for (int i = (int) threadIdx.x; i < words; i += (int) blockDim.x) {
+        const int k_block = i / kBlockWords, at = i % kBlockWords;
+        y[((int64_t) k_block * ne1 + blockIdx.x) * kBlockWords + at] = rows[src + i];
+    }
 }
 
 // SwiGLU's h (swiglu_kernel's arithmetic) as the values of quantize_mmq_q8_1: H's q8_1 rows without its FP32 rows
@@ -248,7 +260,7 @@ __global__ void swiglu_quantize_mmq_q8_1(const float* __restrict__ gu, void* __r
         for (int k = 0; k < 4; ++k) h[k] = lamina::kernels::silu_fast(g[k]) * u[k];
         xi = make_float4(h[0], h[1], h[2], h[3]);
     }
-    store_mmq_q8_1<ds_layout, rotated>(xi, i0, n_ff, vy, ne1, signs, scale);
+    store_mmq_q8_1<ds_layout, rotated>(xi, i0, n_ff, vy, ne1, 1, signs, scale);
 }
 
 }   // namespace
@@ -278,7 +290,7 @@ bool supported(int t) {
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:   // Inkling 2 Mini's experts
-#if defined(LAMINA_MMQ_TQP)
+#if defined(LAMINA_MMQ_OVERLAY)
         case GGML_TYPE_TQP5:
         case GGML_TYPE_TQP6:
         case GGML_TYPE_TQP7:   // Gyro-L (cmake/lamina_ggml_tq_overlay.cmake)
@@ -353,7 +365,7 @@ void run_type(ggml_backend_cuda_context& ctx, ggml_type t, const mmq_args& a, gg
         case GGML_TYPE_Q5_1: run_case<GGML_TYPE_Q5_1>(ctx, a, prec, s); break;
         case GGML_TYPE_MXFP4: run_case<GGML_TYPE_MXFP4>(ctx, a, prec, s); break;
         case GGML_TYPE_NVFP4: run_case<GGML_TYPE_NVFP4>(ctx, a, prec, s); break;
-#if defined(LAMINA_MMQ_TQP)
+#if defined(LAMINA_MMQ_OVERLAY)
         case GGML_TYPE_TQP5: run_case<GGML_TYPE_TQP5>(ctx, a, prec, s); break;
         case GGML_TYPE_TQP6: run_case<GGML_TYPE_TQP6>(ctx, a, prec, s); break;
         case GGML_TYPE_TQP7: run_case<GGML_TYPE_TQP7>(ctx, a, prec, s); break;
@@ -432,8 +444,10 @@ void quantize(const float* x, const int32_t* ids, void* xq, int t, int64_t cols,
     ck(cudaGetLastError(), "quantize");
 }
 
-void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows,
-                  void* stream, const float* signs) {
+namespace {
+// quantize_f16 with a row's blocks block_step apart and the rows row_step
+void quantize_f16_steps(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows,
+                        int block_step, int row_step, void* stream, const float* signs) {
     if (rows <= 0) return;
     if (native_fp4(t)) {
         lamina::kernels::refuse("prefill mmq: quantize_f16 writes q8_1, which type %d does not read on this card", t);
@@ -445,9 +459,10 @@ void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_
     const half* h = (const half*) x;
     const float scale = 1.0f / sqrtf((float) lamina::kernels::cpu::kHadamardBlock);
 #define LAMINA_QF16(L)                                                                                                 \
-    (signs != nullptr                                                                                                  \
-         ? quantize_mmq_q8_1_f16<L, true><<<grid, B, 0, s>>>(h, ids, xq, cols, ld, ne0, (int) rows, signs, scale)      \
-         : quantize_mmq_q8_1_f16<L, false><<<grid, B, 0, s>>>(h, ids, xq, cols, ld, ne0, (int) rows, nullptr, 1.0f))
+    (signs != nullptr ? quantize_mmq_q8_1_f16<L, true>                                                                 \
+         <<<grid, B, 0, s>>>(h, ids, xq, cols, ld, ne0, block_step, row_step, signs, scale)                            \
+                      : quantize_mmq_q8_1_f16<L, false>                                                                \
+         <<<grid, B, 0, s>>>(h, ids, xq, cols, ld, ne0, block_step, row_step, nullptr, 1.0f))
     switch (mmq_get_q8_1_ds_layout((ggml_type) t)) {
         case MMQ_Q8_1_DS_LAYOUT_D4: LAMINA_QF16(MMQ_Q8_1_DS_LAYOUT_D4); break;
         case MMQ_Q8_1_DS_LAYOUT_DS4: LAMINA_QF16(MMQ_Q8_1_DS_LAYOUT_DS4); break;
@@ -457,6 +472,28 @@ void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_
 #undef LAMINA_QF16
     ck(cudaGetLastError(), "quantize_f16");
 }
+}   // namespace
+
+void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int t, int64_t cols, int64_t ld, int64_t rows,
+                  void* stream, const float* signs) {
+    quantize_f16_steps(x, ids, xq, t, cols, ld, rows, (int) rows, 1, stream, signs);
+}
+
+size_t q8_row_bytes(int64_t cols) { return (size_t) pad512(cols) / QK8_1_MMQ * sizeof(block_q8_1_mmq); }
+
+void quantize_rows_f16(const uint16_t* x, void* out, int t, int64_t cols, int64_t ld, int64_t rows, void* stream,
+                       const float* signs) {
+    quantize_f16_steps(x, nullptr, out, t, cols, ld, rows, 1, (int) (pad512(cols) / QK8_1_MMQ), stream, signs);
+}
+
+void gather_q8_rows(const void* q8_rows, const int32_t* ids, void* xq, int64_t cols, int64_t rows, void* stream) {
+    if (rows <= 0) return;
+    const int words = (int) (q8_row_bytes(cols) / sizeof(uint4));
+    constexpr int kThreads = 192;   // (a row of 2,560 values: 180 words)
+    gather_q8_rows_kernel<<<(unsigned) rows, kThreads, 0, (cudaStream_t) stream>>>((const uint4*) q8_rows, ids,
+                                                                                   (uint4*) xq, words, (int) rows);
+    ck(cudaGetLastError(), "gather_q8_rows");
+}
 
 Context::Context() {
     int dev = 0;
@@ -465,32 +502,26 @@ Context::Context() {
 }
 Context::~Context() { delete (ggml_backend_cuda_context*) ctx_; }
 
-#if defined(LAMINA_MMQ_TAB)
+#if defined(LAMINA_MMQ_OVERLAY)
 namespace {
-// the pointer-table MMQ for the types CMakeLists builds it for; false: none (nothing launched; ctx null: only asked)
-bool run_tab(ggml_backend_cuda_context* ctx, ggml_type t, const mmq_args& a, const mmq_x_tab& tab, cudaStream_t s) {
+// the types whose experts are read in place (mmq_args.x_tab): the gate/up and down types of the configs' files
+bool tab_type(int t) {
     switch (t) {
-        // clang-format off
-#define LAMINA_TAB_CASE(T) case T: return ctx == nullptr || mul_mat_q_tab_case<T>(*ctx, a, tab, s)
-        // clang-format on
-        LAMINA_TAB_CASE(GGML_TYPE_IQ2_S);
-        LAMINA_TAB_CASE(GGML_TYPE_IQ3_XXS);
-        LAMINA_TAB_CASE(GGML_TYPE_IQ3_S);
-        LAMINA_TAB_CASE(GGML_TYPE_IQ4_XS);
-        LAMINA_TAB_CASE(GGML_TYPE_Q4_K);
-        LAMINA_TAB_CASE(GGML_TYPE_Q5_K);
-        LAMINA_TAB_CASE(GGML_TYPE_Q2_0);
-        LAMINA_TAB_CASE(GGML_TYPE_IQ4_NL);
-        LAMINA_TAB_CASE(GGML_TYPE_Q4_0);
-        LAMINA_TAB_CASE(GGML_TYPE_Q5_0);
-        LAMINA_TAB_CASE(GGML_TYPE_Q5_1);
-        LAMINA_TAB_CASE(GGML_TYPE_Q8_0);
-#if defined(LAMINA_MMQ_TQP)
-        LAMINA_TAB_CASE(GGML_TYPE_TQP5);
-        LAMINA_TAB_CASE(GGML_TYPE_TQP6);
-        LAMINA_TAB_CASE(GGML_TYPE_TQP7);
-#endif
-#undef LAMINA_TAB_CASE
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_TQP5:
+        case GGML_TYPE_TQP6:
+        case GGML_TYPE_TQP7: return true;
         default: return false;
     }
 }
@@ -498,9 +529,8 @@ bool run_tab(ggml_backend_cuda_context* ctx, ggml_type t, const mmq_args& a, con
 #endif
 
 bool tab_takes(int t, int64_t w_rows, int64_t w_cols) {
-#if defined(LAMINA_MMQ_TAB)
-    return w_rows % 128 == 0 && w_cols % type_blck(t) == 0 &&
-           run_tab(nullptr, (ggml_type) t, mmq_args{}, mmq_x_tab{}, nullptr);
+#if defined(LAMINA_MMQ_OVERLAY)
+    return w_rows % 128 == 0 && w_cols % type_blck(t) == 0 && tab_type(t);
 #else
     (void) t;
     (void) w_rows;
@@ -510,7 +540,7 @@ bool tab_takes(int t, int64_t w_rows, int64_t w_cols) {
 }
 
 size_t tab_overread(int t, int64_t w_cols) {
-    // the k loop's step (K_vram) for every tile width the launch may pick (fallback = false, the tab kernels' only),
+    // the k loop's step (K_vram) for every tile width the launch may pick (fallback = false: tab_takes' rows),
     // at the activations' precision a launch takes on this card (the FP4 tensor cores step 512 values, q8_1 256)
     const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int64_t qk = type_blck(t), bpr = w_cols / qk;
@@ -582,36 +612,38 @@ void Context::run(const Product& p, void* stream) {
     ck(cudaGetLastError(), "tile specs");
     const int64_t qk = type_blck(t), bpr = p.w_cols / qk;
     // experts are the x channels and the tiles' own (one y channel: the rows of every expert, as llama.cpp's MoE)
-    const mmq_args a = {(const char*) p.w,
-                        t,
-                        (const int*) p.xq,
-                        p.ids,
-                        tiles.get(),
-                        p.dst,
-                        t == GGML_TYPE_NVFP4 && prec == GGML_PREC_Q4 ? p.scale : nullptr,
-                        p.w_cols,
-                        p.w_rows,
-                        p.total_rows,
-                        bpr,
-                        p.total_rows,
-                        p.ld_dst,
-                        p.n,
-                        1,
-                        p.tab ? 0 : (int64_t) (p.expert_bytes / type_bytes(t)),
-                        0,
-                        0,
-                        1,
-                        1,
-                        0,
-                        0,
-                        0,
-                        ntj,
-                        J};
+    mmq_args a = {(const char*) p.w,
+                  t,
+                  (const int*) p.xq,
+                  p.ids,
+                  tiles.get(),
+                  p.dst,
+                  t == GGML_TYPE_NVFP4 && prec == GGML_PREC_Q4 ? p.scale : nullptr,
+                  p.w_cols,
+                  p.w_rows,
+                  p.total_rows,
+                  bpr,
+                  p.total_rows,
+                  p.ld_dst,
+                  p.n,
+                  1,
+                  p.tab ? 0 : (int64_t) (p.expert_bytes / type_bytes(t)),
+                  0,
+                  0,
+                  1,
+                  1,
+                  0,
+                  0,
+                  0,
+                  ntj,
+                  J};
     if (p.tab) {
-#if defined(LAMINA_MMQ_TAB)
-        mmq_x_tab tab{};
-        for (int z = 0; z < p.n && z < kGatherGroupMax; ++z) tab.p[z] = (const char*) p.tab[z];
-        if (p.n <= kGatherGroupMax && tab_takes(p.type, p.w_rows, p.w_cols) && run_tab(&ctx, t, a, tab, s)) {
+#if defined(LAMINA_MMQ_OVERLAY)
+        if (p.n <= kGatherGroupMax && tab_takes(p.type, p.w_rows, p.w_cols)) {
+            const char* base[kGatherGroupMax] = {};
+            for (int z = 0; z < p.n; ++z) base[z] = (const char*) p.tab[z];
+            a.x_tab = base;   // each expert's matrix where it lies, the channel stride 0
+            run_type(ctx, t, a, prec, s);
             ck(cudaGetLastError(), "mul_mat_q (pointer table)");
             return;
         }

@@ -1,8 +1,11 @@
 // mmq_quant_parity - the prompt experts' q8_1 inputs, each in one kernel, byte for byte the pair it replaces:
 //   mmq::quantize_f16 with row ids (the routed rows from the FP16 input) against gather_rows16_f32 + mmq::quantize,
 //   mmq::swiglu_quantize (H) against mmq::swiglu + mmq::quantize (gate/up rows split and interleaved),
-//   and both with a Hadamard rotation in them (`signs`; H's from either gate/up layout) against hadamard_rows between
-//   the pair,
+//   mmq::quantize_rows_f16 (each token's row once) + mmq::gather_q8_rows (the routed rows) against quantize_f16 by row
+//   id, the tokens' rows also between two GPUs where the process sees them (a prompt's input rounded on one GPU for
+//   the experts of another),
+//   and the first two with a Hadamard rotation in them (`signs`; H's from either gate/up layout) against hadamard_rows
+//   between the pair,
 // for every q8_1 layout MMQ reads (D4: Q8_0 IQ4_NL Q2_0 IQ3_S, DS4: Q5_1 Q4_K, D2S6: Q2_K), on rows routed as the
 // prompt path routes them (10 of 512 experts a token, grouped by expert), with an all-zero token and row counts that
 // are multiples of nothing.  --bench: both forms at a batch of 8192 rows (the engine's), ms and the rows' bytes moved.
@@ -91,6 +94,25 @@ void report(bool ok, const std::string& what) {
     if (!ok) ++g_fail;
 }
 
+// quantize_f16's rows `qf` against each token's row quantized once and gathered: the bytes that differ
+size_t once_diff(const Dev& x, const Dev& src, const Dev& qf, int type, int64_t T, int64_t rows, const float* signs,
+                 cudaStream_t s) {
+    const size_t qb = mmq::q8_bytes(rows, N);
+    Dev once((size_t) T * mmq::q8_row_bytes(N)), qo(qb);
+    ck(cudaMemset(qo.p, 0xA5, qb), "fill");
+    mmq::quantize_rows_f16((const uint16_t*) x.p, once.p, type, N, N, T, s, signs);
+    mmq::gather_q8_rows(once.p, (const int32_t*) src.p, qo.p, N, rows, s);
+    ck(cudaStreamSynchronize(s), "sync");
+    return diff_bytes(qf, qo, qb);
+}
+
+// a rotation's signs, +1 or -1 a value
+std::vector<float> random_signs(int64_t n, std::mt19937& rng) {
+    std::vector<float> v((size_t) n);
+    for (auto& x : v) x = (rng() & 1) ? 1.0f : -1.0f;
+    return v;
+}
+
 // the MoE input: T tokens' FP16 rows (token 1 all zero, a few large values), the routed rows by id
 void input_case(int64_t T, std::mt19937& rng, cudaStream_t s) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -115,10 +137,51 @@ void input_case(int64_t T, std::mt19937& rng, cudaStream_t s) {
         mmq::quantize(f32.as<float>(), nullptr, qa.p, (int) l.type, N, N, rows, s);
         mmq::quantize_f16(xd.as<uint16_t>(), sd.as<int32_t>(), qf.p, (int) l.type, N, N, rows, s);
         ck(cudaStreamSynchronize(s), "sync");
-        const size_t d = diff_bytes(qa, qf, qb);
+        size_t d = diff_bytes(qa, qf, qb);
         report(d == 0, std::string("input ") + l.name + ", " + std::to_string(T) + " tokens (" + std::to_string(rows) +
                            " rows): " + std::to_string(d) + " of " + std::to_string(qb) + " bytes differ");
+        d = once_diff(xd, sd, qf, (int) l.type, T, rows, nullptr, s);
+        report(d == 0, std::string("input ") + l.name + ", each token once and gathered: " + std::to_string(d) +
+                           " bytes differ");
     }
+}
+
+// quantize_rows_f16 of T tokens on every GPU the process sees against the first one's, the weights rotated or not
+void devices_case(int64_t T, bool rotated, std::mt19937& rng) {
+    int n = 0;
+    ck(cudaGetDeviceCount(&n), "devices");
+    if (n < 2) return;
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::uniform_real_distribution<float> mag(0.01f, 30.0f);
+    std::vector<__half> x((size_t) (T * N));
+    for (int64_t t = 0; t < T; ++t) {
+        const float m = t == 1 ? 0.0f : mag(rng);
+        for (int64_t k = 0; k < N; ++k) x[(size_t) (t * N + k)] = __float2half_rn(nd(rng) * m);
+    }
+    const std::vector<float> signs = random_signs(N, rng);
+    const size_t qb = (size_t) T * mmq::q8_row_bytes(N);
+    for (const Layout& l : kTypes) {
+        std::vector<uint8_t> first, q(qb);
+        for (int i = 0; i < n; ++i) {
+            ck(cudaSetDevice(i), "device");
+            Dev xd(x.size() * 2), sd(N * 4), qd(qb);
+            ck(cudaMemcpy(xd.p, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "x");
+            ck(cudaMemcpy(sd.p, signs.data(), N * 4, cudaMemcpyHostToDevice), "signs");
+            mmq::quantize_rows_f16(xd.as<uint16_t>(), qd.p, (int) l.type, N, N, T, nullptr,
+                                   rotated ? sd.as<float>() : nullptr);
+            ck(cudaMemcpy(q.data(), qd.p, qb, cudaMemcpyDeviceToHost), "download");
+            if (i == 0) {
+                first = q;
+                continue;
+            }
+            size_t d = 0;
+            for (size_t k = 0; k < qb; ++k) d += q[k] != first[k];
+            report(d == 0, std::string("tokens' rows ") + l.name + (rotated ? " rotated" : "") + ", GPU " +
+                               std::to_string(i) + " against GPU 0: " + std::to_string(d) + " of " +
+                               std::to_string(qb) + " bytes differ");
+        }
+    }
+    ck(cudaSetDevice(0), "device");
 }
 
 // H: `rows` gate/up rows (FP32, the MMQ product's output), row 0 all zero, gate values over SwiGLU's whole bend
@@ -152,12 +215,6 @@ void h_case(int64_t rows, bool interleaved, std::mt19937& rng, cudaStream_t s) {
 
 // The folded experts' inputs: a sign vector of the width, rows
 // rotated inside the quantizer against rotated between the two
-std::vector<float> random_signs(int64_t n, std::mt19937& rng) {
-    std::vector<float> v((size_t) n);
-    for (auto& x : v) x = (rng() & 1) ? 1.0f : -1.0f;
-    return v;
-}
-
 void rotated_case(int64_t T, std::mt19937& rng, cudaStream_t s) {
     const auto xsign = random_signs(N, rng), hsign = random_signs(FF, rng);
     Dev sx(N * 4), sh(FF * 4);
@@ -183,6 +240,8 @@ void rotated_case(int64_t T, std::mt19937& rng, cudaStream_t s) {
     size_t d = diff_bytes(qa, qf, qb);
     report(d == 0, "input rotated, " + std::to_string(rows) + " rows: " + std::to_string(d) + " of " +
                        std::to_string(qb) + " bytes differ");
+    d = once_diff(xd, sd, qf, (int) GGML_TYPE_IQ3_S, T, rows, sx.as<float>(), s);
+    report(d == 0, "input rotated, each token once and gathered: " + std::to_string(d) + " bytes differ");
 
     std::normal_distribution<float> gate(0.0f, 4.0f), up(0.0f, 2.0f);
     const size_t qh = mmq::q8_bytes(rows, FF);
@@ -245,6 +304,11 @@ void bench(cudaStream_t s) {
         mmq::quantize(f32.as<float>(), nullptr, q.p, ty, N, N, rows, s);
     });
     const float in1 = time([&] { mmq::quantize_f16(xd.as<uint16_t>(), sd.as<int32_t>(), q.p, ty, N, N, rows, s); });
+    Dev once((size_t) T * mmq::q8_row_bytes(N));
+    const float t1 = time([&] { mmq::quantize_rows_f16(xd.as<uint16_t>(), once.p, ty, N, N, T, s); });
+    const float g1 = time([&] { mmq::gather_q8_rows(once.p, sd.as<int32_t>(), q.p, N, rows, s); });
+    std::printf("bench, %lld tokens' rows once %.3f ms, their %lld routed rows gathered %.3f ms\n", (long long) T, t1,
+                (long long) rows, g1);
     const float h2 = time([&] {
         mmq::swiglu(gu.as<float>(), h.as<float>(), rows, FF, false, s);
         mmq::quantize(h.as<float>(), nullptr, q.p, td, FF, FF, rows, s);
@@ -317,6 +381,7 @@ int main(int argc, char** argv) {
         std::mt19937 rng(1525);
         for (int64_t T : {1, 2, 7, 333, 2099}) input_case(T, rng, s);
         for (int64_t T : {1, 7, 333}) rotated_case(T, rng, s);
+        for (bool rotated : {false, true}) devices_case(2048, rotated, rng);
         for (int64_t rows : {1, 3, 31, 1000, 8190})
             for (bool il : {false, true}) h_case(rows, il, rng, s);
         for (float scale : {0.001f, 1.0f, 40.0f}) plain_case(8192, N, scale, rng, s);

@@ -92,6 +92,7 @@ bool Engine::logits_back(const uint8_t* host, bool ok) {
 }
 
 bool Engine::image_give() {
+    const lamina::core::WarmUp::Pause wp(warm);   // (cudaFree)
     bool any = false;
     for (LotImage& im : lot_img) {
         if (im.here != nullptr) {

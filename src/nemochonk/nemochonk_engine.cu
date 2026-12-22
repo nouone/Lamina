@@ -52,7 +52,7 @@ void Engine::attention(const Layer& L, const AttnCells& c, const int32_t* p0, in
     mm(L.wv, av, T);
     mm(L.ik, ikr, T);
     mm(L.iw, iw, T);
-    const nck::Cells nc{c.k, c.v, c.ik};
+    const nck::Cells nc{c.k, c.v, c.ik, m->kv_q8};
     nck::k_put_cells<<<T, nck::kIdxDim, 0, st>>>(ak, av, ikr, L.ik_norm, L.ik_norm_b, g.eps_ln, nc, p0);
     check("k_put_cells");
     const bool picked = picks_at(at, T);
@@ -137,7 +137,7 @@ void Engine::experts_rows(const Layer& L, int r0, int T) {
     const int64_t cap = std::min<int64_t>(n_ent, g.n_expert);
     const unsigned long long* blobs = grp_ptr;
     if (L.in_ram) {   // (the routed blobs into VRAM first, by the whole card)
-        nck::k_stage_blobs<<<nck::kStageBlocks, nck::kStageThreads, 0, st>>>(
+        K::stage_blobs<<<K::kStageBlobBlocks, K::kStageBlobThreads, 0, st>>>(
             grp_ptr, n_groups, (uint32_t) (L.stride / sizeof(int4)), reinterpret_cast<int4*>(ram_stage), staged);
         blobs = staged;
     }
@@ -267,8 +267,10 @@ void Engine::mtp_body(const int32_t* p0, int64_t at, int R, const float* h0, int
 }
 
 void Engine::draft_head() {
+    const bool floor = draft_min_p > 0.f;
     if (vocab.wide()) {
         head(hseed, 1);
+        if (floor) K::row_top_prob_split(logits, 1, (int) m->g.n_vocab, pick, pick_prob, prob_scratch, st);
         return;
     }
     quant(hseed, (int) m->g.n_embd, 1);
@@ -277,7 +279,9 @@ void Engine::draft_head() {
     mm(first, logits, 1);
     const bool tail = dtail.rows.d != nullptr;
     if (tail) mm(dtail.rows, logits + vocab.n, 1);
-    K::argmax_rows(logits, 1, vocab.n + (tail ? dtail.rows.n_out : 0), argmax_scratch, pick, st);
+    const int width = (int) vocab.n + (tail ? (int) dtail.rows.n_out : 0);
+    K::argmax_rows(logits, 1, width, argmax_scratch, pick, st);
+    if (floor) K::row_top_prob_split(logits, 1, width, pick, pick_prob, prob_scratch, st);   // (the pick in the row)
     if (tail) K::pick_tail(pick, vocab.n, dtail.ids, st);
 }
 
@@ -290,7 +294,8 @@ void Engine::mtp_after(int T) {
 void Engine::mtp_rows(int64_t at, int R, bool chained) {
     const auto body = [&] { mtp_body(mpos0, at, R, chained ? hseed : hpend, R, nullptr, true); };
     if (use_graphs)
-        lamina::core::graph_launch(st, gm[chained ? 1 : 0][picks_at(at, R) ? 1 : 0][vocab.wide() ? 1 : 0][R], body);
+        lamina::core::graph_launch(
+            st, gm[chained ? 1 : 0][picks_at(at, R) ? 1 : 0][vocab.wide() ? 1 : 0][draft_min_p > 0.f ? 1 : 0][R], body);
     else body();
 }
 
@@ -331,7 +336,7 @@ void Engine::part_body(int T, int heads) {
 }
 
 void Engine::picture_rows(float* rows, int T) {
-    if (map_on) nck::k_picture_rows<<<T, nck::kThreads, 0, st>>>(rows, d_img, d_map, (int) m->g.n_embd);
+    if (map_on) K::put_rows<<<T, nck::kThreads, 0, st>>>(rows, d_img, d_map, (int) m->g.n_embd);
 }
 
 void Engine::forward_part(int T, int heads) {

@@ -31,6 +31,7 @@
 #include "lamina/core/token_stage.hpp"
 #include "lamina/gemma4/engine.hpp"
 #include "lamina/kernels/gemm.hpp"
+#include "lamina/kernels/q8_rows.hpp"
 #include "lamina/kernels/sampler.hpp"
 #include "lamina/prefill/moe_mmq.hpp"
 #include "lamina/prefill/products.hpp"
@@ -38,7 +39,6 @@
 #include "lamina/program/sampling.hpp"
 #include "lamina/program/serve_io.hpp"
 #include "lamina/spec/accept_drafts.hpp"
-#include "lamina/spec/suffix_drafter.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -63,8 +63,13 @@ using lamina::core::ms_since;
 struct LayerCells {
     __half* k = nullptr;
     __half* v = nullptr;
-    int cap = 0;    // cells a KV head
-    int ring = 0;   // > 0: a ring of that many cells (a window layer)
+    int cap = 0;       // cells a KV head
+    int ring = 0;      // > 0: a ring of that many cells (a window layer)
+    bool q8 = false;   // q8_0 rows (lamina/kernels/q8_rows.hpp: a full layer's with --kv q8_0), else FP16
+    /// a KV head's cell's bytes for `hd` values
+    size_t row(int64_t hd) const {
+        return q8 ? (size_t) lamina::kernels::q8_rows::row_bytes(hd) : (size_t) hd * sizeof(__half);
+    }
 };
 
 constexpr int kChunkCells = 256;     // the decode attention's cells a chunk in a full layer, the context's granularity
@@ -96,6 +101,10 @@ struct Card {
     lamina::core::TokenStage tok_stage;   // pos0's pinned staging: [0] the position, [1..] the tokens
     unsigned long long* grp_ptr = nullptr;
     int32_t *grp_start = nullptr, *n_groups = nullptr, *ent_dst = nullptr, *ent_tok = nullptr;
+    // a window's routed blobs of a layer whose experts are in RAM, copied here (its picks' cap of the card's widest
+    // such layer), and their addresses
+    uint8_t* ram_stage = nullptr;
+    unsigned long long* staged = nullptr;
     void* argmax_scratch = nullptr;
     // the decode attention's partials: [rows][heads][chunks] of the widest head
     float *pacc = nullptr, *pm = nullptr, *pl = nullptr;
@@ -162,6 +171,20 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
 
     // ---- a layer split (SplitCards): the current card's x rows [T][n_embd] to card `to`'s
     void hand(int to, int T) { hand_off(to, cards[(size_t) to].x, x, (size_t) T * m->g.n_embd * sizeof(float)); }
+    /// A prompt chunk's embedding rows for the first card, from the last, which holds the matrix (the head's): on a
+    /// stream and in buffers apart from that card's layers, so that they leave while the cards run the chunk before
+    struct SplitEmbedding {
+        cudaStream_t st = nullptr;
+        cudaEvent_t ev = nullptr;
+        lamina::core::TokenStage stage;
+        int32_t* tok_pos = nullptr;   // the position, then the tokens
+        float* x = nullptr;           // [tmax][n_embd]
+        bool ahead = false;           // the next chunk's rows are on their way (chunk)
+    } split_embd;
+    /// The T tokens' embedding rows to the first card, once it is through with the rows it has
+    void embed_ahead(const int32_t* toks, int T);
+    /// A prompt chunk, forward()'s work; `next`: the rows of the chunk after it, whose tokens follow (0: none)
+    void chunk(const int32_t* toks, int T, int heads, int next);
 
     // ---- sampling (the last card's)
     lamina::program::HeadSampler sampler{kMaxT};
@@ -189,9 +212,9 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
 
     /// The rows' tokens and position on the device (pinned staging)
     void put_tokens(const int32_t* toks, int T);
-    /// A prompt chunk's rows from position pos: at most T, fewer where a picture of img would be split (a picture
-    /// starts the next chunk)
-    int chunk_rows(int T) const;
+    /// The rows of a prompt chunk from position `at`, `left` rows to read: at most tmax, fewer where a picture of img
+    /// would be split (a picture starts the next chunk)
+    int chunk_rows(int64_t at, int64_t left) const;
     /// img's rows for the T rows from position pos: d_img (the request's, once), d_map, map_on
     void stage_pictures(int T);
     /// T <= kMaxT rows (put_tokens' tokens) at the position `pos` through every layer; the last `heads` rows' logits
@@ -203,7 +226,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     void part_body(int T, int heads);
     void advance(int T) { pos += T; }
     /// The tokens at the position, in forwards of up to tmax rows; the last row's logits stay.  on_chunk(done) after
-    /// each forward, false: the read ends there (the tokens read are returned).
+    /// each forward, false: the read ends there (the tokens read are returned).  A split's forwards are queued, not
+    /// waited for one by one: its cards run a prompt's chunks at once, each the one after the next card's.
     int64_t feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk = nullptr);
     /// Logits row r (host)
     void host_logits(int r, std::vector<float>& out);
@@ -223,9 +247,9 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     void experts(const Layer& L, int T);
     /// The experts of rows r0 .. r0 + T - 1 (T <= kMaxT): grouped by expert on the native kernels
     void experts_rows(const Layer& L, int r0, int T);
-    /// A prompt chunk's router (its logits as one product), each row's picks, the entries sorted by expert (the most
-    /// rows one has and the bounds in hroute)
-    void route_sorted(const Layer& L, int T);
+    /// A prompt chunk's router (its logits as one product), each row's picks, the entries sorted by expert; `to_host`:
+    /// the most rows one has and the bounds in hroute, waited for
+    void route_sorted(const Layer& L, int T, bool to_host);
     /// A prompt chunk's experts on MMQ: gate+up and down a launch each
     void experts_mmq(const Layer& L, int T);
     /// A prompt chunk's BF16 experts: each expert's rows rounded to BF16 (as llama.cpp's cuBLAS path rounds them), its
@@ -236,33 +260,31 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     void head(const float* hn, int rows, float* lg, int32_t* pk);
 
     // ---- the drafter: drafts after token `tok` (decided, not processed: its position is pos) from the model's
-    // normed hidden `hn` of the row before it; up to n, the greedy picks
-    std::vector<int32_t> draft(int32_t tok, const float* hn, int n);
+    // normed hidden of the row before it (hlast); up to n, the greedy picks
+    std::vector<int32_t> draft(int32_t tok, int n);
     void draft_step();   // one step: d_pick's token and the state d_h -> the next d_pick and d_h
-    /// One drafted window after x, the token at `pos` (decided, not processed): up to n drafts, the window [x, drafts]
-    /// through the model, row k's token by the request's chain `sp` at position pos + 1 + k (after tail[0..n_tail),
-    /// the text before x, and the window's tokens before it) while it matches draft k, each kept one passed to `keep`
-    /// (false: stop there).  The state then ends after x and the kept drafts; `next` is the token after them (the
-    /// first pick that is no draft, -1 for a non-finite row, -2 where `keep` stopped).
+    /// A window after x, the token at `pos` (decided, not processed): [x, drafts] through the model, row k's token by
+    /// the request's chain `sp` at position pos + 1 + k (after tail[0..n_tail), the text before x, and the window's
+    /// tokens before it) while it matches draft k, each kept one passed to `keep` (false: stop there).  The state then
+    /// ends after x and the kept drafts; `next` is the token after them (the first pick that is no draft, -1 for a
+    /// non-finite row, -2 where `keep` stopped).
     struct Window {
-        std::vector<int32_t> drafts;
         int kept = 0;
         int32_t next = -1;
     };
     template <class Keep>
-    Window drafted(int32_t x_tok, int n, const lamina::kernels::SamplerParams& sp, const int32_t* tail, int64_t n_tail,
-                   Keep keep) {
+    Window verify(int32_t x_tok, const std::vector<int32_t>& drafts, const lamina::kernels::SamplerParams& sp,
+                  const int32_t* tail, int64_t n_tail, Keep keep) {
         Window w;
         const int64_t P = pos;
-        w.drafts = draft(x_tok, hlast, n);
         std::vector<int32_t> win{x_tok};
-        win.insert(win.end(), w.drafts.begin(), w.drafts.end());
+        win.insert(win.end(), drafts.begin(), drafts.end());
         const int T = (int) win.size();
         put_tokens(win.data(), T);
         forward(T, T);
         int32_t picks[kMaxT];
         sampler.pick(sp, logits, T, (int) m->g.n_vocab, P + 1, tail, n_tail, win.data(), st, picks);
-        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, w.drafts, keep);
+        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, drafts, keep);
         w.kept = a.kept;
         w.next = a.stopped ? -2 : a.next;
         keep_rows(win, w.kept + 1);
@@ -279,8 +301,11 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// The rings (K then V) and hlast to or from `host` in state_bytes' layout, queued on each card's stream: the end
     /// of them in `host`
     uint8_t* states_copy(uint8_t* host, bool to_host);
-    uint64_t kv_bytes(int64_t cells) const;
-    bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host);
+    /// A parked copy's bytes for `cells` cells, card `card`'s share alone where given
+    uint64_t kv_bytes(int64_t cells, int card = -1) const;
+    /// Cells [lo, hi) between the cards and `host` (or another card's memory) in a parked copy's layout of `held`
+    /// cells, card `card`'s layers alone where given (the cards' shares one after another: the whole copy's layout)
+    bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card = -1);
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const;
     const std::vector<float>* end_logits = nullptr;   // a prompt's end's logits, which its checkpoint keeps
     bool logits_held = false;                         // the state brought back held them ...

@@ -3,7 +3,8 @@
 //   1. With zero vectors it is the write it stands in for, bitwise: the prompt path's gr_write_norm_rs (the second
 //      GPU's FP16 sums added in) and gr_write, and the verify window's read with the previous half's write folded in
 //      (fused_gr_read_multi, apply), whose R' it writes.  So a layer it steers differs only by the vector.
-//   2. Its norm is gr_norm_rs's of the rows it wrote, bitwise (the fused pass against the two kernels).
+//   2. Its norm and inject are gr_norm_rs's of the rows it wrote, bitwise (the fused pass against the two kernels), and
+//      that inject is the FP64 product of the BF16 image with its weights.
 //   3. add, project and both, with and without the write, against FP64: the rows and the norm's row scales.
 //
 // At every compiled shape's width (core::kCompiledShapes: 2560, 2048).
@@ -29,7 +30,9 @@
 
 namespace {
 
-constexpr int HC = 4;
+using lamina::kernels::GrReadRow;
+using lamina::kernels::kGrInjectParts;
+constexpr int HC = lamina::kernels::kGrStreams;
 constexpr float EPS = 1e-6f;
 int N = 0, LR = 0, D = 0;   // the compiled shape under test's n_embd, hc_lr, hc x n_embd
 int fails = 0;
@@ -55,8 +58,9 @@ template <typename T> bool same(const std::vector<T>& a, const std::vector<T>& b
 
 struct Case {
     int T = 0;
-    std::vector<float> R, bo, inj, w_norm;
-    std::vector<uint16_t> partial;
+    std::vector<float> R, bo, w_norm;
+    std::vector<float> parts, inj;   // the inject as a prompt's norm kernels leave it, and its values
+    std::vector<uint16_t> partial, w_inject;
 };
 Case make(int T, std::mt19937& rng) {
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -65,12 +69,19 @@ Case make(int T, std::mt19937& rng) {
     c.R.resize((size_t) T * D);
     c.bo.resize((size_t) T * N);
     c.partial.resize((size_t) T * N);
-    c.inj.resize((size_t) T * HC);
+    c.parts.resize((size_t) T * kGrInjectParts);
     c.w_norm.resize((size_t) D);
+    c.w_inject.resize((size_t) HC * D);
     for (float& x : c.R) x = 3.0f * nd(rng);
     for (float& x : c.bo) x = 0.5f * nd(rng);
     for (uint16_t& x : c.partial) x = lamina::kernels::f16_from_f32(0.5f * nd(rng));
-    for (float& x : c.inj) x = 2.0f * nd(rng);
+    for (float& x : c.parts) x = nd(rng);
+    for (int t = 0; t < T; ++t)
+        for (int k = 0; k < HC; ++k) {
+            const float* p = c.parts.data() + t * kGrInjectParts + k;
+            c.inj.push_back(p[0] + p[HC] + p[2 * HC] + p[3 * HC]);
+        }
+    for (uint16_t& x : c.w_inject) x = lamina::kernels::bf16_from_f32(0.02f * nd(rng));
     for (float& x : c.w_norm) x = 1.0f + 0.1f * nd(rng);
     return c;
 }
@@ -118,6 +129,22 @@ double row_error(const std::vector<float>& got, const std::vector<double>& want)
     return worst;
 }
 
+// the largest error of the inject's parts, summed, against the FP64 product of the BF16 image, over the largest value
+double inject_error(const std::vector<float>& parts, const std::vector<uint16_t>& xn, const std::vector<uint16_t>& w) {
+    double worst = 0.0, most = 0.0;
+    for (size_t t = 0; t < parts.size() / kGrInjectParts; ++t)
+        for (size_t k = 0; k < HC; ++k) {
+            double want = 0.0, got = 0.0;
+            for (size_t i = 0; i < (size_t) D; ++i)
+                want += (double) lamina::kernels::f32_from_bf16(xn[t * D + i]) *
+                        lamina::kernels::f32_from_bf16(w[k * D + i]);
+            for (size_t s = 0; s < HC; ++s) got += parts[t * kGrInjectParts + s * HC + k];
+            worst = std::max(worst, std::fabs(got - want));
+            most = std::max(most, std::fabs(want));
+        }
+    return worst / most;
+}
+
 // every check at compiled shape `shape`
 void run(int shape) {
     const lamina::core::ModelGeometry& g = lamina::core::kCompiledShapes[shape];
@@ -148,17 +175,25 @@ void run(int shape) {
         }
     }
     const float* d_zero = up(zero);
-    float* rs1 = dev<float>(8 * HC);
-    float* rs2 = dev<float>(8 * HC);
-    uint16_t* xn1 = dev<uint16_t>((size_t) 8 * D);
-    uint16_t* xn2 = dev<uint16_t>((size_t) 8 * D);
+    struct Out {   // a norm's outputs
+        float* rs = dev<float>(8 * HC);
+        uint16_t* xn = dev<uint16_t>((size_t) 8 * D);
+        float* parts = dev<float>((size_t) 8 * kGrInjectParts);
+    } o1, o2;
+    auto same_out = [&](int T) {
+        return same(down(o1.rs, (size_t) T * HC), down(o2.rs, (size_t) T * HC)) &&
+               same(down(o1.xn, (size_t) T * D), down(o2.xn, (size_t) T * D)) &&
+               same(down(o1.parts, (size_t) T * kGrInjectParts), down(o2.parts, (size_t) T * kGrInjectParts));
+    };
 
     for (const int T : {1, 5, 8}) {
         std::printf("T = %d\n", T);
         const Case c = make(T, rng);
         float* bo = up(c.bo);
         float* inj = up(c.inj);
+        float* parts = up(c.parts);
         float* wn = up(c.w_norm);
+        uint16_t* wi = up(c.w_inject);
         uint16_t* part = up(c.partial);
         float* R1 = up(c.R);
         float* R2 = up(c.R);
@@ -166,7 +201,9 @@ void run(int shape) {
             check(cudaMemcpy(R1, c.R.data(), c.R.size() * 4, cudaMemcpyHostToDevice), "reset");
             check(cudaMemcpy(R2, c.R.data(), c.R.size() * 4, cudaMemcpyHostToDevice), "reset");
         };
-        auto rows = [&](float* R, bool write, bool partial, bool norm, float* rs, uint16_t* xn) {
+        auto read = [&](const Out& o) { return GrReadRow{wn, EPS, o.rs, o.xn, wi, o.parts}; };
+        // (`prompt`: the prompt path's write, with the second GPU's sums and the inject in parts)
+        auto rows = [&](float* R, bool write, bool prompt, const Out* norm) {
             CvecRows r;
             r.R = R;
             r.T = T;
@@ -174,29 +211,22 @@ void run(int shape) {
             r.hc = HC;
             if (write) {
                 r.bo = bo;
-                r.inj = inj;
-                r.inj_ld = HC;
-                r.partial = partial ? part : nullptr;
+                r.inj = prompt ? parts : inj;
+                r.inj_parts = prompt;
+                r.partial = prompt ? part : nullptr;
             }
-            if (norm) {
-                r.w_norm = wn;
-                r.eps = EPS;
-                r.rs = rs;
-                r.xn16 = xn;
-            }
+            if (norm != nullptr) r.read = read(*norm);
             return r;
         };
 
         // ---- 1. zero vectors: the writes it stands in for
-        lamina::prefill::gr_write_norm_rs(R1, bo, inj, HC, wn, EPS, rs1, xn1, T, nullptr, part, shape);
-        lamina::kernels::cvec_apply(rows(R2, true, true, true, rs2, xn2), d_zero, nullptr);
-        expect(same(down(R1, c.R.size()), down(R2, c.R.size())) &&
-                   same(down(rs1, (size_t) T * HC), down(rs2, (size_t) T * HC)) &&
-                   same(down(xn1, (size_t) T * D), down(xn2, (size_t) T * D)),
-               "zero vector, write + FP16 sums + norm = gr_write_norm_rs (R, rs, xn16)");
+        lamina::prefill::gr_write_norm_rs(R1, bo, parts, read(o1), T, nullptr, part, shape);
+        lamina::kernels::cvec_apply(rows(R2, true, true, &o2), d_zero, nullptr);
+        expect(same(down(R1, c.R.size()), down(R2, c.R.size())) && same_out(T),
+               "zero vector, write + FP16 sums + norm + inject = gr_write_norm_rs");
         reset();
-        lamina::prefill::gr_write(R1, bo, inj, HC, T, nullptr, part, shape);
-        lamina::kernels::cvec_apply(rows(R2, true, true, false, nullptr, nullptr), d_zero, nullptr);
+        lamina::prefill::gr_write(R1, bo, parts, T, nullptr, part, shape);
+        lamina::kernels::cvec_apply(rows(R2, true, true, nullptr), d_zero, nullptr);
         expect(same(down(R1, c.R.size()), down(R2, c.R.size())), "zero vector, write + FP16 sums = gr_write");
         reset();
         {   // the verify window's read with the write folded in writes R' in place
@@ -232,7 +262,7 @@ void run(int shape) {
                 a.mixed = mixed + (size_t) t * N;
             }
             lamina::kernels::fused_gr_read_multi(fa, T, scratch, nullptr, shape);
-            lamina::kernels::cvec_apply(rows(R2, true, false, false, nullptr, nullptr), d_zero, nullptr);
+            lamina::kernels::cvec_apply(rows(R2, true, false, nullptr), d_zero, nullptr);
             expect(same(down(R1, c.R.size()), down(R2, c.R.size())),
                    "zero vector, write = the verify read's folded write (fused_gr_read_multi)");
             for (void* p : {(void*) dd, (void*) du, (void*) di, (void*) lo, (void*) rsw, (void*) io, (void*) mixed,
@@ -241,15 +271,20 @@ void run(int shape) {
             reset();
         }
 
-        // ---- 2. the norm of the rows it wrote, as gr_norm_rs computes it
+        // ---- 2. the norm and the inject of the rows it wrote, as gr_norm_rs computes them
         const float* d_both = up(both);
-        lamina::kernels::cvec_apply(rows(R1, true, true, true, rs1, xn1), d_both, nullptr);
-        lamina::kernels::cvec_apply(rows(R2, true, true, false, nullptr, nullptr), d_both, nullptr);
-        lamina::prefill::gr_norm_rs(R2, wn, EPS, rs2, xn2, T, nullptr, shape);
-        expect(same(down(R1, c.R.size()), down(R2, c.R.size())) &&
-                   same(down(rs1, (size_t) T * HC), down(rs2, (size_t) T * HC)) &&
-                   same(down(xn1, (size_t) T * D), down(xn2, (size_t) T * D)),
-               "write + vector + norm in one pass = the pass, then gr_norm_rs");
+        lamina::kernels::cvec_apply(rows(R1, true, true, &o1), d_both, nullptr);
+        lamina::kernels::cvec_apply(rows(R2, true, true, nullptr), d_both, nullptr);
+        lamina::prefill::gr_norm_rs(R2, read(o2), T, nullptr, shape);
+        expect(same(down(R1, c.R.size()), down(R2, c.R.size())) && same_out(T),
+               "write + vector + norm + inject in one pass = the pass, then gr_norm_rs");
+        {
+            const double e =
+                inject_error(down(o2.parts, (size_t) T * kGrInjectParts), down(o2.xn, (size_t) T * D), c.w_inject);
+            char what[160];
+            std::snprintf(what, sizeof what, "the inject's parts vs FP64: %.2e of the largest", e);
+            expect(e < 1e-6, what);
+        }
         reset();
 
         // ---- 3. against FP64
@@ -262,8 +297,8 @@ void run(int shape) {
             for (const bool write : {false, true}) {
                 std::vector<double> want, want_rs;
                 reference(c, write, write, *m.cv, want, want_rs);
-                lamina::kernels::cvec_apply(rows(R1, write, write, true, rs1, xn1), d_cv, nullptr);
-                const std::vector<float> got = down(R1, c.R.size()), got_rs = down(rs1, (size_t) T * HC);
+                lamina::kernels::cvec_apply(rows(R1, write, write, &o1), d_cv, nullptr);
+                const std::vector<float> got = down(R1, c.R.size()), got_rs = down(o1.rs, (size_t) T * HC);
                 double e_rs = 0.0;
                 for (size_t i = 0; i < got_rs.size(); ++i)
                     e_rs = std::max(e_rs, std::fabs(got_rs[i] / want_rs[i] - 1.0));
@@ -279,7 +314,7 @@ void run(int shape) {
         // the projection at s 1 leaves no component along v: (h . v) after it is 0 up to rounding
         {
             const float* d_cv = up(unit);
-            lamina::kernels::cvec_apply(rows(R1, true, false, false, nullptr, nullptr), d_cv, nullptr);
+            lamina::kernels::cvec_apply(rows(R1, true, false, nullptr), d_cv, nullptr);
             const std::vector<float> got = down(R1, c.R.size());
             double worst = 0.0;
             for (size_t r = 0; r < got.size() / N; ++r) {
@@ -297,9 +332,13 @@ void run(int shape) {
             reset();
         }
         cudaFree((void*) d_both);
-        for (void* p : {(void*) bo, (void*) inj, (void*) wn, (void*) part, (void*) R1, (void*) R2}) cudaFree(p);
+        for (void* p :
+             {(void*) bo, (void*) inj, (void*) parts, (void*) wn, (void*) wi, (void*) part, (void*) R1, (void*) R2})
+            cudaFree(p);
     }
-    for (void* p : {(void*) d_zero, (void*) rs1, (void*) rs2, (void*) xn1, (void*) xn2}) cudaFree(p);
+    for (const Out& o : {o1, o2})
+        for (void* p : {(void*) o.rs, (void*) o.xn, (void*) o.parts}) cudaFree(p);
+    cudaFree((void*) d_zero);
 }
 
 }   // namespace

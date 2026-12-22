@@ -34,6 +34,7 @@
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
 #include "lamina/core/vmm.hpp"
+#include "lamina/core/warm_up.hpp"
 #include "lamina/inkling2/engine.hpp"
 #include "lamina/inkling2/geometry.hpp"
 #include "lamina/kernels/bf16_gemv.hpp"
@@ -354,7 +355,9 @@ struct Engine : CardState {
                                             // a request runs (the last for the rest)
     std::vector<int64_t> cell_keep;         // --cell-gpu-reserve-mib: the VRAM a card leaves free (-1: by its use)
     lamina::core::GpuClocks clocks;
-    double clocks_hold = 1.0;   // seconds a lock outlasts a request
+    lamina::core::WarmUp* warm = nullptr;   // the server's warm-up after a pause (null: none), stopped through the
+                                            // device-wide waits of the chunk buffers' changes (a Pause)
+    double clocks_hold = 1.0;               // seconds a lock outlasts a request
     int main_dev = 0;
     int64_t unit = kGrow;   // positions a move takes: whole mapping chunks, of K and V alike
     int64_t lo = 0;         // the main card's first cell

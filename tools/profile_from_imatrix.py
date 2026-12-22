@@ -9,13 +9,20 @@ the engine fills its VRAM from (`--expert-profile`; the one in data/expert-profi
 
     python tools/profile_from_imatrix.py IMATRIX.gguf --out data/expert-profiles/inkling-2-mini.bin
 
-Inkling 2 Mini's shipped profile is ggml-org/Inkling-2-Mini-GGUF's imatrix.gguf (302,080 calibration tokens).
+With --hy4p the hy4 path's format instead (its --expert-profile, the save's): a header (the magic HY4P, the layers, the
+experts a layer), then each MoE layer's experts' shares of its routing as floats; its leading dense layers have no
+counts and no rows.
+
+The shipped profiles: Inkling 2 Mini's from ggml-org/Inkling-2-Mini-GGUF's imatrix.gguf (302,080 calibration tokens),
+Qwen4-35B-A3B's from unsloth/Qwen4-35B-A3B-GGUF's imatrix_unsloth.gguf_file, Hy4-flash's (--hy4p) from
+bartowski/Hy4-flash-GGUF's Hy4-flash-imatrix.gguf.
 """
 import argparse
 import re
 import struct
 
 MAGIC, VERSION = b"STRP", 1
+HY4P = 0x50345948
 SCALAR = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
 COUNTS = re.compile(r"blk\.(\d+)\.ffn_(gate_up|gate|up)_exps\.weight\.counts$")
 
@@ -87,10 +94,19 @@ def write_profile(path, ranked, n_layers, n_expert):
             f.write(struct.pack("<%di" % n_expert, *table[layer]))
 
 
+def write_hy4p(path, counts, n_layers, n_expert):
+    with open(path, "wb") as f:
+        f.write(struct.pack("<3i", HY4P, n_layers, n_expert))
+        for layer in sorted(counts):
+            total = sum(counts[layer])
+            f.write(struct.pack("<%df" % n_expert, *(c / total if total > 0 else 0.0 for c in counts[layer])))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("imatrix", help="a llama.cpp importance matrix (GGUF)")
     ap.add_argument("--out", required=True, help="the profile to write")
+    ap.add_argument("--hy4p", action="store_true", help="the hy4 path's format (the MoE layers' shares)")
     a = ap.parse_args()
 
     counts = read_counts(a.imatrix)
@@ -98,8 +114,13 @@ def main():
         raise SystemExit(f"{a.imatrix}: no expert .counts tensors (an importance matrix of a model without experts?)")
     n_layers = max(counts) + 1
     n_expert = len(next(iter(counts.values())))
-    if sorted(counts) != list(range(n_layers)) or any(len(c) != n_expert for c in counts.values()):
+    first = n_layers - len(counts) if a.hy4p else 0   # (the hy4 path's leading dense layers: no counts)
+    if sorted(counts) != list(range(first, n_layers)) or any(len(c) != n_expert for c in counts.values()):
         raise SystemExit(f"{a.imatrix}: the layers' expert counts do not form one {n_layers} x {n_expert} table")
+    if a.hy4p:
+        write_hy4p(a.out, counts, n_layers, n_expert)
+        print(f"wrote {a.out}: {n_layers} layers, MoE layers {first}-{n_layers - 1} of {n_expert} experts")
+        return
     pairs = [(layer, e) for layer in range(n_layers) for e in range(n_expert)]
     ranked = sorted(pairs, key=lambda p: (-counts[p[0]][p[1]], p[0], p[1]))
     write_profile(a.out, ranked, n_layers, n_expert)

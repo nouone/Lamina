@@ -176,14 +176,20 @@ void gemma4_facts(const GgufFile& f, ModelFacts& m) {
     gemma4::Geometry g;
     if (!gemma4::read_geometry(f, g).empty()) return;
     m.layer_cell_bytes.assign((size_t) g.n_layers, 0);
+    m.layer_cell_bytes_q8.assign((size_t) g.n_layers, 0);
     m.layer_state_bytes.assign((size_t) g.n_layers, 0);
     for (int64_t l = 0; l < g.n_layers; ++l) {
-        const uint64_t b = gemma4::cell_bytes(g, l);
+        const uint64_t b = gemma4::cell_bytes(g, l, false);
         (g.full(l) ? m.layer_cell_bytes : m.layer_state_bytes)[(size_t) l] = b;
         (g.full(l) ? m.cell_bytes_fp16 : m.state_bytes) += b;
+        if (!g.full(l)) continue;
+        m.layer_cell_bytes_q8[(size_t) l] = gemma4::cell_bytes(g, l, true);
+        m.cell_bytes_q8 += m.layer_cell_bytes_q8[(size_t) l];
     }
     m.draft_from = gemma4::last_card_from(g, true);
     m.one_card = gemma4::one_card(g);
+    m.n_expert = g.n_expert;
+    m.expert_window = gemma4::window_blobs(g);
     m.card_cell_bytes = (uint64_t) ((double) g.q_width(g.last_full()) * sizeof(float) * kGemma4PartsPerCell);
 }
 
@@ -194,16 +200,20 @@ void nemochonk_facts(const GgufFile& f, ModelFacts& m, int64_t& n_layers) {
     if (!nemochonk::read_geometry(f, g).empty()) return;
     n_layers = g.n_layers;
     m.layer_cell_bytes.assign((size_t) g.n_layers, 0);
+    m.layer_cell_bytes_q8.assign((size_t) g.n_layers, 0);
     m.layer_state_bytes.assign((size_t) g.n_layers, 0);
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const bool attn = g.attn(l);
-        const uint64_t b = attn ? nemochonk::cell_bytes(g) : nemochonk::layer_state_bytes(g);
+        const uint64_t b = attn ? nemochonk::cell_bytes(g, false) : nemochonk::layer_state_bytes(g);
         (attn ? m.layer_cell_bytes : m.layer_state_bytes)[(size_t) l] = b;
         (attn ? m.cell_bytes_fp16 : m.state_bytes) += b;
+        if (!attn) continue;
+        m.layer_cell_bytes_q8[(size_t) l] = nemochonk::cell_bytes(g, true);
+        m.cell_bytes_q8 += m.layer_cell_bytes_q8[(size_t) l];
     }
     m.card_cell_bytes = nemochonk::card_cell_bytes(nemochonk::kScoreRowsMax);
     m.n_expert = g.n_expert;
-    m.expert_window = std::min<int64_t>((int64_t) nemochonk::sizes::kMaxT * g.top_k, g.n_expert);
+    m.expert_window = nemochonk::window_blobs(g);
 }
 
 /// The tensor the family's engine keeps in pinned RAM, a row a token read across the bus ("": none): Gemma 4's
@@ -677,7 +687,7 @@ private:
         int64_t grain = 1;
         int last_from = 0;                  // the last card's first layer, at the latest
         double last_cell = 0;               // the last card's bytes a cell beside its layers' (a drafter's cells)
-        std::vector<char> ram;              // [layer]: its experts in pinned RAM (NemoChonk's: nemochonk_ram) ...
+        std::vector<char> ram;              // [layer]: its experts in pinned RAM (experts_in_ram) ...
         uint64_t ram_stage = 0;             // ... a card's window stage of them
         double host_extra = 0;              // ... and their bytes, beside m.host_bytes
         std::string host_what, last_what;   // what the engine keeps in pinned RAM, what the last card takes besides
@@ -695,9 +705,11 @@ private:
     void split_cards(const SplitPlan& p);
     /// A split model's context line, or its stop (`stop`: none fits): `fits` cells, --max-context's `set`
     void split_context(double fits, const std::string& set, const std::string& stop);
-    /// NemoChonk: where its cards do not hold it at --max-context's cells (else nemochonk::kRamPlanCells), the last
+    /// Gemma 4 and NemoChonk: where its cards do not hold it at --max-context's cells (else `plan_cells`), the last
     /// MoE layers' experts in pinned RAM (p.ram), a layer at a time, as the engine's plan_stages does; their bytes
-    uint64_t nemochonk_ram(SplitPlan& p) const;
+    uint64_t experts_in_ram(SplitPlan& p, double plan_cells) const;
+    /// The RAM line's experts: the layers p.ram names
+    std::string ram_what(const SplitPlan& p) const;
     void g4_drafts(const json& probe, const SplitPlan& p);
     void ink_split();
     void ink_in_ram();
@@ -738,6 +750,11 @@ private:
     // the image encoder where it stays on a card, the room for K and V on the first card and on the others
     bool q8 = false;
     double per = 0;
+    /// a layer's cells' bytes a cell and every layer's, in the format the config's --kv sets (q8 where the path has
+    /// q8_0 rows: the facts' layer_cell_bytes_q8)
+    bool cells_q8() const { return q8 && !m.layer_cell_bytes_q8.empty(); }
+    uint64_t layer_cell(size_t l) const { return (cells_q8() ? m.layer_cell_bytes_q8 : m.layer_cell_bytes)[l]; }
+    uint64_t cell_total() const { return cells_q8() ? m.cell_bytes_q8 : m.cell_bytes_fp16; }
     std::string drafter_named;
     int64_t reach_set = -1, ctx_set = 0;
     double drafter = 0;
@@ -1104,6 +1121,7 @@ void ModelReport::gemma4() {
     // above their reserves holds, up to the trained context
     json probe = c;   // the drafter as the start finds it
     const std::string line = resolve_drafter(probe, m.arch);
+    q8 = EngineArgs(engine_args(c)).value("--kv").value_or("") == "q8_0";
     SplitPlan p;
     p.drafter = drafter_arg(engine_args(probe));
     std::error_code ec;
@@ -1115,6 +1133,10 @@ void ModelReport::gemma4() {
     p.host_what = "the per-layer inputs' table";
     p.last_what = p.drafter.empty() ? "the embedding" : "the embedding and the drafter";
     p.last_from = p.drafter.empty() ? (int) m.layer_bytes.size() - 1 : (int) m.draft_from;   // (last_card_from)
+    read_kept();   // (the cards' reserves and the encoder's VRAM before the RAM plan, as the split's after it)
+    read_encoder(false);
+    p.host_extra = (double) experts_in_ram(p, (double) gemma4::kPlanCells);
+    if (p.host_extra > 0) p.host_what = ram_what(p);
     split_model(p);
     if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
     g4_drafts(probe, p);
@@ -1130,6 +1152,7 @@ void ModelReport::nemochonk() {
     const std::vector<std::string> pa = engine_args(probe);
     const std::string per_step =
         EngineArgs(pa).value("--drafts-per-step").value_or(std::to_string(nemochonk::kDraftsPerStep));
+    q8 = EngineArgs(pa).value("--kv").value_or("") == "q8_0";
     const std::string head = drafter_arg(pa);
     double block = (double) m.unread_bytes;   // (the file's own block)
     if (!head.empty()) {
@@ -1152,28 +1175,23 @@ void ModelReport::nemochonk() {
         p.last_what = on ? "the head and the MTP block" : "the head";
         p.drafter = on ? (head.empty() ? "the file's MTP block" : head) : "";
         p.draft_bytes = on ? block + (double) nemochonk::mtp_buffer_bytes(m.n_embd, kNemoChonkChunkRows) : 0.0;
-        p.last_cell = on ? (double) *std::max_element(m.layer_cell_bytes.begin(), m.layer_cell_bytes.end()) : 0.0;
+        const std::vector<uint64_t>& cells = cells_q8() ? m.layer_cell_bytes_q8 : m.layer_cell_bytes;
+        p.last_cell = on ? (double) *std::max_element(cells.begin(), cells.end()) : 0.0;   // (the MTP block's)
     };
     with_drafts(drafts);
     read_kept();   // (the cards' reserves and the encoder's VRAM before the RAM plan, as the split's after it)
     read_encoder(false);
-    uint64_t ram = nemochonk_ram(p);
+    uint64_t ram = experts_in_ram(p, (double) nemochonk::kRamPlanCells);
     // (with experts in RAM the engine drafts only where asked: their window's reads cost more than drafts save)
     const bool asked = EngineArgs(pa).has("--drafts-per-step") || !drafter_arg(engine_args(c)).empty();
     const bool dropped = drafts && ram > 0 && !asked;
     if (dropped) {
         drafts = false;
         with_drafts(false);
-        ram = nemochonk_ram(p);
-    }
-    if (ram > 0) {
-        std::vector<int64_t> held;
-        for (size_t l = 0; l < p.ram.size(); ++l)
-            if (p.ram[l]) held.push_back((int64_t) l);
-        p.host_what = "the embedding and the experts of layers " + platform::ranges_text(held) + " (" +
-                      gib((double) ram) + ", read across their cards' links: slower)";
+        ram = experts_in_ram(p, (double) nemochonk::kRamPlanCells);
     }
     p.host_extra = (double) ram;
+    if (ram > 0) p.host_what = "the embedding and " + ram_what(p);
     split_model(p);
     if (!line.empty()) say("  " + std::string(after_prefix(line, kLogPrefix).value_or(line)));
     if (dropped) say("  drafts: none (with experts in RAM; --drafts-per-step N drafts anyway)");
@@ -1230,8 +1248,7 @@ void ModelReport::split_at(SplitPlan& p, double cells) const {   // the rooms, t
     p.ends.clear();
     for (const double f : p.free) p.rooms.push_back((uint64_t) std::max(0.0, f - (double) m.card_cell_bytes * cells));
     for (size_t l = 0; l < m.layer_bytes.size(); ++l)
-        p.cost.push_back(m.layer_bytes[l] + m.layer_state_bytes[l] +
-                         (uint64_t) ((double) m.layer_cell_bytes[l] * cells) -
+        p.cost.push_back(m.layer_bytes[l] + m.layer_state_bytes[l] + (uint64_t) ((double) layer_cell(l) * cells) -
                          (l < p.ram.size() && p.ram[l] ? m.layer_expert_bytes[l] : 0));
     for (uint64_t& r : p.rooms) r = r > p.ram_stage ? r - p.ram_stage : 0;
     if (p.cost.empty()) return;
@@ -1239,11 +1256,12 @@ void ModelReport::split_at(SplitPlan& p, double cells) const {   // the rooms, t
     p.ends = core::split_stages(p.cost, p.rooms, p.last, p.last_from);
 }
 
-uint64_t ModelReport::nemochonk_ram(SplitPlan& p) const {
+uint64_t ModelReport::experts_in_ram(SplitPlan& p, double plan_cells) const {
     const size_t nl = m.layer_bytes.size();
+    p.ram.clear();
     if (main == nullptr || m.layer_expert_bytes.size() != nl || m.n_expert <= 0) return 0;
     p.set = EngineArgs(engine_args(c)).value("--max-context").value_or("");
-    const double floor = p.set.empty() ? std::min(whole, (double) nemochonk::kRamPlanCells) : std::atof(p.set.c_str());
+    const double floor = p.set.empty() ? std::min(whole, plan_cells) : std::atof(p.set.c_str());
     SplitPlan probe = p;
     split_plan(probe);   // (the cards, their rooms)
     p.ram.assign(nl, 0);
@@ -1262,6 +1280,13 @@ uint64_t ModelReport::nemochonk_ram(SplitPlan& p) const {
     return bytes;
 }
 
+std::string ModelReport::ram_what(const SplitPlan& p) const {
+    std::vector<int64_t> held;
+    for (size_t l = 0; l < p.ram.size(); ++l)
+        if (p.ram[l]) held.push_back((int64_t) l);
+    return "the experts of layers " + platform::ranges_text(held) + " (read across their cards' links: slower)";
+}
+
 void ModelReport::split_none(const SplitPlan& p) {   // no split over its cards holds it
     std::string names;
     for (size_t i = 0; i < p.cards.size(); ++i)
@@ -1273,13 +1298,14 @@ void ModelReport::split_none(const SplitPlan& p) {   // no split over its cards 
 }
 
 void ModelReport::split_one_card(const SplitPlan& p) {   // the model on its card, the context what its room holds
-    const double cell = (double) (m.cell_bytes_fp16 + m.card_cell_bytes) + p.last_cell;
+    const double cell = (double) (cell_total() + m.card_cell_bytes) + p.last_cell;
     const double free_room = p.free[0] - p.on_card - p.draft_bytes - (double) m.state_bytes - (double) p.ram_stage;
     const double fits = cell > 0 ? std::max(0.0, std::floor(free_room / cell)) : 0.0;
-    if (m.host_bytes > 0) say("  RAM: " + p.host_what + ", " + gib((double) m.host_bytes + p.host_extra) + ", pinned");
+    if (m.host_bytes + p.host_extra > 0)
+        say("  RAM: " + p.host_what + ", " + gib((double) m.host_bytes + p.host_extra) + ", pinned");
     say("  VRAM: " + no(*main) + " holds the model (" + gib(p.on_card) + ")" +
         (p.drafter.empty() ? "" : ", its drafter") + " and K and V for about " + kt(std::min(fits, whole)) +
-        " tokens (" + std::to_string(m.cell_bytes_fp16 >> 10) + " KiB a token)");
+        " tokens (" + std::to_string(cell_total() >> 10) + " KiB a token)");
     split_context(fits, p.set,
                   no(*main) + " does not hold the model with room for its context: a larger GPU, or another beside "
                               "it in its config's \"gpu\"");
@@ -1297,7 +1323,7 @@ void ModelReport::split_cards(const SplitPlan& p) {   // each card its layers, t
             const size_t k = (size_t) l;
             weights += (double) (m.layer_bytes[k] - (k < p.ram.size() && p.ram[k] ? m.layer_expert_bytes[k] : 0));
             states += (double) m.layer_state_bytes[k];
-            cell += (double) m.layer_cell_bytes[k];
+            cell += (double) layer_cell(k);
         }
         fits = std::min(fits, std::floor((p.free[i] - (double) p.ram_stage - weights - states) / cell));
         where += (i == 0                   ? ""
@@ -1306,10 +1332,10 @@ void ModelReport::split_cards(const SplitPlan& p) {   // each card its layers, t
                  std::string("layers ") + std::to_string(lo) + "-" + std::to_string(hi - 1) + " on " + no(*p.cards[i]) +
                  " (" + gib(weights) + ")";
     }
-    if (m.host_bytes > 0) say("  RAM: " + p.host_what + ", " + gib((double) m.host_bytes + p.host_extra) + ", pinned");
+    if (m.host_bytes + p.host_extra > 0)
+        say("  RAM: " + p.host_what + ", " + gib((double) m.host_bytes + p.host_extra) + ", pinned");
     say("  VRAM: " + where + ", the last with " + p.last_what + "; K and V for about " +
-        kt(std::min(std::max(0.0, fits), whole)) + " tokens (" + std::to_string(m.cell_bytes_fp16 >> 10) +
-        " KiB a token)");
+        kt(std::min(std::max(0.0, fits), whole)) + " tokens (" + std::to_string(cell_total() >> 10) + " KiB a token)");
     split_context(fits, p.set, "its GPUs do not hold the model's context");
 }
 
