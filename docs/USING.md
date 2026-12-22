@@ -482,7 +482,22 @@ wanted, `"name"` and `"aliases"`. A config written in the entry itself needs a `
   ones it has, and the loaded model stays.
 - **Settings.** Each config keeps its own engine options, sampling and files. `host`, `port`, `allowed_hosts`, the API key
   and the queue's limits are the list's; other server keys in it apply where a model's config does not set them. The list
-  takes no `"model"` or `"args"` of its own, and a model's config no `"models"`.
+  takes no `"model"` of its own, and a model's config no `"models"`.
+- **Engine options for all, and for one.** The list's own `"args"` apply to every model, under each config's own. An
+  entry's `"args"` go over its config's, and any other key in the entry (`"log"`, `"sampling"`, ...) over that key of
+  its config. The most specific wins: the entry, then the model's config, then the list. An entry with a `"name"` and
+  settings of its own is a variant: it goes by that name only, so one config can be listed twice:
+
+  ```json
+  {
+    "args": {"kv": "fp8"},
+    "models": [
+      {"config": "nemochonk-mxfp4.json"},
+      {"config": "nemochonk-mxfp4.json", "name": "nemochonk-700k", "log": "nemochonk-700k.log",
+       "args": {"max-context": 700000, "conversation-spill-dir": "D:/cache/nemochonk-700k"}}
+    ]
+  }
+  ```
 - **Endpoints.** `GET /v1/models` lists every model with its state (loaded, loading, unloaded, failed). There is no load
   or unload endpoint: naming a model loads it.
 - Every config's engine options are checked at the start, before a model loads.

@@ -4,6 +4,7 @@
 
 #include "config.hpp"
 #include "log.hpp"
+#include "params.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -63,6 +64,23 @@ std::string file_base(const std::string& file) {
 }
 }   // namespace
 
+namespace {
+/// a model's engine options from its layers, the later winning flag by flag: the master config's shared "args", the
+/// profile's own, the entry's (each an object or a list; null for none)
+json layered_args(std::initializer_list<const json*> layers, const std::string& where) {
+    json out = json::object();
+    for (const json* layer : layers) {
+        if (layer == nullptr || layer->is_null()) continue;
+        const std::optional<json> flags = args_as_object(args_as_list(*layer));
+        if (!flags)
+            throw ConfigError(where + ": \"args\" that cannot be laid over one another (a value before the first "
+                                      "option, or an option given twice)");
+        for (auto it = flags->begin(); it != flags->end(); ++it) out[it.key()] = it.value();
+    }
+    return args_as_list(out);
+}
+}   // namespace
+
 std::vector<ModelEntry> read_models(const json& file_cfg) {
     std::vector<ModelEntry> out;
     const json& ms = jget(file_cfg, "models");
@@ -70,6 +88,10 @@ std::vector<ModelEntry> read_models(const json& file_cfg) {
     if (!ms.is_array() || ms.empty())
         throw ConfigError("\"models\" must be a non-empty list of the models this server serves "
                           "(each a profile's path, or {\"name\": ..., \"config\": PATH})");
+    // the master config's "args": every model's engine options under its profile's own (and an entry's over both)
+    const json& shared = jget(file_cfg, "args");
+    if (!shared.is_null() && !shared.is_object() && !shared.is_array())
+        throw ConfigError("\"args\" must be an object of engine options (or their list)");
     for (size_t i = 0; i < ms.size(); ++i) {
         const json& e = ms[i];
         const std::string where = "\"models\"[" + std::to_string(i) + "]";
@@ -90,14 +112,32 @@ std::vector<ModelEntry> read_models(const json& file_cfg) {
         }
         if (me.path.empty() && me.cfg.is_null())
             throw ConfigError(where + " names no profile: give \"config\": PATH, or the profile in the entry");
-        if (me.path.empty())
+        if (me.path.empty() && asked.empty())
             throw ConfigError(where + ": a profile written in the entry has no name of its own; add \"name\"");
+        if (me.path.empty()) args_to_list(me.cfg);   // (a file's are lists already: read_config)
         if (me.cfg.is_null()) {
             try {
                 me.cfg = read_config(me.path);
             } catch (const ConfigError& ce) {
                 throw ConfigError(where + ": " + ce.what());
             }
+        }
+        // the entry's other settings over its profile's ("log", "sampling", ...: a variant of the profile)
+        if (e.is_object()) {
+            json rest = e;
+            for (const char* k : {"config", "name", "aliases", "args"}) rest.erase(k);
+            merge_settings(me.cfg, rest);
+        }
+        // the shared engine options under the profile's, the entry's own "args" over both
+        const json no_args;
+        const json& over = e.is_object() ? jget(e, "args") : no_args;
+        if (!over.is_null() && !over.is_object() && !over.is_array())
+            throw ConfigError(where + ": \"args\" must be an object of engine options (or their list)");
+        if (!shared.is_null() || !over.is_null()) {
+            if (!jget(me.cfg, "args").is_array())
+                throw ConfigError(where + " builds on a preset (its profile has no \"args\"): the shared or the "
+                                          "entry's \"args\" have nothing to go over. Give the profile its own");
+            me.cfg["args"] = layered_args({&shared, &me.cfg["args"], &over}, where);
         }
         if (me.cfg.contains("models"))
             throw ConfigError(
@@ -107,7 +147,10 @@ std::vector<ModelEntry> read_models(const json& file_cfg) {
         if (me.spec.id.empty()) throw ConfigError(where + " has no name: add \"name\"");
         // the profile's own "model_name": the label the model list shows (and a name a request may ask for);
         // the entry's id stays what a switch sends
-        if (const std::string shown = jstr(me.cfg, "model_name"); !shown.empty())
+        // (an entry with a name and "args" of its own is a variant of its profile, called by its own name: the same
+        // profile may then be listed twice)
+        const bool variant = !asked.empty() && e.is_object() && e.size() > (e.contains("aliases") ? 3u : 2u);
+        if (const std::string shown = jstr(me.cfg, "model_name"); !shown.empty() && !variant)
             me.spec.name = std::string(strip(shown));
         // the facts the model list shows before the model is built (its profile's own numbers)
         {
@@ -123,7 +166,7 @@ std::vector<ModelEntry> read_models(const json& file_cfg) {
         std::vector<std::string> names;
         names.push_back(me.spec.id);
         for (const std::string& a : entry_aliases) names.push_back(a);
-        if (const std::string mn = jstr(me.cfg, "model_name"); !mn.empty()) names.push_back(mn);
+        if (const std::string mn = jstr(me.cfg, "model_name"); !mn.empty() && !variant) names.push_back(mn);
         add_aliases(jget(me.cfg, "aliases"), names);
         const json& lora = jget(me.cfg, "lora_models");
         if (lora.is_object())

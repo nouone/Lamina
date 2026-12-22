@@ -3,6 +3,7 @@
 // waiters and the next request retries; the queue's limits; a waiting request never unloads anything (CPU only,
 // no engine: the load hook is a lambda).
 #include "check.hpp"
+#include "config.hpp"
 #include "model_router.hpp"
 
 #include <atomic>
@@ -42,6 +43,53 @@ struct Loader {
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+
+    {   // a master config's "args": every model's, under its profile's own; an entry's "args" over both
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "lamina-model-router-test-args";
+        fs::create_directories(dir);
+        const fs::path prof = dir / "nano.json";
+        {
+            std::ofstream f(prof, std::ios::binary | std::ios::trunc);
+            f << R"({"engine": "mock", "model_name": "nano", "args": {"max-context": 262144, "kv": "fp8"}})";
+        }
+        auto opt = [](const json& args, const std::string& flag) -> std::string {
+            for (size_t i = 0; i + 1 < args.size(); ++i)
+                if (args[i] == flag) return args[i + 1].get<std::string>();
+            return "";
+        };
+        const json master = {{"args", json::array({"--kv", "bf16", "--drafts-per-step", "1"})},
+                             {"models", json::array({prof.string(),
+                                                     {{"config", prof.string()},
+                                                      {"name", "nano-700k"},
+                                                      {"args", {{"max-context", 700000}}},
+                                                      {"log", "700k.log"}},
+                                                     {{"name", "inline"},
+                                                      {"config", {{"engine", "mock"}, {"args", {{"kv", "q8_0"}}}}}}})}};
+        const std::vector<ModelEntry> es = read_models(master);
+        CHECK(es.size() == 3);
+        CHECK(opt(es[0].cfg["args"], "--max-context") == "262144");   // the profile's own
+        CHECK(opt(es[0].cfg["args"], "--kv") == "fp8");               // the profile over the shared
+        CHECK(opt(es[0].cfg["args"], "--drafts-per-step") == "1");    // the shared, where the profile is silent
+        CHECK(es[1].spec.id == "nano-700k");
+        CHECK(opt(es[1].cfg["args"], "--max-context") == "700000");   // the entry over the profile
+        CHECK(es[1].spec.context == 700000);                          // what the model list shows
+        CHECK(opt(es[1].cfg["args"], "--kv") == "fp8");
+        CHECK(es[1].cfg["log"] == "700k.log");   // the entry's other settings over the profile's
+        CHECK(es[1].spec.name.empty());          // a variant goes by its own name, not the profile's model_name
+        CHECK(es[0].spec.name == "nano");
+        CHECK(es[2].spec.id == "inline");   // a profile written in the entry, named
+        CHECK(opt(es[2].cfg["args"], "--kv") == "q8_0");
+        CHECK(opt(es[2].cfg["args"], "--drafts-per-step") == "1");
+        bool refused = false;
+        try {
+            read_models({{"models", json::array({{{"config", {{"engine", "mock"}}}}})}});
+        } catch (const ConfigError&) {
+            refused = true;   // a profile in the entry without a name
+        }
+        CHECK(refused);
+        fs::remove_all(dir);
+    }
 
     {   // the load times: none before a model's first load; each load is remembered, kept in the file, read back
         namespace fs = std::filesystem;

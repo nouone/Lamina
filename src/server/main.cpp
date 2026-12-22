@@ -1380,11 +1380,10 @@ int run(int argc, char** argv) {
     // a master config (its "models" list): several models, one loaded at a time, chosen by each request's "model" (a
     // run with a model of its own - -m, a profile without "models" - stays the one-model server below)
     if (file_cfg.contains("models") && !cl.check && !cl.bench) {
-        if (jget(file_cfg, "args").is_array() || !jstr(file_cfg, "model").empty() || cl.settings.contains("model") ||
-            !cl.engine.empty())
-            usage_error(
-                "a config with \"models\" serves the models it lists: no -m, engine options or \"args\" of its own "
-                "(each profile has its own)");
+        // ("args" here are every model's: read_models lays them under each profile's)
+        if (!jstr(file_cfg, "model").empty() || cl.settings.contains("model") || !cl.engine.empty())
+            usage_error("a config with \"models\" serves the models it lists: no -m or engine options of its own (its "
+                        "\"args\" are every model's, or an entry's own)");
         json master = file_cfg;
         merge_settings(master, cl.settings);
         const ServerOptions so = server_options(master, cl);
@@ -1639,6 +1638,7 @@ int serve_routed(json& file_cfg, const ServerOptions& so, const CommandLine& cl)
         for (size_t i = 0; i < entries.size(); ++i) {
             json merged = file_cfg;
             merged.erase("models");
+            merged.erase("args");   // (in each profile's already: read_models)
             merge_settings(merged, profiles[i]);
             if (jstr(merged, "engine") == "mock") continue;   // no engine to ask
             std::vector<std::string> line = engine_args(merged);
@@ -1673,6 +1673,7 @@ int serve_routed(json& file_cfg, const ServerOptions& so, const CommandLine& cl)
             // the server-level keys a profile does not set come from the master config; the profile's own win
             json merged = file_cfg;
             merged.erase("models");
+            merged.erase("args");   // (in each profile's already: read_models)
             merge_settings(merged, cfg);
             json preset_base = json::object();
             const bool mock = jstr(merged, "engine") == "mock";
