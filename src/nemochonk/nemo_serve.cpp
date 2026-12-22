@@ -377,6 +377,8 @@ void run_serve_loop(NemoEngine& E, const lamina::core::CacheOptions& options, co
         }
     } drop_on_throw{cache};
     lamina::program::ServeInput input(!lamina::program::serve_io().in_process);
+    // the RAM the experts the CPU computes take (the Monitor's split of the RAM)
+    serve_print("INFO ram_experts_mib=%lld\n", (long long) (E.m->cpu_expert_bytes >> 20));
     serve_print("READY %d stop eos=%d\n", E.max_ctx, E.m->hp.eos_id);
     cache.print();   // the conversations saved by an earlier run
     {

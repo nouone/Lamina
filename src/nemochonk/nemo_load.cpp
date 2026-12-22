@@ -572,6 +572,7 @@ bool load_model(const std::string& path, NemoModel& m, int gpu0, int gpu1, doubl
         // host copy. Bound the non-pageable allocation and fall back to the
         // small staging pool on machines with less RAM or a driver limit.
         uint8_t* host_pool = nullptr;
+        m.cpu_expert_bytes = used_cpu;
         if (used_cpu > 0) {
 #if defined(__x86_64__) || defined(_M_X64)
             uint64_t total = 0, available = 0;

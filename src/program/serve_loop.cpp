@@ -276,10 +276,12 @@ int ServeLoop::start() {
         }
         serve_print("INFO context=%lld kv=%s kv_resident=0 expert_slots=%lld expert_cache_mib=%lld spec=%d "
                     "mtp_max=%d lookup=%d vram_free_mib=%lld arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
-                    "spec_min_p=%.2f second_gpu=%d tail_role_token=%lld engine=" LAMINA_VERSION " fork=lamina\n",
+                    "spec_min_p=%.2f second_gpu=%d tail_role_token=%lld ple_ram_mib=%lld engine=" LAMINA_VERSION
+                    " fork=lamina\n",
                     (long long) rv.max_context, o.kv.c_str(), (long long) vram_slots, (long long) (vram_bytes >> 20),
                     o.spec, o.spec, o.spec_lookup, (long long) (free_b >> 20), (long long) (xlay.total >> 20),
-                    pool.workers(), rv.pcie_frac, o.spec_min_p, rv.second_gpu, (long long) o.cache.tail_role);
+                    pool.workers(), rv.pcie_frac, o.spec_min_p, rv.second_gpu, (long long) o.cache.tail_role,
+                    (long long) (ple_table.ram_bytes() >> 20));
     }
     print_cache();
     print_experts();

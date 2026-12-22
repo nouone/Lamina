@@ -413,6 +413,8 @@ void PleTable::wait_ram_load() {
 }
 PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
+
+uint64_t PleTable::ram_bytes() const { return impl_ && impl_->ram_base ? impl_->ram_bytes : 0; }
 int PleTable::head_dim() const { return impl_->head_dim; }
 
 void PleTable::read_row(uint32_t row, float* out) const {

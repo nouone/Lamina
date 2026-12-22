@@ -17,6 +17,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -706,6 +707,21 @@ std::optional<std::pair<int64_t, int64_t>> os_virtual_memory() {
 #endif
 }
 
+/// The RAM this process holds (its working set on Windows, VmRSS on Linux): the server and the engines it runs in
+/// it.  VRAM that Windows' display driver backs with commit is not resident, so it is not counted.
+std::optional<int64_t> own_ram() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS c{};
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), &c, (DWORD) sizeof c)) return std::nullopt;
+    return (int64_t) c.WorkingSetSize;
+#else
+    std::ifstream in("/proc/self/status");
+    for (std::string line; std::getline(in, line);)
+        if (line.rfind("VmRSS:", 0) == 0) return (int64_t) std::strtoll(line.c_str() + 6, nullptr, 10) << 10;
+    return std::nullopt;
+#endif
+}
+
 std::optional<std::vector<DiskBytes>> os_disk_counters() {
 #ifdef _WIN32
     return win::disk_counters();
@@ -999,7 +1015,10 @@ struct Telemetry::Impl {
             } catch (...) {   // telemetry must never take the server down
             }
         }
-        return assemble(reads, names, load, ram, rd, wr, more);
+        json s = assemble(reads, names, load, ram, rd, wr, more);
+        if (s.contains("ram_used"))   // the Monitor's split of the RAM: what this process holds of it
+            if (const auto own = own_ram()) s["ram_lamina"] = *own;
+        return s;
     }
 
     void loop() {

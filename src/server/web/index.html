@@ -139,7 +139,7 @@
         <h2 class="card-title" id="hardware-title"><svg class="st-icon" aria-hidden="true"><use href="web/sprite.svg#i-cpu"/></svg>Hardware
           <span class="hardware-metrics" role="group" aria-label="System metrics">
             <span class="hw-metric" id="hw-metric-cpu"><span class="hw-label">CPU</span><b id="hardware-cpu">–</b></span>
-            <span class="hw-metric" id="hw-metric-ram"><span class="hw-label">RAM</span><b id="hardware-ram">–</b></span>
+            <span class="hw-metric" id="hw-metric-ram"><span class="hw-label">RAM<button type="button" class="mem-info" data-mem="head" aria-label="What uses the RAM" aria-describedby="mem-pop"><svg class="st-icon mem-info__i" aria-hidden="true"><use href="web/sprite.svg#i-info"/></svg></button></span><b id="hardware-ram">–</b></span>
             <span class="hw-metric"><span class="hw-label">Disk</span><b id="hardware-disk">–</b></span>
             <span class="hw-metric"><span class="hw-label">Power</span><b id="hardware-power">–</b></span>
           </span>
@@ -294,6 +294,7 @@
 </aside>
 <div class="scrim" id="scrim" hidden></div>
 <div class="st-toasts" id="toasts" aria-live="polite"></div>
+<div class="mem-pop" id="mem-pop" role="tooltip" hidden></div>
 <script src="web/app.js"></script>
 </body>
 </html>

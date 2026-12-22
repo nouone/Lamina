@@ -1425,20 +1425,30 @@ bool SequenceCache::reserve_ram(int64_t reserve_mib, uint64_t* avail) {
     return known;
 }
 
+uint64_t SequenceCache::ckpt_ram_bytes() const {
+    size_t n = idle_pinned_.size() + idle_pageable_.size();
+    for (const Seq& c : lives_)
+        for (const Ckpt& k : c.ckpts) n += k.host != nullptr;
+    return (uint64_t) n * (uint64_t) ckpt_bytes_;
+}
+
 std::string SequenceCache::cache_line() const {
     const State cs = state();
     char b[600];
     std::snprintf(b, sizeof b,
                   "CACHE live=%lld checkpoints=%zu parked=%zu parked_bytes=%llu parked_budget=%llu slots=%zu "
                   "evictions=%zu held=%zu sessions=%d disk=%zu disk_bytes=%llu disk_budget=%llu "
-                  "spill_bytes=%llu spill_cap=%llu min_tokens=%lld",
+                  "spill_bytes=%llu spill_cap=%llu min_tokens=%lld ckpt_ram_bytes=%llu",
                   (long long) cs.live_cells, cs.checkpoints, cs.parked, (unsigned long long) cs.parked_bytes,
                   (unsigned long long) cs.parked_budget, cs.slots, cs.evictions, cs.held, (int) lives_.size(), cs.disk,
                   (unsigned long long) cs.disk_bytes, (unsigned long long) cs.disk_budget,
                   (unsigned long long) spill_.bytes(), (unsigned long long) spill_.cap(),
                   // --conversation-cache-min-tokens: the Monitor tells a conversation kept out on purpose (shorter)
                   // from a cache miss
-                  (long long) parked_.min_tokens());
+                  (long long) parked_.min_tokens(),
+                  // the live conversations' checkpoints in RAM and the idle buffers kept for them: the Monitor's
+                  // split of the RAM (the parked ones are parked_bytes)
+                  (unsigned long long) ckpt_ram_bytes());
     std::string ram_ids, disk_ids;
     // Bound the diagnostics so a large park cannot flood the engine status channel.  An entry with no identity
     // (a conversationless request's copy - the title's GEN, a utility) is NOT listed: its id would be the first

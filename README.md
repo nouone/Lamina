@@ -67,6 +67,8 @@ Everything upstream had on 2026-12-21, and:
 - **A hardware card** has each GPU's memory, load, temperature, power and PCIe link beside the CPU, RAM and disk.
   On Flash-Next, Qwen4 and Mistral 5 Nano it also counts the model's experts on each GPU and those in RAM, which the
   CPU's row shows as "<5%" when only a few wait there for a card.
+  The (i) beside the RAM shows what uses it: Lamina's share, split into its experts, tables and chat cache, and the
+  rest for other programs and Windows.
 - **A summary on top** shows the model, its quant, context and K/V format, average speeds and how much the cache saved.
 - **While a model loads**, the cards blur behind a bar that fills against that model's usual load time, kept from its
   last loads and the previous model's unloads. A model's first load shows a moving bar instead. A failed load says why.

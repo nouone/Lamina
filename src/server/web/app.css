@@ -659,3 +659,25 @@ body[data-tab="monitor"][data-switching] .model-pick[data-loading]::before { dis
 .cache-group li.cache-empty .cache-icon { color: var(--st-ink-muted); opacity: .5; }
 .cache-tier[data-tier="gpu"].is-busy li:not(.cache-empty) .cache-icon--gpu { animation: vram-busy 2.4s ease-in-out infinite; }
 @media (prefers-reduced-motion: reduce) { .cache-tier[data-tier="gpu"].is-busy .cache-icon--gpu { animation: none; } }
+
+/* What uses the RAM: an (i) beside its figure, and its card (one for the page, placed by app.js's memShow) */
+.mem-info { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; margin-inline-start: 4px;
+  padding: 0; border: 0; border-radius: var(--st-r-pill); background: none; color: var(--st-ink-soft); cursor: pointer; vertical-align: middle; }
+.mem-info:hover, .mem-info[aria-expanded="true"] { color: var(--st-ink); background: var(--st-surface-2); }
+.mem-info:focus-visible { outline: 2px solid var(--st-focus); outline-offset: 1px; }
+.mem-info__i { width: 14px; height: 14px; }
+.hw-metric .hw-label .mem-info { margin-inline-start: 2px; width: 16px; height: 16px; }
+.hw-metric .hw-label .mem-info__i { width: 12px; height: 12px; }
+.mem-pop { position: fixed; z-index: 60; min-width: 320px; max-width: min(400px, calc(100vw - 16px)); padding: 12px 14px;
+  border: 1px solid var(--st-line); border-radius: var(--st-r-lg); background: var(--st-surface); color: var(--st-ink);
+  box-shadow: var(--st-sh-pop); font-size: var(--st-fs-sm); line-height: var(--st-lh-tight); }
+.mem-pop__head { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding-bottom: 8px;
+  margin-bottom: 6px; border-bottom: 1px solid var(--st-line-soft); color: var(--st-ink-muted); }
+.mem-pop__head b { color: var(--st-ink); font-weight: var(--st-fw-semibold); font-variant-numeric: tabular-nums; }
+.mem-pop__row { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding: 3px 0; }
+.mem-pop__row b { font-weight: var(--st-fw-semibold); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mem-pop__row--lead { font-weight: var(--st-fw-medium); }
+.mem-pop__row--lead + .mem-pop__row--lead { margin-top: 4px; }
+.mem-pop__row--part { padding-inline-start: 12px; color: var(--st-ink-muted); }
+.mem-pop__row--part b { font-weight: var(--st-fw-regular); color: var(--st-ink-muted); }
+.mem-pop .u { color: var(--st-ink-soft); font-weight: var(--st-fw-regular); }

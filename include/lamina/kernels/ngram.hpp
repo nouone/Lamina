@@ -181,6 +181,8 @@ public:
     /// done.  Reports on stderr when done.
     bool start_ram_load(std::string& err);
     bool ram_ready() const;
+    /// Ram mode: the RAM the table takes (0 in the other modes, or before start_ram_load)
+    uint64_t ram_bytes() const;
     /// Ram mode: waits for start_ram_load's thread to finish (the table in RAM, or its failure reported); returns at
     /// once if no load is running.
     void wait_ram_load();

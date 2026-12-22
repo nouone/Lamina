@@ -61,6 +61,7 @@ struct NemoModel {
     std::vector<uint8_t> mtp_experts_host;    // host RAM for blk.40 MTP experts (keeps GPU 0 VRAM free for hot main
                                               // experts)
     size_t gpu0_expert_bytes = 0;             // gpu0_experts' size
+    size_t cpu_expert_bytes = 0;              // the RAM tier's experts (pinned_experts or cpu_experts)
     int n_gpu0_experts = 0;
     int n_gpu1_experts = 0;
     int n_cpu_experts = 0;

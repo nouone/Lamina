@@ -439,7 +439,74 @@ function memoryFigure(used, total, decimals = 1) {
 const shortCpu = (n) => String(n || "").replace(/\((?:R|TM)\)/gi, "").replace(/^(?:AMD|Intel)\s+/i, "")
   .replace(/\s+(?:\d+-Core\s+)?(?:Processor|CPU)\b.*$/i, "").replace(/\s+/g, " ").trim();
 
-function renderHardware(hw, st, experts) {
+// ---- what uses the RAM: an (i) beside its figure; its card from the server's own figures (the process's RAM, the
+// engine's parts of it), the rest of the RAM in use being other programs' and Windows'
+let memFacts = null, memOpen = null;   // memOpen: the anchor's data-mem while the card shows, pinned by a click or not
+const memInfo = (kind) => '<button type="button" class="mem-info" data-mem="' + kind + '" aria-label="What uses the RAM" ' +
+  'aria-describedby="mem-pop">' + icon("info", "st-icon mem-info__i") + '</button>';
+function memRows() {
+  const f = memFacts;
+  if (!f || !Number.isFinite(f.hw.ram_used)) return "";
+  const MiB = 1048576, used = f.hw.ram_used, own = f.hw.ram_lamina, eng = f.eng || {}, c = f.cache || {};
+  const row = (label, bytes, cls = "") => '<div class="mem-pop__row ' + cls + '"><span>' + esc(label) + '</span><b>' +
+    esc(gb(bytes)) + '<span class="u"> GB</span></b></div>';
+  let html = '<div class="mem-pop__head">RAM in use<b>' + esc(gb(used)) + '<span class="u"> of ' + esc(gb(f.hw.ram_total, 0)) + ' GB</span></b></div>';
+  if (Number.isFinite(own) && own > 0) {
+    const parts = [];
+    if (eng.arena_mib > 0) parts.push(["A copy of all experts, for the cards", eng.arena_mib * MiB]);
+    if (eng.ram_experts_mib > 0) parts.push(["Experts the CPU computes", eng.ram_experts_mib * MiB]);
+    if (eng.ple_ram_mib > 0) parts.push(["The model's embedding table", eng.ple_ram_mib * MiB]);
+    const chats = (c.parked_bytes || 0) + (c.ckpt_ram_bytes || 0);
+    if (chats > 0) parts.push(["Chat cache", chats]);
+    const rest = own - parts.reduce((t, p) => t + p[1], 0);
+    if (rest >= 0.05 * 1073741824) parts.push([parts.length ? "The rest of the model and buffers" : "The model and its buffers", rest]);
+    html += row("Lamina", own, "mem-pop__row--lead") + parts.map(([l, b]) => row(l, b, "mem-pop__row--part")).join("") +
+      row("Other programs and Windows", Math.max(0, used - own), "mem-pop__row--lead");
+  }
+  return html;
+}
+function memShow() {
+  const pop = $("mem-pop");
+  const anchor = memOpen && [...document.querySelectorAll('.mem-info[data-mem="' + memOpen.kind + '"]')].find((b) => b.offsetParent);
+  const html = anchor ? memRows() : "";
+  if (!html) { pop.hidden = true; return; }
+  pop.innerHTML = html;
+  pop.hidden = false;
+  const r = anchor.getBoundingClientRect(), w = pop.offsetWidth, h = pop.offsetHeight;
+  const left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left + r.width / 2 - 24));
+  const below = r.bottom + 8 + h <= window.innerHeight - 8;
+  pop.style.left = left + "px";
+  pop.style.top = (below ? r.bottom + 8 : Math.max(8, r.top - 8 - h)) + "px";
+}
+function memHide() { memOpen = null; $("mem-pop").hidden = true; }
+document.addEventListener("pointerover", (e) => {
+  const b = e.target.closest?.(".mem-info");
+  if (b && e.pointerType !== "touch" && !memOpen?.pinned) { memOpen = {kind: b.dataset.mem, pinned: false}; memShow(); }
+});
+document.addEventListener("pointerout", (e) => {
+  const b = e.target.closest?.(".mem-info");
+  if (b && !b.contains(e.relatedTarget) && memOpen && !memOpen.pinned && !b.matches(":focus-visible")) memHide();
+});
+document.addEventListener("focusin", (e) => {
+  const b = e.target.closest?.(".mem-info");
+  if (b && b.matches(":focus-visible") && !memOpen?.pinned) { memOpen = {kind: b.dataset.mem, pinned: false}; memShow(); }
+});
+document.addEventListener("focusout", (e) => {
+  if (e.target.closest?.(".mem-info") && memOpen && !memOpen.pinned) memHide();
+});
+document.addEventListener("click", (e) => {
+  const b = e.target.closest?.(".mem-info");
+  if (b) {
+    const same = memOpen?.pinned && memOpen.kind === b.dataset.mem;
+    if (same) memHide(); else { memOpen = {kind: b.dataset.mem, pinned: true}; memShow(); }
+  } else if (memOpen?.pinned && !e.target.closest?.("#mem-pop")) memHide();
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && memOpen) memHide(); });
+window.addEventListener("resize", () => { if (memOpen) memShow(); });
+window.addEventListener("scroll", () => { if (memOpen) memShow(); }, true);
+
+function renderHardware(hw, st, experts, eng, cache) {
+  memFacts = {hw, eng, cache};
   $("hardware-cpu").innerHTML = figure(hw.cpu, "%");
   $("hardware-cpu").title = [st.cpu_name, st.cores && fmt(st.cores) + " cores",
     st.threads && fmt(st.threads) + " threads"].filter(Boolean).join(" · ");
@@ -469,7 +536,7 @@ function renderHardware(hw, st, experts) {
   const loadBar = (util) => Number.isFinite(util) ? '<span class="gpu-load"><span class="gpu-load__track"><span class="gpu-load__fill" style="width:' +
     Math.min(100, Math.max(0, util)) + '%"></span></span><span class="gpu-load__pct">' + figure(util, "%") + '</span></span>' : "–";
   const cpu = {name: esc(shortCpu(st.cpu_name) || "CPU"), title: esc($("hardware-cpu").title),
-               memory: memoryOf(hw.ram_used, hw.ram_total, 0), load: loadBar(hw.cpu),
+               memory: memoryOf(hw.ram_used, hw.ram_total, 0) + memInfo("cpu"), load: loadBar(hw.cpu),
                // under 5%, a quiet "<5%" (the count in its tooltip): a few the cards dropped wait in RAM until a chat
                // picks one, which the next step moves to a card, so their count would only come and go
                experts: experts?.total > 0 && (experts.cpu || 0) < 0.05 * experts.total
@@ -498,7 +565,7 @@ function renderHardware(hw, st, experts) {
       '<td class="num gpu-experts">' + f.experts + '</td>' +
       '<td class="gpu-load-cell">' + f.load + '</td><td class="num">' + figure(g.temp, "°C") + '</td>' +
       '<td class="num">' + figure(g.power, "W") + '</td><td class="num pcie">' + f.link + '</td><td class="num pcie">' + rateFigure(g.pcie_rx_mb) + '</td></tr>';
-  }).join("") + (cpuRow ? '<tr style="--gpu-color: var(--st-warn)" title="' + cpu.title + '"><td><span class="gpu-ident"><span class="gpu-name"><span class="gpu-dot"></span><span class="gpu-model">' + cpu.name + '</span></span></span></td>' +
+  }).join("") + (cpuRow ? '<tr style="--gpu-color: var(--st-warn)"><td title="' + cpu.title + '"><span class="gpu-ident"><span class="gpu-name"><span class="gpu-dot"></span><span class="gpu-model">' + cpu.name + '</span></span></span></td>' +
       '<td><span class="hardware-memory">' + cpu.memory + '</span></td><td class="num gpu-experts">' + cpu.experts + '</td>' +
       '<td class="gpu-load-cell">' + cpu.load + '</td><td></td><td></td><td class="pcie"></td><td class="pcie"></td></tr>' : "") ||
     '<tr><td colspan="8" class="muted">GPU telemetry unavailable</td></tr>';
@@ -515,12 +582,13 @@ function renderHardware(hw, st, experts) {
       '<div class="gpu-card__row"><span class="gpu-card__muted">' + f.pcie + '</span>' +
       '<span class="gpu-card__nums"><span class="hw-label">Load</span> ' + f.load + '</span></div>' +
       '</div>';
-  }).join("") + (cpuRow ? '<div class="gpu-card" style="--gpu-color: var(--st-warn)" title="' + cpu.title + '">' +
-      '<div class="gpu-card__head"><span class="gpu-name"><span class="gpu-dot"></span><span class="gpu-model">' + cpu.name + '</span></span></div>' +
+  }).join("") + (cpuRow ? '<div class="gpu-card" style="--gpu-color: var(--st-warn)">' +
+      '<div class="gpu-card__head" title="' + cpu.title + '"><span class="gpu-name"><span class="gpu-dot"></span><span class="gpu-model">' + cpu.name + '</span></span></div>' +
       '<div class="gpu-card__row"><span class="hw-label">RAM</span><span class="gpu-card__val">' + cpu.memory + '</span></div>' +
       '<div class="gpu-card__row"><span class="hw-label">Experts in RAM</span><span class="gpu-card__val">' + cpu.experts + '</span>' +
       '<span class="gpu-card__nums"><span class="hw-label">Load</span> ' + cpu.load + '</span></div></div>' : "") ||
     '<div class="gpu-card muted">GPU telemetry unavailable</div>';
+  if (memOpen) memShow();   // the rows were drawn again: the card follows its (i), with the new figures
 }
 
 // Prefill's caption: the latest request that actually read something (1,024+ new tokens): a rate measured on a
@@ -650,7 +718,7 @@ function renderMonitor(live, hw, st, eng, last, requests, totals, kept, now) {
   const minTokens = live.cache?.min_tokens;   // before the counts below use it
   cacheMin = Number.isFinite(minTokens) && minTokens > 0 ? minTokens : null;
   renderModelSummary(live, eng, last, totals, now, requests.filter(cacheMiss).length, requests);
-  renderHardware(hw, st, live.experts);
+  renderHardware(hw, st, live.experts, eng, live.cache);
   const ctx = eng.max_context || 0;
   function cacheGauge(id, used, total) {   // a tier bar: its fill's width
     const fraction = total > 0 ? Math.min(1, Math.max(0, used / total)) : 0;
