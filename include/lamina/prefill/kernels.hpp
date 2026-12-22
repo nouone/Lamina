@@ -8,6 +8,7 @@
 #pragma once
 
 #include "lamina/core/geometry.hpp"
+#include "lamina/kernels/gr_read_row.hpp"
 #include "lamina/kernels/rope_scaling.hpp"
 
 #include <cstdint>
@@ -18,8 +19,8 @@ namespace lamina::prefill {
 /// xn[t, c*n_embd + d] = R[t,c,d] * rsqrt(mean_d R[t,c,:]^2 + eps) * w_norm[c*n_embd + d]; also its BF16 image.
 void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream,
              int shape = lamina::core::kShapeFlashNext);
-/// gr_norm without the FP32 rows: the row scales rs[t*4 + c] and the BF16 image; gr_mix_r reads R instead.
-void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream,
+/// gr_norm without the FP32 rows: the row scales and the BF16 image (gr_mix_r reads R instead), and the read's inject.
+void gr_norm_rs(const float* R, const lamina::kernels::GrReadRow& read, int64_t T, void* stream,
                 int shape = lamina::core::kShapeFlashNext);
 /// gr_mix with xn recomputed from R, rs and w_norm as gr_norm computes it (the same bits).
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
@@ -29,18 +30,18 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 void gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
               int shape = lamina::core::kShapeFlashNext);
-/// gr_write, then gr_norm_rs of the written rows with the next read's norm weights, R read once.
-void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm, float eps,
-                      float* rs, uint16_t* xn16, int64_t T, void* stream, const uint16_t* partial = nullptr,
-                      int shape = lamina::core::kShapeFlashNext);
+/// gr_write, then gr_norm_rs of the written rows for the next read, R read once (`inj` apart from read.parts).
+void gr_write_norm_rs(float* R, const float* bo, const float* inj, const lamina::kernels::GrReadRow& read, int64_t T,
+                      void* stream, const uint16_t* partial = nullptr, int shape = lamina::core::kShapeFlashNext);
 /// lo16[t, k] = bf16(silu(lo[t, k] / hc))
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, int shape = lamina::core::kShapeFlashNext);
 /// mixed[t, d] = mean_c xn[t, c, d] * sigmoid(gated[t, c, d]); FP32, BF16 and FP16 (any of them may be null).
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h = nullptr, int shape = lamina::core::kShapeFlashNext);
-/// R[t, c, d] += (bo[t, d] (+ partial[t, d], FP16)) * 2 sigmoid(inj[t, c] / hc)   (inj has row stride inj_ld)
-void gr_write(float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream,
-              const uint16_t* partial = nullptr, int shape = lamina::core::kShapeFlashNext);
+/// R[t, c, d] += (bo[t, d] (+ partial[t, d], FP16)) * 2 sigmoid(inject[t, c] / hc), `inj` the inject's parts
+/// (GrReadRow::parts)
+void gr_write(float* R, const float* bo, const float* inj, int64_t T, void* stream, const uint16_t* partial = nullptr,
+              int shape = lamina::core::kShapeFlashNext);
 /// R[t, c, :] = e[t, :] for all four streams (the embedding broadcast).
 void gr_broadcast(const float* e, float* R, int64_t T, void* stream, int shape = lamina::core::kShapeFlashNext);
 

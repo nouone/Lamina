@@ -8,6 +8,7 @@
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/layer_split.hpp"
+#include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/weight_arena.hpp"
 #include "lamina/gemma4/geometry.hpp"
 #include "lamina/gemma4/kernel_sizes.hpp"
@@ -16,6 +17,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -49,6 +51,7 @@ struct Layer {
     K::NativeExpertLayout gl;
     uint8_t* experts = nullptr;   // n_expert blobs, `stride` bytes apart
     size_t stride = 0;
+    bool in_ram = false;   // the experts in pinned RAM (Model::ram_experts), `experts` the cards' mapped address
     // the per-layer input (E2B, E4B): x += rms(ple_proj(gelu(ple_gate x) * the layer's input)) * ple_norm
     Mat ple_gate, ple_proj;
     const float* ple_norm = nullptr;
@@ -84,12 +87,15 @@ struct Model {
     // per_layer_model_proj [n_embd -> n_ple n_layers] and its norm [n_ple]
     Mat ple, ple_model;
     lamina::core::Mapped<uint8_t> ple_host;
+    std::deque<lamina::core::Mapped<uint8_t>> ram_experts;   // the experts of the layers that keep them in RAM
     size_t ple_row = 0;
     const float* ple_model_norm = nullptr;
     Drafter drafter;
-    std::vector<int32_t> end_ids;   // the tokens an answer ends with (eos, <turn|>, the file's end ids)
-    int32_t image_pad = -1;         // <|image|>: a picture's cells in a prompt (the server writes one a row)
-    double gib = 0;                 // the weights' GiB on the GPUs
+    bool kv_q8 = false;               // --kv q8_0 (set before load): the full layers' K and V in q8_0 rows, else FP16
+    std::vector<int32_t> end_ids;     // the tokens an answer ends with (eos, <turn|>, the file's end ids)
+    int32_t image_pad = -1;           // <|image|>: a picture's cells in a prompt (the server writes one a row)
+    lamina::core::ChatGrammar chat;   // the chat's messages, where a read takes the prompt cache's checkpoints
+    double gib = 0;                   // the weights' GiB on the GPUs
     // the layer split: each stage's GPU and the layer after its last, in order (one GPU: one stage); the last holds
     // the embedding (the head's too), the final norm and the drafter
     std::vector<int> stage_dev;

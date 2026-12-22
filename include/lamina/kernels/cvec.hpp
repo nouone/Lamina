@@ -9,9 +9,10 @@
 // with the layer's two vectors [a, u]: the additive mode's vector in `a` (u zero), or the projection
 // h - s (h . v) v of a unit direction v at strength s as u = sqrt(s) v (a zero).  Before it, the layer's pending FFN
 // write R += (bo + partial) * 2 sigmoid(inj / hc), with the arithmetic of the read that would otherwise fold it in;
-// after it, optionally, the next read's norm as the prompt path's gr_write_norm_rs computes it (the row scales and the
-// BF16 image of the normalized rows, by its thread mapping and sums).
+// after it, optionally, the next read's norm and inject, bitwise the prompt path's gr_write_norm_rs's.
 #pragma once
+
+#include "lamina/kernels/gr_read_row.hpp"
 
 #include <cstdint>
 
@@ -24,13 +25,9 @@ struct CvecRows {
     /// The layer's FFN write, applied first; null `bo`: R holds the layer's output already.
     const float* bo = nullptr;           ///< T rows of n_embd
     const uint16_t* partial = nullptr;   ///< FP16, T rows of n_embd added to bo (the second GPU's sums), or null
-    const float* inj = nullptr;          ///< T rows of `inj_ld`, the first hc of each used
-    int64_t inj_ld = 0;
-    /// The next read's norm (null `w_norm`: none): rs[t * hc + c] and xn16 = bf16(h * rs * w_norm[c]).
-    const float* w_norm = nullptr;   ///< hc rows of n_embd
-    float eps = 0.0f;
-    float* rs = nullptr;
-    uint16_t* xn16 = nullptr;
+    const float* inj = nullptr;          ///< T rows of hc, or of kGrInjectParts with `inj_parts`
+    bool inj_parts = false;              ///< `inj` holds the parts a prompt's norm kernels left (GrReadRow::parts)
+    GrReadRow read;                      ///< the next read's norm and inject (null `w_norm`: none)
 };
 
 /// The kernel's geometry: a compiled shape's n_embd, 2560 or 2048 (the hyper-connection kernels' own).

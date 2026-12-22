@@ -457,11 +457,12 @@ std::vector<MediaRef> media_of(const json& messages) {
 
 json effort_kwargs(const json& value) {
     // Qwen's levels low, medium, high and xhigh (Flash-Next's template reads high as xhigh, its default; Qwen4's high
-    // is its default and xhigh above it), enable_thinking=false for none; a template's own: ChatForm::kwargs
+    // is its default and xhigh above it), enable_thinking=false for none (Hy4-flash's template's no_think too); a
+    // template's own: ChatForm::kwargs
     static const std::map<std::string, std::string> effort = {
-        {"none", ""},       {"off", ""},      {"minimal", ""},      {"disabled", ""},
-        {"false", ""},      {"low", "low"},   {"medium", "medium"}, {"high", "high"},
-        {"xhigh", "xhigh"}, {"max", "xhigh"}, {"maximum", "xhigh"}};
+        {"none", ""},     {"off", ""},        {"minimal", ""},  {"disabled", ""},
+        {"false", ""},    {"no_think", ""},   {"low", "low"},   {"medium", "medium"},
+        {"high", "high"}, {"xhigh", "xhigh"}, {"max", "xhigh"}, {"maximum", "xhigh"}};
     if (value.is_null() || (value.is_string() && value.get_ref<const std::string&>().empty())) return json::object();
     if (value.is_boolean() && !value.get<bool>()) return {{"enable_thinking", false}};
     // str(value).strip().lower(); the message shows repr(value)

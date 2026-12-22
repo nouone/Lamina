@@ -57,6 +57,10 @@ struct ModelFacts {
     /// whose cells Gemma 4's drafter reads (a layer split's last card takes it and those after it), and whether its
     /// layers stay on one GPU (E2B, E4B: gemma4::one_card)
     std::vector<uint64_t> layer_cell_bytes, layer_state_bytes;
+    /// ... the cells' bytes in q8_0 rows (--kv q8_0: Gemma 4's full layers, NemoChonk's K and V; empty: the path
+    /// keeps FP16 alone), and a cell's of every layer
+    std::vector<uint64_t> layer_cell_bytes_q8;
+    uint64_t cell_bytes_q8 = 0;
     /// NemoChonk: a layer's routed experts' bytes (in layer_bytes too), which the engine keeps in pinned RAM where its
     /// cards do not hold the model, and a window's stage of them on a card where any does (a window's routed blobs:
     /// nemochonk::ram_stage_bytes over a layer's blob of the experts' bytes / n_expert)

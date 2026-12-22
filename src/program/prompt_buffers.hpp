@@ -124,9 +124,10 @@ struct PromptBuffers {
     /// After it: the lent slots refilled.
     bool give_back(lamina::core::ExpertSource& src, std::string& err);
     /// After it, through the tiers of the loans' GPUs (null or off: give_back_loans of those): what the lent slots
-    /// take back (refill_plan, `routed` the prompt's counts) goes out as their moves at once, each admitted as it
-    /// lands while the first windows run (the refill held a prompt up 0.12 s after 2K tokens, 0.31 s after 16K: the
-    /// 3090's share over its x4 link, then the 5070 Ti's).
+    /// take back (refill_plan, `routed` the prompt's counts) is queued as their moves, which go out between and beside
+    /// the windows (AdaptiveTier::refill), each admitted as it lands.  Sent at once they held up the first windows,
+    /// whose transfers waited behind them: 20-160 ms to the first token after 2K-16K tokens, as much to the second
+    /// window.  LAMINA_REFILL_BY_WINDOW=0 sends them so (an A/B).
     /// `gbps_of`: a card's link, the probe's GB/s (the refill's batches).
     bool give_back_tiers(lamina::core::AdaptiveTier* t1, lamina::core::AdaptiveTier* t2, lamina::core::AdaptiveTier* t3,
                          const std::vector<uint32_t>* routed, lamina::core::ExpertSource& src,

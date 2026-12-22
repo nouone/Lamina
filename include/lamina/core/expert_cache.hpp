@@ -26,8 +26,8 @@ namespace lamina::core {
 inline constexpr int32_t kNotResident = -1;
 
 /// --expert-profile builtin: the profile of the model's shape among those built into the programs
-/// (data/expert-profiles: Qwen3.8-Flash-Next's 48 x 512, Inkling 2 Mini's 24 x 128), the one --serve starts from
-/// when no profile is named.
+/// (data/expert-profiles: Qwen3.8-Flash-Next's 48 x 512, Qwen4-35B-A3B's 40 x 256, Inkling 2 Mini's 24 x 128;
+/// Hy4-flash's in the hy4 path's own format), the one --serve starts from when no profile is named.
 inline constexpr const char* kBuiltinExpertProfile = "builtin";
 /// Its bytes (a profile file's); empty when no built-in profile ranks a model of that shape.
 std::string_view builtin_expert_profile(int64_t n_layers, int64_t n_expert);

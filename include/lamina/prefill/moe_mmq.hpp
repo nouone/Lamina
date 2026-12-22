@@ -51,6 +51,15 @@ void quantize(const float* x, const int32_t* ids, void* xq, int ggml_type, int64
 void quantize_f16(const uint16_t* x, const int32_t* ids, void* xq, int ggml_type, int64_t cols, int64_t ld,
                   int64_t rows, void* stream, const float* signs = nullptr);
 
+/// Bytes of one row of quantize_rows_f16: its `cols` values padded to 512, in q8_1.
+size_t q8_row_bytes(int64_t cols);
+/// quantize_f16 of rows 0 .. rows - 1 with each row's blocks together, q8_row_bytes apart: a token's row rounded once
+/// for every expert that takes it (each weight type of one ds_layout reads the same), on this GPU or another.
+void quantize_rows_f16(const uint16_t* x, void* out, int ggml_type, int64_t cols, int64_t ld, int64_t rows,
+                       void* stream, const float* signs = nullptr);
+/// quantize_f16's output for rows ids[i] from quantize_rows_f16's rows, copied.
+void gather_q8_rows(const void* q8_rows, const int32_t* ids, void* xq, int64_t cols, int64_t rows, void* stream);
+
 /// Entries the row map (Product::ids) takes for a launch over up to `total_rows` rows: each tile, the product's and
 /// the stream-k fixup's, copies its J ids (J up to 128) from its first row, so a launch reads up to 127 entries past
 /// its rows.  Rows are written through the first total_rows entries alone: the others are only read.
@@ -87,9 +96,9 @@ struct Product {
     const float* scale = nullptr;   ///< quantize()'s row scales, where native_fp4(type)
 };
 
-/// Product::tab can read [w_rows, w_cols] matrices of `ggml_type` in place: this build has its pointer-table MMQ
-/// for the type (moe_mmq_tab.cuh: the gate/up and down types of the configs' files) and the rows are a multiple of
-/// 128.  The matrix needs tab_overread bytes after it.
+/// Product::tab can read [w_rows, w_cols] matrices of `ggml_type` in place: MMQ takes a base address per expert in
+/// this build (the ggml overlay's, cmake/lamina_ggml_tq_overlay.cmake), the type is one of the configs' files'
+/// gate/up and down types and the rows are a multiple of 128.  The matrix needs tab_overread bytes after it.
 bool tab_takes(int ggml_type, int64_t w_rows, int64_t w_cols);
 /// Bytes past a matrix of w_cols columns that MMQ's k loop reads on the current device: its steps (256 values for
 /// the configs' types) run past each row's end, the last row's past the matrix (down's 640 columns: 128 values,

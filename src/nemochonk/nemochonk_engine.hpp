@@ -57,7 +57,8 @@ namespace MMQ = lamina::prefill::mmq;
 using Clock = std::chrono::steady_clock;
 #define CK(x) LAMINA_CK(x)
 
-/// An attention block's cells on its card: K and V [cap][head_dim], the indexer's keys [cap][idx_dim], all F16
+/// An attention block's cells on its card: K and V [cap][head_dim] (F16, or q8_0 rows with --kv q8_0), the indexer's
+/// keys [cap][idx_dim] in F16
 struct AttnCells {
     __half *k = nullptr, *v = nullptr, *ik = nullptr;
 };
@@ -107,6 +108,8 @@ struct Card {
     float* logits = nullptr;
     int32_t* pick = nullptr;
     void* argmax_scratch = nullptr;
+    float* pick_prob = nullptr;     // the draft head's pick's probability under it (--spec-min-p) ...
+    void* prob_scratch = nullptr;   // ... and its sums' scratch
     // the MTP block (the last card's): its rows' input [embedding | h] and x, the trunk's normed output of the rows it
     // has yet to read and of the last kept row (hpend), the draft chain's seed (its last row's normed output); its
     // rows' position and tokens
@@ -128,8 +131,9 @@ struct Card {
     void* mq_hq = nullptr;
     cudaGraphExec_t gx[2][2][kMaxT + 1] = {};   // a window's part: [verify][the indexer picks][rows]
     cudaGraphExec_t gc[kMaxT + 1] = {};         // a verify window's kept rows into its DeltaProduct states: [rows]
-    // the MTP block's rows: [chained][the indexer picks][the draft head over the whole vocabulary][rows]
-    cudaGraphExec_t gm[2][2][2][kMaxT + 1] = {};
+    // the MTP block's rows: [chained][the indexer picks][the draft head over the whole vocabulary][the floor's
+    // probability][rows]
+    cudaGraphExec_t gm[2][2][2][2][kMaxT + 1] = {};
 };
 
 struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
@@ -144,6 +148,8 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     bool vision = false;                                // --vision: GENI requests' pictures
     const lamina::program::ImageCells* img = nullptr;   // the request's pictures (null: none)
     int drafts = 0;                                     // drafts a step (the MTP block's: 0 without it)
+    float spec_min_p = 0.f;                             // --spec-min-p: a sampled request's draft_min_p
+    float draft_min_p = 0.f;   // the request's: the chain ends where the drafts' joint probability falls below it
     const Model* m = nullptr;
     int64_t ctx = 0;                // the attention layers' cells
     int tmax = kMaxT;               // rows a forward takes: a prompt chunk's, at least a window's
@@ -226,7 +232,11 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// The rows the MTP block has yet to read, read (before a forward of the trunk, or a copy of the state)
     void mtp_settle();
     /// Up to n drafts after token `tok` (decided, not processed: its position is pos), the MTP block's greedy chain
+    /// while their joint probability stays at draft_min_p or above; the block reads the rows it has yet to read and
+    /// tok's whatever n (0: none drafted)
     std::vector<int32_t> draft(int32_t tok, int n);
+    /// The chain's next draft (host): its pick, -1 where the floor ends the chain (`joint`: the drafts' so far)
+    int32_t next_draft(double& joint);
     /// The draft head over the first `first` token ids and the special tokens (0: the whole vocabulary)
     void draft_vocab(int64_t first);
     /// The draft head on the chain's seed: its pick among `vocab`'s tokens
@@ -239,37 +249,35 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// A verify window's first n rows into the DeltaProduct states (each card's layers: commit_part)
     void commit(int n);
     void commit_part(int n);
-    /// One drafted window after `tok`, the token at `pos` (decided, not processed): up to n drafts, the window
-    /// [tok, drafts] through the model, row k's token by the request's chain `sp` at position pos + 1 + k (after
-    /// tail[0..n_tail), the text before tok, and the window's tokens before it) while it matches draft k, each kept
-    /// one passed to `keep` (false: stop there).  The state then ends after tok and the kept drafts; `next` is the
-    /// token after them (the first pick that is no draft, -1 for a non-finite row, -2 where `keep` stopped).
+    /// A window after `tok`, the token at `pos` (decided, not processed; draft(tok, n) called for it): [tok, drafts]
+    /// through the model, row k's token by the request's chain `sp` at position pos + 1 + k (after tail[0..n_tail),
+    /// the text before tok, and the window's tokens before it) while it matches draft k, each kept one passed to
+    /// `keep` (false: stop there).  The state then ends after tok and the kept drafts; `next` is the token after them
+    /// (the first pick that is no draft, -1 for a non-finite row, -2 where `keep` stopped).
     struct Window {
-        std::vector<int32_t> drafts;
         int kept = 0;
         int32_t next = -1;
     };
     template <class Keep>
-    Window drafted(int32_t tok, int n, const lamina::kernels::SamplerParams& sp, const int32_t* tail, int64_t n_tail,
-                   Keep keep) {
+    Window verify(int32_t tok, const std::vector<int32_t>& drafts, const lamina::kernels::SamplerParams& sp,
+                  const int32_t* tail, int64_t n_tail, Keep keep) {
         Window w;
         const int64_t P = pos;
-        w.drafts = draft(tok, n);
         std::vector<int32_t> win{tok};
-        win.insert(win.end(), w.drafts.begin(), w.drafts.end());
+        win.insert(win.end(), drafts.begin(), drafts.end());
         const int T = (int) win.size();
         put_tokens(win.data(), T);
         forward(T, T, true);
         int32_t picks[kMaxT];
         sampler.pick(sp, logits, T, (int) m->g.n_vocab, P + 1, tail, n_tail, win.data(), st, picks);
-        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, w.drafts, keep);
+        const lamina::spec::Accepted a = lamina::spec::accept_drafts(picks, drafts, keep);
         w.kept = a.kept;
         w.next = a.stopped ? -2 : a.next;
         keep_rows(win, w.kept + 1);
         return w;
     }
     /// After a window: its first n rows kept (the DeltaProduct states take them, the position moves past them), the
-    /// MTP block's rows of them pending (mtp_settle, or the next draft's first forward)
+    /// MTP block's rows of them pending where it drafts (mtp_settle, or the next draft's first forward)
     void keep_rows(const std::vector<int32_t>& win, int n);
 
     // ---- sampling (the last card's)
@@ -286,8 +294,11 @@ struct Engine : Card, lamina::core::SplitCards<Engine, Card> {
     /// The states to or from `host` in state_bytes' layout, queued on each card's stream: the end of them in `host`
     uint8_t* states_copy(uint8_t* host, bool to_host);
     /// The attention blocks' cells: a copy of cells [lo, held) holds each block's K, V and indexer keys in turn
-    uint64_t kv_bytes(int64_t cells) const;
-    bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host);
+    /// A parked copy's bytes for `cells` cells, card `card`'s share alone where given
+    uint64_t kv_bytes(int64_t cells, int card = -1) const;
+    /// Cells [lo, hi) between the cards and `host` (or another card's memory) in a parked copy's layout of `held`
+    /// cells, card `card`'s layers alone where given (the cards' shares one after another: the whole copy's layout)
+    bool kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card = -1);
     void kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, uint8_t* out) const;
     const std::vector<float>* end_logits = nullptr;   // a prompt's end's logits, which its checkpoint keeps
     bool logits_held = false;                         // the state brought back held them ...

@@ -15,7 +15,6 @@
 #include "lamina/core/run_owned.hpp"
 #include "lamina/nemochonk/kernel_limits.hpp"
 #include "lamina/nemochonk/split.hpp"
-#include "lamina/platform/text.hpp"
 #include "lamina/platform/units.hpp"
 
 #include <cuda_runtime.h>
@@ -121,8 +120,8 @@ void mtp_block(Loader& L, const Geometry& g, Mtp& y) {
     y.shnorm = L.vec(p + "nextn.shared_head_norm.weight");
 }
 
-/// Layer l's routed experts as native blobs [up | down] (no gate rows: ExpertAct::relu2), uploaded as they are filled;
-/// with `ram`, into that pinned RAM, mapped for every card, the kernels reading them across the bus
+/// Layer l's routed experts as native blobs [up | down] (no gate rows: ExpertAct::relu2), on the current device or in
+/// `ram` (CardLoader::expert_blobs)
 bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, lamina::core::Mapped<uint8_t>* ram, std::string& err) {
     const std::string p = lamina::block_prefix(l);
     const lamina::TensorInfo* tu = L.find(p + "ffn_up_exps.weight");
@@ -132,36 +131,11 @@ bool experts(Loader& L, const Geometry& g, int64_t l, Layer& y, lamina::core::Ma
     y.gl.act = K::ExpertAct::relu2;
     y.gl.act_beta = kReluClamp;
     y.stride = lamina::core::expert_stride(y.gl.gu_type, y.gl.d_type, y.gl.bytes, kExpertAlign);
-    const uint8_t* up = L.host(p + "ffn_up_exps.weight");
-    const uint8_t* dn = L.host(p + "ffn_down_exps.weight");
-    const size_t up_bytes = y.gl.down_off, dn_bytes = y.gl.bytes - y.gl.down_off;
-    const auto fill = [&](size_t e, uint8_t* blob) {
-        std::memcpy(blob, up + e * up_bytes, up_bytes);
-        std::memcpy(blob + up_bytes, dn + e * dn_bytes, dn_bytes);
-        std::memset(blob + y.gl.bytes, 0, y.stride - y.gl.bytes);
-    };
-    // (MMQ's k loop reads past the last expert's down rows: zeros there, as after every weight)
-    const size_t all = (size_t) g.n_expert * y.stride + lamina::kWeightPad;
-    if (ram != nullptr) {
-        if (!ram->alloc(all, cudaHostAllocMapped | cudaHostAllocPortable)) {
-            err = "the pinned RAM for a layer's experts (" + gib_text(all) + " GiB) was refused";
-            return false;
-        }
-        for (size_t e = 0; e < (size_t) g.n_expert; ++e) fill(e, ram->h + e * y.stride);
-        y.experts = ram->d;
-        y.in_ram = true;
-        return true;
-    }
-    y.experts = L.arena.take((uint64_t) all);
-    CK(cudaMemset(y.experts + (size_t) g.n_expert * y.stride, 0, lamina::kWeightPad));
-    L.bytes += (uint64_t) g.n_expert * y.stride;
-    return lamina::core::upload_filled(
-        y.experts, (size_t) g.n_expert, y.stride,
-        [&](size_t e, uint8_t* stage, std::string&) {
-            fill(e, stage);
-            return true;
-        },
-        "Mistral 5 Nano's experts", err);
+    y.experts =
+        L.expert_blobs(p + "ffn_up_exps.weight", y.gl.down_off, p + "ffn_down_exps.weight", y.gl.bytes - y.gl.down_off,
+                       (size_t) g.n_expert, y.stride, ram, "Mistral 5 Nano's experts", err);
+    y.in_ram = ram != nullptr;
+    return y.experts != nullptr;
 }
 
 /// The embedding in pinned RAM the GPU maps: a forward reads a row a token (3.3 KiB) across the bus, and its 0.8 GiB
@@ -184,98 +158,45 @@ bool embedding_table(Loader& L, Model& m) {
     return true;
 }
 
-/// A layer split's bytes by the context: each layer's weights, the last GPU's (the head, the logits, the MTP block
-/// and its buffers), each GPU's free VRAM less its reserve; at a context, each layer's cells or state beside its
-/// weights, the MTP block's cells, and each GPU's room past the engine's buffers there (Engine::card_bytes at a prompt
-/// chunk's rows)
-struct SplitBytes {
-    const Model* m = nullptr;
-    std::vector<uint64_t> weights, experts, room;   // (a layer's routed experts' bytes, in its weights too)
-    uint64_t last = 0, mtp_cell = 0;
-    int chunk = 0;
-    std::vector<char> ram;   // [layer]: its experts stay in RAM
-    uint64_t last_at(int64_t cells) const { return last + mtp_cell * (uint64_t) cells; }
-    std::vector<uint64_t> cost_at(int64_t cells) const {
-        std::vector<uint64_t> c = weights;
-        for (size_t l = 0; l < c.size(); ++l) {
-            c[l] += layer_context_bytes(m->g, (int64_t) l, cells);
-            if (ram[l]) c[l] -= experts[l];
-        }
-        return c;
-    }
-    std::vector<uint64_t> room_at(int64_t cells) const {
-        const uint64_t buffers = Engine::card_bytes(*m, chunk, cells);
-        std::vector<uint64_t> r;
-        for (const uint64_t b : room) r.push_back(b > buffers ? b - buffers : 0);
-        return r;
-    }
-    /// The window's stage layer l's card takes where its experts stay in RAM
-    uint64_t stage_of(size_t l) const {
-        return ram[l] ? ram_stage_bytes(m->g, experts[l] / (uint64_t) m->g.n_expert) : 0;
-    }
-    /// The planner's split at `cells` where each of its cards holds its layers (overflow), else none
-    std::vector<int> split_at(int64_t cells) const {
-        // (the head's card takes a layer at least.) The layers in RAM are the last MoE ones, so the last card's share
-        // counts their stage: left out, the split fills that card to its room and the stage then overflows it.
-        uint64_t stage = 0;
-        for (size_t l = 0; l < ram.size(); ++l) stage = std::max(stage, stage_of(l));
-        std::vector<int> ends = lamina::core::split_stages(cost_at(cells), room_at(cells), last_at(cells) + stage,
-                                                           (int) weights.size() - 1);
-        return !ends.empty() && overflow(ends, cells) < 0 ? ends : std::vector<int>{};
-    }
-    /// The first of the stages `ends` whose card does not hold its layers at `cells` (and a window's stage where any
-    /// of them keeps its experts in RAM), -1: none
-    int overflow(const std::vector<int>& ends, int64_t cells) const {
-        const std::vector<uint64_t> c = cost_at(cells), r = room_at(cells);
-        int lo = 0;
-        for (size_t s = 0; s < ends.size(); ++s) {
-            uint64_t need = s + 1 == ends.size() ? last_at(cells) : 0, stage = 0;
-            for (int l = lo; l < ends[s]; ++l) {
-                need += c[(size_t) l];
-                stage = std::max(stage, stage_of((size_t) l));
-            }
-            if (need + stage > r[s]) return (int) s;
-            lo = ends[s];
-        }
-        return -1;
-    }
-    /// One more layer's experts in RAM: the last MoE layer of [lo, hi) whose experts are on its card; false: none
-    bool more_ram(int lo, int hi) {
-        for (int l = hi; l-- > lo;)
-            if (experts[(size_t) l] > 0 && !ram[(size_t) l]) return ram[(size_t) l] = 1, true;
-        return false;
-    }
-};
-
-SplitBytes split_bytes(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file, const Model& m,
-                       const Placement& where, const std::vector<int>& devs) {
-    const int nl = (int) m.g.n_layers;
-    SplitBytes b;
-    b.m = &m;
-    b.chunk = std::max(kMaxT, where.chunk);
-    b.weights.assign((size_t) nl, 0);
-    b.experts.assign((size_t) nl, 0);
-    b.ram.assign((size_t) nl, 0);
-    b.last = (uint64_t) kMaxT * m.g.n_vocab * sizeof(float);   // (the logits)
+/// A layer split's bytes (RamSplit): each layer's weights and its cells or state, the last GPU's (the head, the logits,
+/// the MTP block, its buffers and its cells), each GPU's free VRAM less its reserve, the engine's buffers there at a
+/// context (Engine::card_bytes at a prompt chunk's rows)
+lamina::core::RamSplit split_bytes(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file, const Model& m,
+                                   const Placement& where, const std::vector<int>& devs) {
+    const Geometry& g = m.g;
+    const size_t nl = (size_t) g.n_layers;
+    lamina::core::RamSplit b;
+    b.weights.assign(nl, 0);
+    b.per_cell.assign(nl, 0);
+    b.experts.assign(nl, 0);
+    b.ram.assign(nl, 0);
+    b.n_expert = std::max<int64_t>(1, g.n_expert);
+    b.window = window_blobs(g);
+    b.last_from = (int) nl - 1;
+    b.last = (uint64_t) kMaxT * g.n_vocab * sizeof(float);   // (the logits)
     for (size_t si = 0; si < gm.size(); ++si)
         for (const lamina::TensorInfo& t : gm.shard(si).tensors()) {
             if (t.name == "token_embd.weight") continue;   // (pinned RAM)
             const uint64_t n = lamina::tensor_payload_bytes(t);
             const int64_t l = lamina::block_layer(t.name);
-            if (l >= 0 && l < nl) {
+            if (l >= 0 && l < (int64_t) nl) {
                 b.weights[(size_t) l] += n;
                 if (is_experts(t.name)) b.experts[(size_t) l] += n;
             } else if (l < 0 || mtp_file == &gm) b.last += n;   // (the file's MTP block where it drafts)
         }
+    const int chunk = std::max(kMaxT, where.chunk);
     if (mtp_file != nullptr) {   // (a head's file: its block alone, the trunk's embedding and head read)
         if (mtp_file != &gm)
             for (const lamina::TensorInfo& t : mtp_file->shard(0).tensors())
                 if (lamina::block_layer(t.name) >= 0) b.last += lamina::tensor_payload_bytes(t);
-        b.mtp_cell = cell_bytes(m.g);
-        b.last += mtp_buffer_bytes(m.g.n_embd, b.chunk);
-        for (size_t l = Engine::window_slots(m.g, b.chunk); l < b.weights.size(); ++l)
-            if (!m.g.attn((int64_t) l)) b.weights[l] += gdp_window_bytes(m.g);
+        b.last_cell = cell_bytes(g, m.kv_q8);
+        b.last += mtp_buffer_bytes(g.n_embd, chunk);
     }
+    for (size_t l = 0; l < nl; ++l) {
+        if (g.attn((int64_t) l)) b.per_cell[l] = cell_bytes(g, m.kv_q8);
+        else b.weights[l] += layer_state_bytes(g) + (l >= Engine::window_slots(g, chunk) ? gdp_window_bytes(g) : 0);
+    }
+    b.buffers = [&m, chunk](int64_t cells) { return Engine::card_bytes(m, chunk, cells); };
     for (size_t i = 0; i < devs.size(); ++i) {
         CK(cudaSetDevice(devs[i]));
         size_t fr = 0, tot = 0;
@@ -305,20 +226,13 @@ bool plan_stages(const lamina::GgufModel& gm, const lamina::GgufModel* mtp_file,
         fixed = lamina::core::counted_stages(where.split, devs.size(), nl, nl - 1, err);
         if (fixed.empty()) return false;
     }
-    SplitBytes b = split_bytes(gm, mtp_file, m, where, devs);
-    const auto split_at = [&](int64_t cells) {
-        return fixed.empty() ? b.split_at(cells) : b.overflow(fixed, cells) < 0 ? fixed : std::vector<int>{};
-    };
-    const int64_t floor = where.ctx > 0 ? where.ctx : std::min(kRamPlanCells, g.n_ctx);
-    while (split_at(floor).empty()) {
-        const int s = fixed.empty() ? -1 : b.overflow(fixed, floor);
-        if (!(s < 0 ? b.more_ram(0, nl) : b.more_ram(s == 0 ? 0 : fixed[(size_t) s - 1], fixed[(size_t) s]))) break;
-    }
+    lamina::core::RamSplit b = split_bytes(gm, mtp_file, m, where, devs);
+    b.fill_ram(fixed, where.ctx > 0 ? where.ctx : std::min(kRamPlanCells, g.n_ctx));
     for (int l = 0; l < nl; ++l) m.layers[(size_t) l].in_ram = b.ram[(size_t) l] != 0;
-    const auto holds = [&](int64_t c) { return !split_at(c).empty(); };
+    const auto holds = [&](int64_t c) { return !b.ends_at(fixed, c).empty(); };
     const int64_t cells =
         where.ctx > 0 ? where.ctx : std::max(kCellGrain, lamina::core::most_cells(kCellGrain, g.n_ctx, holds));
-    const std::vector<int> ends = split_at(cells);
+    const std::vector<int> ends = b.ends_at(fixed, cells);
     if (ends.empty()) {
         uint64_t need = b.last_at(cells);
         for (const uint64_t c : b.cost_at(cells)) need += c;
@@ -399,6 +313,11 @@ bool load(const std::string& path, Model& m, const Placement& where, const MtpSo
     if (!err.empty()) return false;
     m.float_mats = has_float16_matrix(gm) || (head && has_float16_matrix(*head));
     m.image_pad = (int32_t) gm.meta().token_id(std::string(kImagePad));
+    // a message is its tags around its text, an answer the text after a user's or a tool's message up to kEos
+    const auto tag = [&](std::string_view t) { return (int32_t) gm.meta().token_id(std::string(t)); };
+    m.chat.starts = {tag(kSystem), tag(kInst), tag(kResults), tag(kTools), tag(kSettings)};
+    m.chat.ends = {tag(kSystemEnd), tag(kInstEnd), tag(kEos), tag(kResultsEnd), tag(kToolsEnd), tag(kSettingsEnd)};
+    m.chat.bos = tag(kBos);
     if (!plan_stages(gm, mtp_file, m, where, err)) return false;
     const auto in_ram = [&] {
         return std::any_of(m.layers.begin(), m.layers.end(), [](const Layer& y) { return y.in_ram; });
@@ -461,18 +380,7 @@ bool load(const std::string& path, Model& m, const Placement& where, const MtpSo
         std::fprintf(stderr, "lamina: layers %d-%d on GPU %d, %.2f GiB%s\n", m.stages.begin(s),
                      m.stages.end[(size_t) s] - 1, m.stages.dev[(size_t) s],
                      (double) stage_bytes[(size_t) s] / (double) lamina::kGiB, s + 1 == S ? " with the head" : "");
-    if (!m.ram_experts.empty()) {
-        double ram = 0;
-        std::vector<int64_t> held;
-        for (int64_t l = 0; l < g.n_layers; ++l)
-            if (m.layers[(size_t) l].in_ram) {
-                held.push_back(l);
-                ram += (double) g.n_expert * (double) m.layers[(size_t) l].stride;
-            }
-        std::fprintf(stderr,
-                     "lamina: the experts of layers %s in pinned RAM, %.2f GiB, read across their cards' links\n",
-                     lamina::platform::ranges_text(held).c_str(), ram / (double) lamina::kGiB);
-    }
+    lamina::core::say_ram_experts(m.layers, g.n_expert);
     if (m.mtp.on())
         std::fprintf(stderr, "lamina: the MTP block drafts%s%s\n", head ? ", from " : " (the model file's)",
                      head ? mtp.head.c_str() : "");

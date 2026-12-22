@@ -9,10 +9,11 @@
 // the median of 25 runs, the rate in int8-equivalent TOPS (2 x rows x out x in) and in weight GB/s.  Default R: 160
 // (an 8K chunk: 8192 x 10 / 512), 320 (16K), 626 (32K).
 //
-//     mmq_expert_bench --dump <file> [remote 0|1] [gate/up type] [down type]
+//     mmq_expert_bench --dump <file> [remote 0|1] [gate/up type] [down type] [experts a batch]
 //
 // A chunk's real routing: the rows of each layer's experts as experts.cpp batches them (consecutive ids, at most 16
-// experts and 8,192 rows a batch; an expert of more rows left out: the engine multiplies it in FP16), from a dump of
+// experts, or the size given, and 8,192 rows a batch; an expert of more rows left out: the engine multiplies it in
+// FP16), from a dump of
 // "<remote> <layer> <t_begin> <experts> <rows ...>" lines (the first call of each layer and runner), against the same
 // experts ordered by row count first (descending); the gate/up and down products of all layers, the median of 9 runs.
 // Each order also with its batches of experts of at most 8 rows on the verify windows' grouped kernel
@@ -141,20 +142,20 @@ double run_case(const Case& c, int R, std::mt19937& rng, float* ms_out) {
     return 2.0 * T * (double) c.rows * c.cols / (ms * 1e9);
 }
 
-// one layer's batches: [first expert, last + 1) of `rows` in the given order
-std::vector<std::pair<size_t, size_t>> batches_of(const std::vector<int>& rows) {
+// one layer's batches: [first expert, last + 1) of `rows` in the given order, at most `most` experts each
+std::vector<std::pair<size_t, size_t>> batches_of(const std::vector<int>& rows, int most) {
     std::vector<std::pair<size_t, size_t>> b;
     for (size_t j0 = 0; j0 < rows.size();) {
         size_t j1 = j0 + 1;
         int64_t r = rows[j0];
-        while (j1 < rows.size() && j1 - j0 < 16 && r + rows[j1] <= 8192) r += rows[j1++];
+        while (j1 < rows.size() && j1 - j0 < (size_t) most && r + rows[j1] <= 8192) r += rows[j1++];
         b.emplace_back(j0, j1);
         j0 = j1;
     }
     return b;
 }
 
-int run_dump(const char* path, int remote, ggml_type gt, ggml_type dt) {
+int run_dump(const char* path, int remote, ggml_type gt, ggml_type dt, int most) {
     std::ifstream f(path);
     std::vector<std::vector<int>> layers;   // the first call of each layer of this runner
     std::vector<int> seen;
@@ -177,7 +178,7 @@ int run_dump(const char* path, int remote, ggml_type gt, ggml_type dt) {
     std::mt19937 rng(7);
     constexpr int64_t N = 2560, FF2 = 1280, FF = 640, RMAX = 8192, IDS = mmq::ids_table_rows(RMAX);
     const size_t gub = mmq::matrix_bytes(gt, FF2, N), db = mmq::matrix_bytes(dt, N, FF);
-    std::vector<uint8_t> wg = weights(gt, FF2, N, 16, rng), wd = weights(dt, N, FF, 16, rng);
+    std::vector<uint8_t> wg = weights(gt, FF2, N, most, rng), wd = weights(dt, N, FF, most, rng);
     std::vector<float> x((size_t) RMAX * N);
     std::normal_distribution<float> nd(0.f, 1.f);
     for (auto& v : x) v = nd(rng);
@@ -200,29 +201,30 @@ int run_dump(const char* path, int remote, ggml_type gt, ggml_type dt) {
     mmq::quantize(dx, nullptr, dq, gt, N, N, RMAX, nullptr);
     mmq::quantize(dx, nullptr, dqh, dt, FF, N, RMAX, nullptr);
     mmq::Context ctx;
-    // the grouped kernel: 16 blobs [gate | up | down] from the same weights, the rows as q8_1 blocks, a plan per batch
+    // the grouped kernel: a batch's blobs [gate | up | down] from the same weights, the rows as q8_1 blocks, a plan per
+    // batch
     const lamina::kernels::NativeExpertLayout L = lamina::kernels::native_expert_layout((int) gt, (int) dt, N, FF);
     const size_t stride = (L.bytes + 255) & ~(size_t) 255;
     uint8_t* dblob;
     void *dx81, *dscr;
     int32_t* dgn;
-    ck(cudaMalloc(&dblob, 16 * stride), "blobs");
-    for (int e = 0; e < 16; ++e) {
+    ck(cudaMalloc(&dblob, (size_t) most * stride), "blobs");
+    for (int e = 0; e < most; ++e) {
         ck(cudaMemcpy(dblob + e * stride, wg.data() + e * gub, gub, cudaMemcpyHostToDevice), "blob");
         ck(cudaMemcpy(dblob + e * stride + L.down_off, wd.data() + e * db, db, cudaMemcpyHostToDevice), "blob");
     }
     ck(cudaMalloc(&dx81, (size_t) RMAX * (N / 32) * 36), "x81");
     lamina::kernels::quantize_q8_1_rows(dx, RMAX, N, dx81, nullptr);
     ck(cudaMalloc(&dscr, lamina::kernels::native_expert_scratch_bytes(128, FF)), "scratch");
-    std::vector<unsigned long long> h_ptr(16);
-    for (int e = 0; e < 16; ++e) h_ptr[e] = (unsigned long long) (dblob + e * stride);
+    std::vector<unsigned long long> h_ptr((size_t) most);
+    for (int e = 0; e < most; ++e) h_ptr[e] = (unsigned long long) (dblob + e * stride);
     unsigned long long* dptr;
-    ck(cudaMalloc(&dptr, 16 * 8), "ptr");
-    ck(cudaMemcpy(dptr, h_ptr.data(), 16 * 8, cudaMemcpyHostToDevice), "ptr");
-    ck(cudaMalloc(&dgn, 17 * 4), "n");
-    std::vector<int32_t> h_n(17);
-    for (int i = 0; i <= 16; ++i) h_n[i] = i;
-    ck(cudaMemcpy(dgn, h_n.data(), 17 * 4, cudaMemcpyHostToDevice), "n");
+    ck(cudaMalloc(&dptr, h_ptr.size() * 8), "ptr");
+    ck(cudaMemcpy(dptr, h_ptr.data(), h_ptr.size() * 8, cudaMemcpyHostToDevice), "ptr");
+    std::vector<int32_t> h_n((size_t) most + 1);
+    for (int i = 0; i <= most; ++i) h_n[i] = i;
+    ck(cudaMalloc(&dgn, h_n.size() * 4), "n");
+    ck(cudaMemcpy(dgn, h_n.data(), h_n.size() * 4, cudaMemcpyHostToDevice), "n");
     // every batch's bounds, uploaded once: [order][layer][batch] -> offset in one device array
     struct B {
         int n;
@@ -235,7 +237,7 @@ int run_dump(const char* path, int remote, ggml_type gt, ggml_type dt) {
         for (const auto& rows0 : layers) {
             std::vector<int> rows = rows0;
             if (order == 1) std::sort(rows.begin(), rows.end(), std::greater<int>());
-            for (const auto& [j0, j1] : batches_of(rows)) {
+            for (const auto& [j0, j1] : batches_of(rows, most)) {
                 B b{(int) (j1 - j0), 0, 0, h_bounds.size()};
                 h_bounds.push_back(0);
                 for (size_t j = j0; j < j1; ++j) {
@@ -259,11 +261,13 @@ int run_dump(const char* path, int remote, ggml_type gt, ggml_type dt) {
         for (int r : l) total += r;
     }
     std::printf(
-        "mmq_expert_bench --dump on %s: runner %d, %zu layers, %lld experts, %lld rows (%.1f an expert), %s / %s\n",
-        prop.name, remote, layers.size(), (long long) n_exp, (long long) total, (double) total / (double) n_exp,
+        "mmq_expert_bench --dump on %s: runner %d, %d experts a batch, %zu layers, %lld experts, %lld rows (%.1f an "
+        "expert), %s / %s\n",
+        prop.name, remote, most, layers.size(), (long long) n_exp, (long long) total, (double) total / (double) n_exp,
         ggml_type_name(gt), ggml_type_name(dt));
     double ms_of[4] = {0, 0, 0, 0};
-    for (int arm = 0; arm < 4; ++arm) {
+    const int arms = most <= 16 ? 4 : 2;   // (the grouped kernel takes 16 experts)
+    for (int arm = 0; arm < arms; ++arm) {
         const int order = arm % 2;
         const bool grouped = arm >= 2;
         std::vector<float> ts;
@@ -287,6 +291,7 @@ int run_dump(const char* path, int remote, ggml_type gt, ggml_type dt) {
                 p.n = b.n;
                 p.xq = dq;
                 p.bounds = db_dev + b.at;
+                p.bounds_h = h_bounds.data() + b.at;
                 p.ids = dids;
                 p.ids_rows = IDS;
                 p.total_rows = b.rows;
@@ -326,7 +331,8 @@ int main(int argc, char** argv) {
     if (argc > 2 && std::strcmp(argv[1], "--dump") == 0)
         return run_dump(argv[2], argc > 3 ? std::atoi(argv[3]) : 0,
                         argc > 4 ? (ggml_type) std::atoi(argv[4]) : GGML_TYPE_Q4_K,
-                        argc > 5 ? (ggml_type) std::atoi(argv[5]) : GGML_TYPE_Q5_1);
+                        argc > 5 ? (ggml_type) std::atoi(argv[5]) : GGML_TYPE_Q5_1,
+                        argc > 6 ? std::max(1, std::atoi(argv[6])) : 16);
     std::vector<int> Rs;
     for (int i = 1; i < argc; ++i) Rs.push_back(std::atoi(argv[i]));
     if (Rs.empty()) Rs = {160, 320, 626};

@@ -46,7 +46,7 @@ private:
 /// the server's Qwen-form text for a prompt (the close of thinking, a forced call's opening) in Hy4's tags
 std::string qwen_to_hy4(std::string_view s, const Hy4Tags& t);
 /// a request's template kwargs (Qwen's: enable_thinking false, reasoning_effort low / medium / high / xhigh) as Hy4's
-/// reasoning_effort (no_think / low / high; Hy4's own values pass)
+/// reasoning_effort: no_think, low, high (medium and xhigh too)
 json hy4_kwargs(const json& kwargs);
 
 /// Inkling 2's chat form.  A reply is blocks between special tokens: <|message_model|>[NAME] then

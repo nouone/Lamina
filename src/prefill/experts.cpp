@@ -45,6 +45,7 @@ Widths widths(const lamina::kernels::cpu::ExpertLayout& lay) {
 constexpr int G = 16;
 static_assert(G <= mmq::kGatherGroupMax, "a batch's experts gathered in one launch");
 constexpr int64_t ROWS = 8192;
+static_assert(ExpertRunner::kInputPieceTokens <= ROWS, "a piece's experts all on MMQ (rounds_input)");
 constexpr int64_t IDENT_ROWS = mmq::ids_table_rows(ROWS);   // MMQ's row map: what a launch of ROWS rows reads
 constexpr int SLOTS = 2;                                    // batches in staging: the copies of
                                                             // one overlap the work on the other
@@ -136,6 +137,8 @@ struct ExpertRunner::Impl {
     // other where the staging's legs on the caller's GPU ran beside them.  in_ev[k]: piece k of the input is here;
     // sum_ev[k]: piece k of the sums is in `input` (in FP16), and piece_ev[k] then after their copy out
     const uint16_t* peer_in = nullptr;
+    const void* peer_q8 = nullptr;
+    bool in_q8 = false;   // stage_input's rows are round_input's
     uint16_t* peer_sum = nullptr;
     core::Stream px_in, px_out;
     std::vector<core::Event> in_ev, sum_ev;
@@ -495,9 +498,10 @@ void ExpertRunner::set_host_input(uint16_t* host) {
     m.h_input = host;
 }
 
-void ExpertRunner::set_peer(const uint16_t* input, uint16_t* sums) {
+void ExpertRunner::set_peer(const uint16_t* input, uint16_t* sums, const void* input_q8) {
     Impl& m = *impl_;
     m.peer_in = m.remote ? input : nullptr;
+    m.peer_q8 = m.remote ? input_q8 : nullptr;
     m.peer_sum = m.remote ? sums : nullptr;
     if ((m.peer_in == nullptr && m.peer_sum == nullptr) || m.px_in != nullptr) return;
     OnDevice on(m.dev, m.remote);
@@ -528,23 +532,39 @@ bool ExpertRunner::holds(int64_t layer, int32_t e) const {
     return m.res != nullptr && m.cache != nullptr && m.res[(size_t) layer * (size_t) m.n_expert + (size_t) e] >= 0;
 }
 
+bool ExpertRunner::rounds_input(int64_t layer) const {
+    const Impl& m = *impl_;
+    const int64_t N = widths(*m.lay).N;   // (a padded row that outgrew its FP16 would not fit the input's buffers)
+    return m.mmq_ctx != nullptr && mmq_layer(m.lay->fmt[(size_t) layer]) && mmq::q8_row_bytes(N) <= (size_t) N * 2;
+}
+
+void ExpertRunner::round_input(int64_t layer, const uint16_t* x, void* out, int64_t rows) {
+    const Impl& m = *impl_;
+    const auto& f = m.lay->fmt[(size_t) layer];
+    const int64_t N = widths(*m.lay).N;
+    mmq::quantize_rows_f16(x, out, f.gu_type, N, N, rows, m.s, f.had_gu ? m.had_sx.as<float>() : nullptr);
+}
+
 cudaEvent_t ExpertRunner::piece_done(int64_t k) const { return impl_->piece_ev[(size_t) k]; }
 
-void ExpertRunner::stage_input(int64_t t0, int64_t rows, cudaEvent_t ready) {
+void ExpertRunner::stage_input(int64_t t0, int64_t rows, cudaEvent_t ready, bool q8) {
     Impl& m = *impl_;
     const int64_t N = widths(*m.lay).N;
+    const size_t bytes = (size_t) rows * (q8 ? mmq::q8_row_bytes(N) : (size_t) N * 2);
+    m.in_q8 = q8;   // (then t0 is 0)
     OnDevice on(m.dev, m.remote);
     if (m.peer_in != nullptr) {   // (the copy goes to the card whose context has the other's memory)
         // on its stream, once the rows are written there and the last layer's sums have left this piece of `input`
         const size_t k = (size_t) (t0 / kInputPieceTokens);
         if (k < m.piece_ev.size()) cudaStreamWaitEvent(m.px_in, m.piece_ev[k], 0);
         cudaStreamWaitEvent(m.px_in, ready, 0);
-        cudaMemcpyPeerAsync(m.input + t0 * N, m.dev, m.peer_in + t0 * N, m.main, (size_t) rows * N * 2, m.px_in);
+        const void* from = q8 ? m.peer_q8 : m.peer_in + t0 * N;
+        cudaMemcpyPeerAsync(m.input + t0 * N, m.dev, from, m.main, bytes, m.px_in);
         cudaEventRecord(m.in_ev[k], m.px_in);
         return;
     }
     cudaStreamWaitEvent(m.s, ready, 0);   // behind the previous layer's sums, which pass through `input`
-    cudaMemcpyAsync(m.input + t0 * N, m.h_input + t0 * N, (size_t) rows * N * 2, cudaMemcpyHostToDevice, m.s);
+    cudaMemcpyAsync(m.input + t0 * N, m.h_input + t0 * N, bytes, cudaMemcpyHostToDevice, m.s);
 }
 
 bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t t_end, const ExpertPass& pass,
@@ -830,8 +850,9 @@ bool ExpertRunner::run_layer(int64_t layer, int64_t T, int64_t t_begin, int64_t 
             continue;
         }
         if (q) {
-            // the rows as q8_1 for the gate/up product, from the FP16 input by row id
-            mmq::quantize_f16(in, m.rows_src + r0, m.xq, f.gu_type, N, N, rows, m.s, sx);
+            // the rows as q8_1 for the gate/up product, from the input by row id
+            if (m.in_q8) mmq::gather_q8_rows(in, m.rows_src + r0, m.xq, N, rows, m.s);
+            else mmq::quantize_f16(in, m.rows_src + r0, m.xq, f.gu_type, N, N, rows, m.s, sx);
             int64_t maxr = 0;
             for (size_t j = j0; j < j1; ++j) maxr = std::max<int64_t>(maxr, off[j + 1] - off[j]);
             mmq::Product p;

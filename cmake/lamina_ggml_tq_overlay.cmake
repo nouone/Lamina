@@ -1,5 +1,5 @@
 # cmake/lamina_ggml_tq_overlay.cmake - the pinned ggml's MMQ prompt kernels as the engine builds them: Gyro-L's trellis types
-# (TQP5, TQP6, TQP7) added, the kernels a CUDA build never launches left out.
+# (TQP5, TQP6, TQP7) added, the kernels a CUDA build never launches left out, each expert's matrix read where it lies.
 #
 # The agentionai llama.cpp fork has the trellis types in its ggml (ggml.h enum, ggml-cuda/tq.cuh, a tile loader, MMQ configs and
 # routing, template instances).  Upstream does not.  This script writes, at configure time, a small OVERLAY of the pinned ggml-cuda
@@ -7,7 +7,8 @@
 # the way IQ2_XS is handled (the same Q8_0_16 tile layout, dot kernels and configs: the fork's own numbers for them are copies of
 # IQ2_XS's), plus tq.cuh / tq-mmq-tiles.cuh from third_party/ggml-tq and three template instances.  mmq.cuh's copy also leaves out
 # two kinds of mul_mat_q instances no launch of this engine reaches: those of the fused gate/up/GLU, which the engine never asks
-# for, and those of launch_mul_mat_q's force_tiling branch, which AMD's GPUs alone take.
+# for, and those of launch_mul_mat_q's force_tiling branch, which AMD's GPUs alone take; and mul_mat_q takes a base address
+# per expert (mmq_args.x_tab), so the prompt path reads an expert's matrix in a cache slot or staging, not a gathered copy.
 # Every MMQ instance, ggml's own included, is compiled from the overlay's copies; only the lamina_mmq target and its FP4 objects
 # see the overlay (it comes first on their include path).
 #
@@ -65,6 +66,23 @@ function(lamina_ggml_tq_overlay GGML OUT)
       endif()
     endif()
   endmacro()
+  macro(_tq_edit_all VAR ANCHOR TEXT COUNT)   # every occurrence of the anchor replaced; it must occur COUNT times
+    string(LENGTH "${ANCHOR}" _alen)
+    set(_rest "${${VAR}}")
+    set(_n 0)
+    string(FIND "${_rest}" "${ANCHOR}" _p)
+    while(NOT _p LESS 0)
+      math(EXPR _n "${_n} + 1")
+      math(EXPR _p "${_p} + ${_alen}")
+      string(SUBSTRING "${_rest}" ${_p} -1 _rest)
+      string(FIND "${_rest}" "${ANCHOR}" _p)
+    endwhile()
+    if(NOT _n EQUAL ${COUNT})
+      set(_tq_fail "anchor found ${_n} times, not ${COUNT}: ${ANCHOR}")
+    else()
+      string(REPLACE "${ANCHOR}" "${TEXT}" ${VAR} "${${VAR}}")
+    endif()
+  endmacro()
   set(_tq_fail "")
 
   file(MAKE_DIRECTORY "${OUT}/include" "${OUT}/template-instances")
@@ -118,8 +136,7 @@ function(lamina_ggml_tq_overlay GGML OUT)
   # gets (src/prefill/ggml_cuda_host.cu: 100 * major + 10 * minor) is never in AMD's range, so under CUDA the branch is
   # dead, yet it instantiates a second mul_mat_q a type, tile width and row layout.  It is compiled under HIP alone.
   # For AMD's GPUs, which the engine does not support yet: a HIP build defines GGML_USE_HIP and gets the branch back once
-  # ggml_cuda_info() gives AMD's cc (GGML_CUDA_CC_OFFSET_AMD and the gfx id, as ggml-cuda.cu does); the pointer-table
-  # copy (src/prefill/moe_mmq_tab.cuh) has no such branch, and GCN and CDNA would want it for their tiling choice.
+  # ggml_cuda_info() gives AMD's cc (GGML_CUDA_CC_OFFSET_AMD and the gfx id, as ggml-cuda.cu does).
   _tq_edit(_m BEFORE "    const bool force_tiling = multi_block_cu &&\n"
     "#if defined(GGML_USE_HIP) // GCN and CDNA's force_tiling: no NVIDIA GPU takes it (lamina_ggml_tq_overlay.cmake)\n")
   _tq_edit(_m BEFORE "    GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30));" "#endif // defined(GGML_USE_HIP)\n\n")
@@ -128,6 +145,67 @@ function(lamina_ggml_tq_overlay GGML OUT)
   _tq_edit(_m REPLACE
     "    if constexpr (!fallback && ggml_cuda_mmq_fusion_supported(type)) {\n        if (args.fusion.gate) {\n            mul_mat_q_switch_J<type, fallback, prec_src1, true>(ctx, args, stream);\n            return;\n        }\n    }\n"
     "    // no fused gate/up/GLU: the engine passes no gate (lamina_ggml_tq_overlay.cmake)\n")
+
+  # ---- mmq.cuh: x as 16 bases, so the prompt's experts are read where they lie (src/prefill/moe_mmq.cu) --------------
+  # mul_mat_q takes x as 16 `const char * __restrict__` parameters, and a channel's matrix starts at the one its index
+  # picks (the last for the channels past it) plus the channel's stride: mmq_args.x_tab's bases with a stride of 0, each
+  # expert where its blob lies, or x sixteen times.  The pick reads kernel parameters, so the weights keep their
+  # non-coherent global loads; an array parameter indexed at run time would be copied to local memory and read through
+  # generic loads (measured: products 1.2-2.5x slower).
+  set(_xparams "const char * __restrict__ x0")
+  set(_xargs "(b)[0]")
+  set(_xpick "(")
+  foreach(_i RANGE 1 15)
+    string(APPEND _xparams ", const char * __restrict__ x${_i}")
+    string(APPEND _xargs ", (b)[${_i}]")
+    math(EXPR _prev "${_i} - 1")
+    string(APPEND _xpick "(c) == ${_prev} ? x${_prev} : ")
+  endforeach()
+  string(APPEND _xpick "x15)")
+  _tq_edit(_m BEFORE
+    "template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool has_fusion, bool force_tiling = false>\n__launch_bounds__"
+    "// LAMINA: x as 16 bases (lamina_ggml_tq_overlay.cmake)\n#define LAMINA_MMQ_X_PARAMS ${_xparams}\n#define LAMINA_MMQ_X_PICK(c) ${_xpick}\n#define LAMINA_MMQ_X_ARGS(b) ${_xargs}\n\n")
+  _tq_edit(_m REPLACE "static __global__ void mul_mat_q(\n        const char * __restrict__ x, const char * __restrict__ x_gate,"
+    "static __global__ void mul_mat_q(\n        LAMINA_MMQ_X_PARAMS, const char * __restrict__ x_gate,")
+  set(_xoff "const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*")
+  set(_xbase "const char * x = LAMINA_MMQ_X_PICK(fastdiv(zt, channel_ratio));")
+  _tq_edit(_m BEFORE "        ${_xoff}I_dst*stride_row_x;" "        ${_xbase}\n")   # one tile, tiling
+  _tq_edit(_m BEFORE "\n        ${_xoff}I*stride_row_x;" "\n        ${_xbase}")      # stream-k, the tiles it finishes
+  _tq_edit(_m BEFORE "\n    ${_xoff}I*stride_row_x;" "\n    ${_xbase}")              # stream-k, its last tile's part
+  _tq_edit(_m AFTER "    ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path\n"
+    "    const char * const * x_tab = nullptr; // LAMINA: 16 channels' own bases (LAMINA_MMQ_X_PARAMS), else x for each\n")
+  _tq_edit(_m AFTER "static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream) {\n"
+    "    GGML_ASSERT(!args.x_tab || args.nchannels_x <= 16); // LAMINA: the kernel's 16 bases\n    const char * xb[16];\n    for (int i = 0; i < 16; ++i) {\n        xb[i] = args.x_tab ? args.x_tab[i] : args.x;\n    }\n")
+  _tq_edit_all(_m "(args.x, (const char *) args.fusion.gate," "(LAMINA_MMQ_X_ARGS(xb), (const char *) args.fusion.gate," 3)
+
+  # ---- mmq.cuh: the stream-k fixup instantiated once per distinct body (src/prefill/mmq_fixup.cu) ---------------------
+  # mul_mat_q_stream_k_fixup is a template of the type, yet its code reads only the tile's width, the row layout, its
+  # threads, the tile's rows and the k loop's blocks a step, which the types share: every type's TU compiled the same
+  # bodies again.  It becomes a template of those, the launcher calls lamina_mmq_fixup, and that TU alone has the kernels.
+  _tq_edit(_m REPLACE
+    "template <ggml_type type, int J, bool fallback, ggml_prec prec_src1>\n__launch_bounds__((mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>()), 1)\nstatic __global__ void mul_mat_q_stream_k_fixup("
+    "template <int J, bool fallback, int nthreads, int I, int blocks_per_iter> // LAMINA: lamina_mmq_fixup's\n__launch_bounds__(nthreads, 1)\nstatic __global__ void mul_mat_q_stream_k_fixup(")
+  _tq_edit(_m REPLACE
+    "    constexpr int nwarps          = mul_mat_q_stream_k_fixup_nthreads<type, J, fallback, prec_src1>() / warp_size;\n    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);\n    constexpr int qk              = ggml_cuda_type_traits<type>::qk;\n    constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1);\n    constexpr int blocks_per_iter = ITER_K / qk;\n"
+    "    constexpr int nwarps          = nthreads / warp_size;\n")
+  _tq_edit(_m BEFORE "struct mmq_args {\n"
+    "// LAMINA: mul_mat_q_stream_k_fixup's launch: its arguments, and the one TU that instantiates it (src/prefill/mmq_fixup.cu)
+struct lamina_mmq_fixup_args {
+    const int32_t * ids_dst; const ggml_cuda_mm_id_tile_spec * tile_spec; float * dst; float * tmp_last_tile;
+    uint3 blocks_per_ne00; int nrows_x; int ncols_dst; int stride_col_dst; uint3 nchannels_y; int stride_channel_dst;
+    uint3 nsamples_y; int stride_sample_dst; uint3 ntj;
+};
+void lamina_mmq_fixup(int J, bool fallback, int nthreads, int I, int blocks_per_iter, dim3 grid, dim3 block,
+        cudaStream_t stream, const lamina_mmq_fixup_args & a);
+
+")
+  _tq_edit(_m REPLACE
+    "    mul_mat_q_stream_k_fixup<type, J, fallback, prec_src1><<<block_nums_fixup, block_dims_fixup, 0, stream>>>\n        (args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, args.nrows_x, args.ncols_dst,\n         args.nrows_dst, nchannels_y_fd, args.stride_channel_dst, nsamples_y_fd, args.stride_sample_dst,\n         ntj_fd);"
+    "    lamina_mmq_fixup(J, fallback, block_dims_fixup.x*block_dims_fixup.y, config.I, config.K_vram/ggml_cuda_type_traits<type>::qk,
+        block_nums_fixup, block_dims_fixup, stream,
+        {args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr, blocks_per_ne00_fd, (int) args.nrows_x, (int) args.ncols_dst,
+         (int) args.nrows_dst, nchannels_y_fd, (int) args.stride_channel_dst, nsamples_y_fd, (int) args.stride_sample_dst,
+         ntj_fd});")
   _tq_write("${OUT}/mmq.cuh" "${_m}")
 
   # ---- mmq-load-tiles.cuh: the loader, at the end -------------------------------------------------------------------

@@ -259,6 +259,7 @@ A card's settings, each optional:
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
 | `--clocks-hold TIME` | Flash-Next, Inkling 2, Gemma 4, Mistral 5 Nano | `5s`; the others `1s` | Keep clock locks this long after a request. Shorter saves pause-time power; longer keeps a follow-up ready. |
+| `--warm-ms N` | Hy4-flash; the layer splits of Gemma 4, Mistral 5 Nano, Qwen3.6-35B-A3B, Qwen3.8-27B and Inkling 2 Mini | 500 | A request after a pause of a second or more keeps each GPU whose clocks are not locked busy for N ms from its start, so the driver raises their clocks. A layer split's cards each work only part of every token, too little to bring their clocks up again: after a pause, an RTX 3090 could stay at half its memory clock for whole answers (Mistral 5 Nano thinking at 26-34 ms a draft step against 16-17; Qwen3.6-35B-A3B's answers after 8 s pauses at 192-228 tok/s against 305-307, Inkling 2 Mini's unlocked cards at 173-175 against 195). Costs a few joules per pause; 0 disables it. |
 | `--clocks-lead TIME` | Flash-Next | off: request at the final prompt chunk | Request clock locks this long before prompt processing ends. A GPU takes about 0.6 seconds to reach the locked speed. |
 | `--tier-min SIZE` | Flash-Next | `4M` | A layer's missed experts from which the tiers take their shares: below it the CPU is quicker than the tiers' ~100 us round trip. |
 | `--no-tier-adapt` | Flash-Next | off | The tiers keep the experts the start placed, while the main GPU's go on adapting. |
@@ -272,7 +273,7 @@ A card's settings, each optional:
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
 | `--max-context N\|auto` | every model (`--ctx` too on Qwen3.6 and Qwen3.8-27B) | engine-specific | Context length in tokens. `auto` chooses the trained limit or the longest that fits; an explicit value that cannot fit is refused. Requests longer than the configured context return an error. |
-| `--kv FORMAT` | every model but Gemma 4 (FP16); Mistral 5 Nano `fp16` and `fp8` | `fp16`; presets often choose smaller formats | K/V cache format. Flash-Next supports `fp16`, `int8`, `k8v4` and `q4_0`; other engines support `fp16` and `q8_0`. Smaller formats roughly halve VRAM at each step down, leaving room for more context or experts at some precision cost. |
+| `--kv FORMAT` | every model (Mistral 5 Nano: `fp16` and `fp8`) | `fp16`; presets often choose smaller formats | K/V cache format. Flash-Next supports `fp16`, `int8`, `k8v4` and `q4_0`; other engines support `fp16` and `q8_0` (Gemma 4: its full layers' K and V, the window layers' rings in FP16). Smaller formats roughly halve VRAM at each step down, leaving room for more context or experts at some precision cost (Gemma 4 31B on a 24 GB card: 102,144 tokens against 55,296, its prompts 4% slower). |
 | `--kv-grow` | Flash-Next, Hy4-flash, Inkling 2 | on | Allocate K/V only as conversations grow. `--no-kv-grow` reserves the entire context at startup, leaving less VRAM for experts. |
 | `--rope-scaling none\|linear\|yarn` | Flash-Next | `none` | Rotary scaling beyond the trained context, matching llama.cpp. It is fixed for the run and changes output at every length. |
 | `--rope-scale F` | Flash-Next | | The context's extension factor (2: 524,288 tokens). |
@@ -305,8 +306,8 @@ one the model itself picks.
 | --- | --- | --- | --- |
 | `--drafter FILE` | Flash-Next, Inkling 2, Hy4-flash, Gemma 4, Mistral 5 Nano | a compatible file discovered beside the model; built-in MTP when present | External MTP, DSpark, DFly2 or DFlash2 drafter, Gemma 4's MTP drafter ([the README](../README.md#mtp)); Qwen4-35B-A3B takes RadixArk's DFlash2 drafter in its MTP block's place. Lamina discovers supported names beside the model and rejects a drafter for another model. Drafters improve generation at a VRAM cost; exact sizes and recommended files are in each model's setup guide. Qwen3.6 and Qwen3.8-27B use their built-in MTP blocks; Mistral 5 Nano its file's, else an MTP head (`mtp-*.gguf`, the block alone) in its place. Older aliases: `--mtp`, `--dspark`, `--dfly`. |
 | `--spec T` | Flash-Next | 4; 6 with a DFlash2 drafter | Steps of up to T tokens, the last one and T-1 drafts (2-8). Every further token routes its own experts: with the MTP layer 5 and 6 were slower than 4; a DFlash2 drafter's deeper drafts paid for 6. |
-| `--spec-min-p P` | every model but Gemma 4 and Mistral 5 Nano | 0.5; built-in MTP engines: 0 | Stop drafting when the drafts' joint probability falls below P; on Flash-Next's path, a draft's own. Lower values attempt more drafts; rejected drafts waste work. Some presets use 0.3. |
-| `--spec-lookup N` | every model but Gemma 4 and Mistral 5 Nano | 16 | Draft up to seven tokens from an earlier matching passage of at least N tokens; 0 disables it. This is especially effective for edits and quoted text. |
+| `--spec-min-p P` | every model but Gemma 4 | 0.5; Qwen3.6, Qwen3.8-27B and Hy4-flash: 0 | Stop drafting when the drafts' joint probability falls below P; on Flash-Next's path, a draft's own; on Mistral 5 Nano's, a sampled request's alone (a greedy one drafts faster without it). Lower values attempt more drafts; rejected drafts waste work. Some presets use 0.3. |
+| `--spec-lookup N` | every model | 16 | Draft up to seven tokens from an earlier matching passage of at least N tokens; 0 disables it. This is especially effective for edits and quoted text. |
 | `--mtp-window N` | Flash-Next | 32,768 | Context cells visible to the draft layer; 0 uses all. A smaller window saves VRAM but accepts fewer drafts after long prompts. |
 | `--drafts-per-step N` | Qwen3.6, Qwen3.8-27B, Hy4-flash, Inkling 2, Gemma 4, Mistral 5 Nano | 0; Inkling 2: 7; Gemma 4: 3; Mistral 5 Nano: 2 | Maximum drafts per step: 0-7, or 0-5 for Hy4-flash with DFly2. More helps when drafts pass and costs time when they do not. |
 | `--draft-vocab N` | Qwen3.6, Qwen3.8-27B, Mistral 5 Nano | full vocabulary | The draft head scores the first N token ids and the special tokens (turns, thinking and tool-call tags), and every token again while the text's last 32 hold one outside those (Mistral 5 Nano: more than 4; a text in another script: Korean has about half its tokens past 98,304). At 98,304 English, code and agent text draft as with the whole vocabulary at 40% of its reads: generation 4-10% faster. Mistral 5 Nano's ids follow frequency less closely (an English text holds about 6% past 131,072): at 131,072 it thinks 12% faster and edits 8% faster, its drafts kept as often within 3%. |
@@ -328,13 +329,13 @@ is parked with its K/V and its checkpoints ([USING.md](USING.md#the-prompt-cache
 | `--ram-reserve-mib MIB` | every model | 6,144 | Keep at least this much system RAM free by evicting parked conversations; 0 applies only the cache budget. |
 | `--conversation-spill-dir DIR` | every model | none | Store parked conversations that do not fit in RAM under this folder. Restoring from a fast SSD takes seconds instead of rereading a long prompt. With a zero RAM cache, every parked conversation spills. |
 | `--conversation-spill-mib MIB` | every model | 32 GiB or a quarter of the disk's free space, the less | Those files' size at most; never the disk's last 4 GiB. 0: none. |
-| `--park-vram 0\|1` | Inkling 2 | 1 | Keep parked K/V on GPUs until VRAM is needed, making switches faster. Not available with experts in RAM; 0 moves it to RAM immediately. |
+| `--park-vram 0\|1` | Inkling 2, Gemma 4, Mistral 5 Nano | 1 | Keep parked K/V on GPUs until VRAM is needed, making switches faster (Gemma 4 12B: two 58K- and 8K-token conversations in turns, 0.17-0.22 s a switch). Gemma 4 and Mistral 5 Nano keep each card's share where its free VRAM holds it above the card's reserve and 256 MiB, the rest in RAM; the RAM copy is written once the disk tier or an eviction takes it. Inkling 2: not with experts in RAM. 0 moves it to RAM immediately. |
 
 ### The experts
 
 | Option | Models | Default | What it does, and its trade-off |
 | --- | --- | --- | --- |
-| `--expert-profile P` | Flash-Next, Hy4-flash, Inkling 2 | Flash-Next, Inkling 2: `builtin`, the model's ranking in the programs; Hy4-flash: none | The ranking of the experts by use that the GPUs are filled from at the start, or a file `expert_profile_save` wrote (the server takes that one once it exists). Inkling 2 reads one only with experts in RAM. |
+| `--expert-profile P` | Flash-Next, Hy4-flash, Inkling 2 | `builtin`, the model's ranking in the programs (Qwen3.8-Flash-Next's, Qwen4-35B-A3B's, Hy4-flash's, Inkling 2 Mini's) | The ranking of the experts by use that the GPUs are filled from at the start, or a file `expert_profile_save` wrote (the server takes that one once it exists). Inkling 2 reads one only with experts in RAM. |
 | `--adapt-every N` | Flash-Next (0: Hy4-flash too) | 1 | Update GPU expert caches every N steps. Larger values follow the conversation less closely; 0 fixes placement and makes repeated requests bitwise stable. |
 | `--adapt-swaps N` | Flash-Next | 96 | An update's moves at most (384 measured the same). |
 | `--adapt-decay F` | Flash-Next | 0.7 | The share of the routing counts kept after an update (between 0 and 1). |
@@ -389,7 +390,6 @@ harness-hub's pi adapter); pi on the Qwen3.8-27B made prompts 6% and generation 
 | `--prefill-min N` | 24 | A prompt part shorter than N tokens goes through the generation's kernels, where the prompt path's fixed cost (~0.3 s) would be the larger. |
 | `--prefill-pass N` | 16,384 | Process long-prompt chunks of up to N rows with the main GPU and tiers in parallel. Uses about 1.56 GiB of borrowed expert-cache VRAM at the default and improved long prompts 16-23%; 0 disables it. |
 | `--prefill-lend N` | 0: off | After N generated tokens, lend prompt buffers to expert slots until the next prompt addition. Useful for long answers after the last long prompt. |
-| `--warm-ms N` | 500 | After a pause, warm GPU clocks for N milliseconds before inference. Short follow-ups start sooner but consume extra energy; 0 disables it. |
 | `--tier-doorbell` | off | Queue tier work behind host-signaled doorbells. Kept for measurements; it was no faster and used more power. |
 
 ### Inkling 2 Mini

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -168,5 +169,75 @@ inline std::vector<int> split_stages(const std::vector<uint64_t>& cost, const st
     ends.push_back(nl);
     return ends;
 }
+
+/// A layer split whose cards may leave MoE layers' routed experts in RAM, read across their links (Layer::in_ram on
+/// Gemma 4 and Mistral 5 Nano): each layer's weights (its routed experts' bytes, `experts`, among them) and its bytes
+/// a cell of the context, the last card's bytes besides (`last`, and a cell `last_cell`), each card's room past its
+/// reserve, the engine's buffers on each card at a context (`buffers`), and a card's window stage where its layers
+/// keep experts in RAM (`window` blobs of its widest such layer's)
+struct RamSplit {
+    std::vector<uint64_t> weights, per_cell, experts, room;
+    uint64_t last = 0, last_cell = 0;
+    int64_t n_expert = 1, window = 0;
+    int last_from = 0;
+    std::function<uint64_t(int64_t cells)> buffers;
+    std::vector<char> ram;   // [layer]: its experts stay in RAM
+
+    uint64_t last_at(int64_t cells) const { return last + last_cell * (uint64_t) cells; }
+    std::vector<uint64_t> cost_at(int64_t cells) const {
+        std::vector<uint64_t> c = weights;
+        for (size_t l = 0; l < c.size(); ++l) c[l] += per_cell[l] * (uint64_t) cells - (ram[l] ? experts[l] : 0);
+        return c;
+    }
+    std::vector<uint64_t> room_at(int64_t cells) const {
+        const uint64_t b = buffers(cells);
+        std::vector<uint64_t> r;
+        for (const uint64_t x : room) r.push_back(x > b ? x - b : 0);
+        return r;
+    }
+    /// The window's stage layer l's card takes where its experts stay in RAM
+    uint64_t stage_of(size_t l) const { return ram[l] ? (uint64_t) window * (experts[l] / (uint64_t) n_expert) : 0; }
+    /// split_stages' ends at `cells` where each of their cards holds its layers, else none.  The layers in RAM are the
+    /// last MoE ones, so the last card's share counts their stage: left out, the split fills that card to its room and
+    /// the stage then overflows it.
+    std::vector<int> split_at(int64_t cells) const {
+        uint64_t stage = 0;
+        for (size_t l = 0; l < ram.size(); ++l) stage = std::max(stage, stage_of(l));
+        std::vector<int> ends = split_stages(cost_at(cells), room_at(cells), last_at(cells) + stage, last_from);
+        return !ends.empty() && overflow(ends, cells) < 0 ? ends : std::vector<int>{};
+    }
+    /// The first of the stages `ends` whose card does not hold its layers at `cells` (and its window's stage), -1: none
+    int overflow(const std::vector<int>& ends, int64_t cells) const {
+        const std::vector<uint64_t> c = cost_at(cells), r = room_at(cells);
+        int lo = 0;
+        for (size_t s = 0; s < ends.size(); ++s) {
+            uint64_t need = s + 1 == ends.size() ? last_at(cells) : 0, stage = 0;
+            for (int l = lo; l < ends[s]; ++l) {
+                need += c[(size_t) l];
+                stage = std::max(stage, stage_of((size_t) l));
+            }
+            if (need + stage > r[s]) return (int) s;
+            lo = ends[s];
+        }
+        return -1;
+    }
+    /// The stages at `cells`: --layer-split's (`fixed`) where their cards hold them, else split_at's
+    std::vector<int> ends_at(const std::vector<int>& fixed, int64_t cells) const {
+        if (fixed.empty()) return split_at(cells);
+        return overflow(fixed, cells) < 0 ? fixed : std::vector<int>{};
+    }
+    /// Experts in RAM, a layer at a time, until the stages hold at `cells`: the last MoE layer whose experts are on its
+    /// card, of the whole model, or with `fixed` of the first card that overflows
+    void fill_ram(const std::vector<int>& fixed, int64_t cells) {
+        while (ends_at(fixed, cells).empty()) {
+            const int s = fixed.empty() ? -1 : overflow(fixed, cells);
+            const int lo = s <= 0 ? 0 : fixed[(size_t) s - 1], hi = s < 0 ? (int) ram.size() : fixed[(size_t) s];
+            int l = hi;
+            while (l-- > lo && (experts[(size_t) l] == 0 || ram[(size_t) l])) {}
+            if (l < lo) return;
+            ram[(size_t) l] = 1;
+        }
+    }
+};
 
 }   // namespace lamina::core

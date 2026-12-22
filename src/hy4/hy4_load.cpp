@@ -9,15 +9,18 @@
 #include "lamina/artifact/ggml_type.hpp"
 #include "lamina/artifact/gguf_reader.hpp"
 #include "lamina/core/cuda_host.hpp"
+#include "lamina/core/expert_cache.hpp"
 #include "lamina/core/ggml_floats.hpp"
 #include "lamina/core/gpu_select.hpp"
 #include "lamina/core/model_check.hpp"
 #include "lamina/core/run_owned.hpp"
 #include "lamina/core/safetensors.hpp"
+#include "lamina/embedded.hpp"
 #include "lamina/hy4/kernel_limits.hpp"
 #include "lamina/platform/memory.hpp"
 #include "lamina/platform/slice_read.hpp"
 #include "lamina/platform/units.hpp"
+#include "lamina/platform/whole_file.hpp"
 #include "lamina/platform/workers.hpp"
 #include "lamina/program/serve_io.hpp"
 
@@ -52,23 +55,41 @@ using lamina::core::heap_new;
 using lamina::core::hmalloc;
 using lamina::core::soft;
 
+namespace {
+
+constexpr size_t kHy4pHeader = 3 * sizeof(int32_t);   // the magic, the layers, the experts a layer
+
+/// The header's shape is this model's
+bool hy4p_shape(std::string_view b, int64_t n_layers, int64_t n_expert) {
+    int32_t hdr[3] = {};
+    if (b.size() < kHy4pHeader) return false;
+    std::memcpy(hdr, b.data(), kHy4pHeader);
+    return hdr[0] == kHy4pMagic && hdr[1] == (int32_t) n_layers && hdr[2] == (int32_t) n_expert;
+}
+
+}   // namespace
+
 bool read_hy4p(const std::string& path, int64_t n_layers, int64_t n_dense, int64_t n_expert,
                std::vector<std::vector<float>>& shares) {
     shares.clear();
     if (path.empty()) return false;
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return false;
-    int32_t hdr[3] = {};
-    bool ok = std::fread(hdr, 4, 3, f) == 3 && hdr[0] == 0x50345948 && hdr[1] == (int32_t) n_layers &&
-              hdr[2] == (int32_t) n_expert;
-    for (int64_t l = n_dense; ok && l < n_layers; ++l) {
+    std::string file;
+    std::string_view b;
+    if (path == lamina::core::kBuiltinExpertProfile) {
+        for (const lamina::EmbeddedFile& f : lamina::profile_file_all())
+            if (hy4p_shape(f.data, n_layers, n_expert)) b = f.data;
+    } else if (lamina::platform::read_whole_file(path, file)) {
+        b = file;
+    }
+    const size_t row = (size_t) n_expert * sizeof(float);
+    if (!hy4p_shape(b, n_layers, n_expert) || b.size() < kHy4pHeader + (size_t) (n_layers - n_dense) * row)
+        return false;
+    for (int64_t l = n_dense; l < n_layers; ++l) {
         std::vector<float> sh((size_t) n_expert);
-        ok = std::fread(sh.data(), 4, sh.size(), f) == sh.size();
+        std::memcpy(sh.data(), b.data() + kHy4pHeader + (size_t) (l - n_dense) * row, row);
         shares.push_back(std::move(sh));
     }
-    std::fclose(f);
-    if (!ok) shares.clear();
-    return ok;
+    return true;
 }
 
 namespace {

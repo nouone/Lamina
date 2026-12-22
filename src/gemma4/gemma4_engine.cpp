@@ -167,6 +167,14 @@ uint64_t Engine::card_bytes(const Model& m, int rows, int64_t ctx, bool float_ma
 namespace {
 
 /// Each card's stream and its buffers of a fixed size; the head's on the last
+/// The widest blob of stage s's layers that keep their experts in RAM (0: none)
+uint64_t ram_blob(const Model& m, int s) {
+    uint64_t widest = 0;
+    for (int64_t l = m.stage_begin(s); l < m.stage_end[(size_t) s]; ++l)
+        if (m.layers[(size_t) l].in_ram) widest = std::max<uint64_t>(widest, m.layers[(size_t) l].stride);
+    return widest;
+}
+
 void card_buffers(Engine& e, const Widths& w) {
     const Geometry& g = e.m->g;
     const int S = e.n_cards();
@@ -186,6 +194,10 @@ void card_buffers(Engine& e, const Widths& w) {
         if (g.moe()) {
             e.n_groups = dzero<int32_t>(1);
             CK(lamina::core::dmalloc(&e.escr, K::native_expert_scratch_bytes((int64_t) (kMaxT * Kp), g.n_ff_exp)));
+            if (const uint64_t b = ram_stage_bytes(g, ram_blob(*e.m, s)); b > 0) {
+                e.ram_stage = dzero<uint8_t>((size_t) b);
+                e.staged = dzero<unsigned long long>((size_t) window_blobs(g));
+            }
         }
         if (e.use_mmq) e.pr.mctx = std::make_unique<MMQ::Context>();
         if (e.use_mmq && g.moe()) {
@@ -211,7 +223,7 @@ ContextBytes context_bytes(const Engine& e) {
     for (size_t li = 0; li < m.layers.size(); ++li) {
         if (!e.own_cells(li)) continue;
         const size_t s = (size_t) m.stage_of((int64_t) li);
-        const uint64_t kv = 2 * kv_cell_bytes(m.g, (int64_t) li);
+        const uint64_t kv = 2 * kv_cell_bytes(m.g, (int64_t) li, m.kv_q8);
         if (m.layers[li].full) b.chunk[s] += kChunkCells * kv;
         else b.ring[s] += (uint64_t) e.ring * kv;
     }
@@ -256,9 +268,10 @@ void layer_cells(Engine& e) {
         e.use_card(m.stage_of((int64_t) li));
         c.cap = (int) (L.full ? e.ctx : e.ring);
         c.ring = L.full ? 0 : (int) e.ring;
-        const size_t n = (size_t) L.n_kv * c.cap * L.hd;
-        c.k = dzero<__half>(n);
-        c.v = dzero<__half>(n);
+        c.q8 = q8_cells(m.g, (int64_t) li, m.kv_q8);
+        const size_t n = (size_t) L.n_kv * c.cap * c.row(L.hd);   // (bytes)
+        c.k = reinterpret_cast<__half*>(dzero<uint8_t>(n));
+        c.v = reinterpret_cast<__half*>(dzero<uint8_t>(n));
     }
 }
 
@@ -308,6 +321,7 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         std::vector<uint64_t> keep;
         for (int s = 0; s < S; ++s)
             keep.push_back(reserve[(size_t) s] + cb.ring[(size_t) s] + chunks * cb.chunk[(size_t) s]);
+        if (S > 1) keep.back() += split_embed_bytes(g, prefill_max);
         tmax = grown_rows(tmax, prefill_max, free_vram(), keep, [&](int t) {
             CountBytes c;
             row_buffers(t, c);
@@ -324,6 +338,14 @@ void Engine::init(Model& model, int64_t max_ctx, int prefill, int prefill_max, c
         tok_stage.alloc(tmax);
         if (use_mmq && g.moe()) MMQ::iota(ident, ident_rows, st);   // (after ident's zeros: dzero's landed)
     });
+    if (S > 1) {   // (the last card current: each_card's end)
+        SplitEmbedding& e = split_embd;
+        e.st = lamina::core::stream_new();
+        CK(cudaEventCreateWithFlags(&e.ev, cudaEventDisableTiming));
+        e.stage.alloc(tmax);
+        e.tok_pos = dzero<int32_t>((size_t) tmax + 1);
+        e.x = dzero<float>((size_t) tmax * g.n_embd);
+    }
     if (tmax > kMaxT)
         std::fprintf(stderr, "lamina: prompt chunks of %d rows, their products on %s%s\n", tmax,
                      use_mmq ? "MMQ (int8)" : "the MMVQ (a format or width MMQ does not take)",
@@ -366,7 +388,10 @@ void Engine::reset() {
     seq.clear();
 }
 
-int Engine::chunk_rows(int T) const { return img == nullptr ? T : picture_chunk_rows(*img, pos, T); }
+int Engine::chunk_rows(int64_t at, int64_t left) const {
+    const int T = (int) std::min<int64_t>(tmax, left);
+    return T == 0 || img == nullptr ? T : picture_chunk_rows(*img, at, T);
+}
 
 void Engine::stage_pictures(int T) {
     each_card([&](int s) {   // (the first card's embedding takes the rows, every card's window layers the map)
@@ -390,19 +415,18 @@ void Engine::stage_pictures(int T) {
 int64_t Engine::feed(const int32_t* toks, int64_t n, const std::function<bool(int64_t)>& on_chunk) {
     int64_t done = 0;
     img_held = false;
+    split_embd.ahead = false;
     while (done < n) {
-        const int T = chunk_rows((int) std::min<int64_t>(tmax, n - done));
-        put_tokens(toks + done, T);
+        const int T = chunk_rows(pos, n - done);
         stage_pictures(T);
-        forward(T, done + T == n ? 1 : 0);
+        chunk(toks + done, T, done + T == n ? 1 : 0, chunk_rows(pos + T, n - done - T));
         seq.insert(seq.end(), toks + done, toks + done + T);
         advance(T);
         done += T;
-        CK(cudaStreamSynchronize(st));   // (the chunk read, the last card's done after the others': on_chunk's
-                                         // progress and the read's time count it)
         if (on_chunk && !on_chunk(done)) break;
     }
     each_card([&](int) { map_on = false; });   // (the decode's forwards are text)
+    CK(cudaStreamSynchronize(st));             // (the last card's done after the others': the read's time counts them)
     return done;
 }
 
@@ -431,9 +455,10 @@ void Engine::step(int32_t t) {
     keep_rows({t}, 1);
 }
 
-std::vector<int32_t> Engine::draft(int32_t tok_x, const float* hn, int n) {
+std::vector<int32_t> Engine::draft(int32_t tok_x, int n) {
     std::vector<int32_t> out;
     if (!m->drafter.on || n <= 0 || pos <= 0) return out;
+    const float* hn = hlast;
     CK(cudaStreamSynchronize(st));   // (h_draft's last copy read)
     h_draft->pos[0] = (int32_t) pos;
     h_draft->pos[1] = (int32_t) pos - 1;
@@ -465,7 +490,8 @@ void Engine::keep_rows(const std::vector<int32_t>& win, int n) {
 uint64_t Engine::state_bytes() const {
     uint64_t b = 0;
     for (size_t li = 0; li < m->layers.size(); ++li)
-        if (cells[li].ring && own_cells(li)) b += 2 * kv_cell_bytes(m->g, (int64_t) li) * (uint64_t) cells[li].cap;
+        if (cells[li].ring && own_cells(li))
+            b += 2 * kv_cell_bytes(m->g, (int64_t) li, m->kv_q8) * (uint64_t) cells[li].cap;
     return b + (uint64_t) m->g.n_embd * sizeof(float) + lamina::core::end_logits_bytes(m->g.n_vocab);
 }
 
@@ -479,7 +505,7 @@ uint8_t* Engine::states_copy(uint8_t* host, bool to_host) {
         const LayerCells& c = cells[li];
         if (!c.ring || !own_cells(li)) continue;
         use_card(m->stage_of((int64_t) li));
-        const size_t n = (size_t) kv_cell_bytes(m->g, (int64_t) li) * (size_t) c.cap;
+        const size_t n = (size_t) kv_cell_bytes(m->g, (int64_t) li, m->kv_q8) * (size_t) c.cap;
         copy(c.k, n);
         copy(c.v, n);
     }
@@ -504,21 +530,22 @@ bool Engine::state_in(int64_t p_at, const uint8_t* host) {
 }
 
 // ---- the full layers' cells: a copy of cells [lo, held) holds each full layer's K then V, a KV head's cells each
-uint64_t Engine::kv_bytes(int64_t n) const {
+uint64_t Engine::kv_bytes(int64_t n, int card) const {
     uint64_t b = 0;
     for (size_t li = 0; li < m->layers.size(); ++li)
-        if (!cells[li].ring && own_cells(li)) b += 2 * kv_cell_bytes(m->g, (int64_t) li) * (uint64_t) n;
+        if (!cells[li].ring && own_cells(li) && (card < 0 || m->stage_of((int64_t) li) == card))
+            b += 2 * kv_cell_bytes(m->g, (int64_t) li, m->kv_q8) * (uint64_t) n;
     return b;
 }
 
-bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host) {
+bool Engine::kv_range(int64_t lo, int64_t hi, int64_t held, uint8_t* host, bool to_host, int card) {
     bool ok = true;
     for (size_t li = 0; li < m->layers.size(); ++li) {
         const LayerCells& c = cells[li];
-        if (c.ring || !own_cells(li)) continue;
+        if (c.ring || !own_cells(li) || (card >= 0 && m->stage_of((int64_t) li) != card)) continue;
         use_card(m->stage_of((int64_t) li));
         const Layer& L = m->layers[li];
-        const size_t cell = (size_t) L.hd * sizeof(__half);
+        const size_t cell = c.row(L.hd);
         for (__half* d : {c.k, c.v})
             ok = ok &&
                  lamina::core::kv_rows_copy(d, (size_t) L.n_kv, (size_t) c.cap, cell, lo, hi, held, host, to_host, st);
@@ -530,7 +557,7 @@ void Engine::kv_pack(int64_t lo, int64_t hi, const uint8_t* copy, int64_t held, 
     for (size_t li = 0; li < m->layers.size(); ++li) {
         if (cells[li].ring || !own_cells(li)) continue;
         const Layer& L = m->layers[li];
-        lamina::core::kv_rows_pack(copy, (size_t) 2 * L.n_kv, (size_t) L.hd * sizeof(__half), lo, hi, held, out);
+        lamina::core::kv_rows_pack(copy, (size_t) 2 * L.n_kv, cells[li].row(L.hd), lo, hi, held, out);
     }
 }
 

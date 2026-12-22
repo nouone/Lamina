@@ -46,10 +46,8 @@ void Engine::look_start(const std::vector<int32_t>& text) {
 std::vector<int32_t> Engine::look_up(const std::vector<int32_t>& text, size_t n, int32_t x_tok, int D) {
     std::vector<int32_t> out;
     if (!sfx) return out;
-    sfx->sync(text.data(), n, sfx_ok);
-    sfx->append(x_tok);   // not in the state yet: the next sync takes it out
     out.resize(kVerify - 1);
-    const int k = sfx->propose(kVerify - 1, out.data());
+    const int k = sfx->propose_after(text.data(), n, sfx_ok, x_tok, kVerify - 1, out.data());
     out.resize(k > 0 && k >= D ? (size_t) k : 0);
     return out;
 }

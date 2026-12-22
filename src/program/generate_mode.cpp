@@ -247,7 +247,8 @@ int GenerateMode::decode() {
     int64_t rounds = 0, drafts_total = 0, drafts_ok = 0;
     clocks.hold();
     // prompt lookup: the text so far, the prompt and then each emitted token
-    lamina::spec::SuffixDrafter lookup(o.spec_lookup, 32, o.spec_lookup > 0 ? (size_t) (n_prompt + max_new) + 16 : 16);
+    lamina::spec::SuffixDrafter lookup(o.spec_lookup, lamina::spec::SuffixDrafter::kMaxMatch,
+                                       o.spec_lookup > 0 ? (size_t) (n_prompt + max_new) + 16 : 16);
     if (o.spec_lookup > 0)
         for (int64_t t : o.tokens) lookup.append((int32_t) t);
     DecodeRound dr(ver, drafter, drive, lookup, rounds, o, rv.eos_ids, rv.max_context, rv.adapt_every);

@@ -78,12 +78,13 @@ struct Bufs {
     uint16_t* w16 = nullptr;
     uint16_t* hc16 = nullptr;   // a layer's hyper-connection down and up matrices without a BF16 copy, dequantized
     void* gemm_ws = nullptr;
-    // the chunk's: residual stream, the MoE's input (FP16) and output, the FFN half's injection, routing, steps, PLE
-    // rows, the second GPU's sums and each helper's (FP16), its token ids
+    // the chunk's: residual stream, the MoE's input (FP16) and output, the FFN half's inject (its parts:
+    // kernels/gr_read_row.hpp), routing, steps, PLE rows, the second GPU's sums and each helper's (FP16), its token ids
     float *R = nullptr, *bo_moe = nullptr, *inj_f = nullptr, *w = nullptr, *ple_emb = nullptr;
+    uint8_t* mixed_q8 = nullptr;   // mixed_h rounded for the other GPUs' experts, a chunk of one sub-chunk (q8_in)
     uint16_t *mixed_h = nullptr, *sums = nullptr, *hsums[Prefill::kMaxHelpers] = {};
     int32_t *ids = nullptr, *steps = nullptr, *tok = nullptr;
-    // a sub-chunk's: the mixer's BF16 input, its output, the mixer half's injection, a read's row scales
+    // a sub-chunk's: the mixer's BF16 input, its output, the mixer half's inject, a read's row scales
     uint16_t* mixed_bf = nullptr;
     float *bo = nullptr, *inj_a = nullptr, *rs = nullptr;
     // the union: what one step needs at a time
@@ -119,8 +120,9 @@ Bufs layout(Alloc& a, const Dims& d, const lamina::kernels::cpu::ExpertLayout& x
     b.gemm_ws = a.take<uint8_t>(GEMM_WS);
     b.R = a.take<float>(t * D);
     b.mixed_h = a.take<uint16_t>(t * N);
+    if ((offload || helpers > 0) && T <= SUB) b.mixed_q8 = a.take<uint8_t>(t * mmq::q8_row_bytes(N));
     b.bo_moe = a.take<float>(t * N);
-    b.inj_f = a.take<float>(t * HC);
+    b.inj_f = a.take<float>(t * lamina::kernels::kGrInjectParts);
     b.ids = a.take<int32_t>(t * K);
     b.tok = a.take<int32_t>(t);
     b.w = a.take<float>(t * K);
@@ -130,7 +132,7 @@ Bufs layout(Alloc& a, const Dims& d, const lamina::kernels::cpu::ExpertLayout& x
     for (int h = 0; h < helpers; ++h) b.hsums[h] = a.take<uint16_t>(t * N);
     b.mixed_bf = a.take<uint16_t>(p * N);
     b.bo = a.take<float>(p * N);
-    b.inj_a = a.take<float>(p * HC);
+    b.inj_a = a.take<float>(p * lamina::kernels::kGrInjectParts);
     b.rs = a.take<float>(p * HC);
     b.xq = a.take<uint8_t>(mmq::q8_bytes((int64_t) p, d.in_max()));   // the widest input
     const uint64_t u0 = a.used;
@@ -551,7 +553,8 @@ private:
     // a chunk, and its layers
     bool chunk();
     bool residual_in(int64_t t0, int64_t P);
-    bool ffn_write(int64_t t0, int64_t P, const float* norm);
+    bool ffn_write(int64_t t0, int64_t P, const lamina::kernels::GrReadRow& read);
+    lamina::kernels::GrReadRow read_row(int half, int64_t t0) const;
     bool layer(int64_t l);
     bool chunk_end();
     bool draft_pass();
@@ -566,6 +569,7 @@ private:
     bool qsa_mixer(int64_t t0);
     bool router(int64_t t0);
     void peer_runners();
+    bool rounds_input(int64_t l) const;
     bool routing_wait();
     void stage_inputs();
     bool group(int64_t l);
@@ -628,6 +632,7 @@ private:
     // its routed experts: the sub-chunks whose FFN input has gone on to the other GPUs (k_in of n_sub) and a copy's
     // error (stage_inputs), the token where the second GPU's second pass starts (split_passes)
     int64_t n_sub = 0, k_in = 0, th = 0;
+    bool q8_in = false;   // its FFN input goes to the other GPUs in q8_1 (rounds_input)
     cudaError_t in_err = cudaSuccess;
 };
 
@@ -765,11 +770,11 @@ bool Prefill::ChunkRun::residual_in(int64_t t0, int64_t P) {
 }
 
 // ---- a layer's FFN write, deferred to the sub-chunk that reads its rows next: the second GPU's sums come back a
-// sub-chunk at a time while this GPU works on the sub-chunks before (with `norm`, the next read's norm in the same
-// pass)
-bool Prefill::ChunkRun::ffn_write(int64_t t0, int64_t P, const float* norm) {
+// sub-chunk at a time while this GPU works on the sub-chunks before (with `read`, the next read's norm and inject in
+// the same pass)
+bool Prefill::ChunkRun::ffn_write(int64_t t0, int64_t P, const lamina::kernels::GrReadRow& read) {
     const uint16_t* part = nullptr;
-    float *R = b.R + t0 * D, *bo = b.bo_moe + t0 * N, *inj = b.inj_f + t0 * HC;
+    float *R = b.R + t0 * D, *bo = b.bo_moe + t0 * N, *inj = b.inj_f + t0 * lamina::kernels::kGrInjectParts;
     if (m.offload || !m.helpers.empty()) {
         cudaStreamWaitEvent(m.cs, m.ev_piece[(size_t) (t0 / SUB)], 0);
         if (m.offload) part = b.sums + t0 * N;
@@ -784,23 +789,32 @@ bool Prefill::ChunkRun::ffn_write(int64_t t0, int64_t P, const float* norm) {
         r.bo = bo;
         r.partial = part;
         r.inj = inj;
-        r.inj_ld = HC;
-        r.w_norm = norm;
-        r.eps = EPS;
-        r.rs = b.rs;
-        r.xn16 = b.xn16;
+        r.inj_parts = true;
+        r.read = read;
         try {
             lamina::kernels::cvec_apply(r, pending_cv, m.cs);
         } catch (const std::exception& e) {
             err = std::string("prefill control vector: ") + e.what();
             return false;
         }
-    } else if (norm) {
-        gr_write_norm_rs(R, bo, inj, HC, norm, EPS, b.rs, b.xn16, P, m.cs, part, shape);
+    } else if (read.w_norm != nullptr) {
+        gr_write_norm_rs(R, bo, inj, read, P, m.cs, part, shape);
     } else {
-        gr_write(R, bo, inj, HC, P, m.cs, part, shape);
+        gr_write(R, bo, inj, P, m.cs, part, shape);
     }
     return true;
+}
+
+// ---- what the read of a half takes of the rows t0.. as they are written: its norm and its inject
+lamina::kernels::GrReadRow Prefill::ChunkRun::read_row(int half, int64_t t0) const {
+    lamina::kernels::GrReadRow r;
+    r.w_norm = (const float*) L.hc[half].norm->data;
+    r.eps = EPS;
+    r.rs = b.rs;
+    r.xn16 = b.xn16;
+    r.w_inject = (const uint16_t*) L.hc[half].inject->data;
+    r.parts = half == 0 ? b.inj_a : b.inj_f + t0 * lamina::kernels::kGrInjectParts;
+    return r;
 }
 
 // ---- layer l of the chunk: its dense steps a sub-chunk at a time up to the routing, then its routed experts over the
@@ -822,6 +836,11 @@ bool Prefill::ChunkRun::layer(int64_t l) {
         err = "prefill: shared gate is not BF16";
         return false;
     }
+    for (const core::HcWeights& w : L.hc)
+        if (w.inject->kind != core::WeightKind::Bf16 || w.inject->data == nullptr) {
+            err = "prefill: " + L.name(w.inject) + " is not a resident BF16 tensor";
+            return false;
+        }
     // the hyper-connection matrices kept only in 8 bits, in BF16 for this layer
     for (int h = 0; h < 2; ++h)
         for (int k = 0; k < 2; ++k) {
@@ -833,6 +852,7 @@ bool Prefill::ChunkRun::layer(int64_t l) {
                 hc16[h][k] = dst;
             }
         }
+    q8_in = rounds_input(l);
     // ================ per sub-chunk: the mixer half, then the FFN half up to the routing ================
     mark_what = l == g.ple_layer && !ple_on ? core::kCkptAll : core::kCkptState;
     for (int64_t t0 = 0; t0 < T; t0 += SUB)
@@ -903,7 +923,7 @@ bool Prefill::ChunkRun::ple_block() {
     const lamina::kernels::PleWeights& pw = ss.ple.w;
     for (int64_t t0 = 0; t0 < T; t0 += SUB) {
         const int64_t P = std::min(SUB, T - t0);
-        if (pending && !ffn_write(t0, P, nullptr)) return false;
+        if (pending && !ffn_write(t0, P, {})) return false;
         const float* ple_emb = b.ple_emb + t0 * N;
         to_bf16(ple_emb, b.mixed_bf, P * N, m.cs);
         if (pw.key_bf16 != nullptr) {
@@ -947,19 +967,21 @@ bool Prefill::ChunkRun::sub_chunk(int64_t t0) {
         if (pf.taps != nullptr) tap_rows(t0, P);
 
         if (!(L.qsa ? qsa_mixer(t0) : gdn_mixer(t0))) return false;
-        // ---- the hyper-connection write of the mixer half, with the FFN half's norm
+        // ---- the hyper-connection write of the mixer half, with the FFN half's norm and inject
         mark(kPsHcFfn);
-        gr_write_norm_rs(b.R + t0 * D, b.bo, b.inj_a, HC, (const float*) L.hc[1].norm->data, EPS, b.rs, b.xn16, P, m.cs,
-                         nullptr, shape);
+        gr_write_norm_rs(b.R + t0 * D, b.bo, b.inj_a, read_row(1, t0), P, m.cs, nullptr, shape);
     }
     // ---- the FFN half's input is ready: its trip to the other GPUs starts here, through one host copy, or where
     // each of them has peer access to this GPU by the copies their streams make once it is written (peer_runners)
     if (m.offload || !m.helpers.empty()) {
+        if (q8_in) m.local.round_input(L.layer, mixed_h, b.mixed_q8, P);
         if (m.host_in) {
             cudaEventRecord(m.ev_mixed, m.cs);
             cudaStreamWaitEvent(m.xfer, m.ev_mixed, 0);
-            cudaMemcpyAsync((m.offload ? m.offload : m.helpers[0])->host_input() + t0 * N, mixed_h, (size_t) P * N * 2,
-                            cudaMemcpyDeviceToHost, m.xfer);
+            uint16_t* const host = (m.offload ? m.offload : m.helpers[0])->host_input() + t0 * N;
+            if (q8_in)
+                cudaMemcpyAsync(host, b.mixed_q8, (size_t) P * mmq::q8_row_bytes(N), cudaMemcpyDeviceToHost, m.xfer);
+            else cudaMemcpyAsync(host, mixed_h, (size_t) P * N * 2, cudaMemcpyDeviceToHost, m.xfer);
             cudaEventRecord(m.ev_in[(size_t) (t0 / SUB)], m.xfer);   // on to the other GPUs (stage_inputs)
         } else {
             cudaEventRecord(m.ev_in[(size_t) (t0 / SUB)], m.cs);
@@ -979,23 +1001,21 @@ void Prefill::ChunkRun::tap_rows(int64_t t0, int64_t P) {
                       (size_t) N * 2, (size_t) N * 2, (size_t) (hi - lo), cudaMemcpyDeviceToDevice, m.cs);
 }
 
-// ---- the hyper-connection read of a half (the FFN half's norm came with the mixer's write)
+// ---- the hyper-connection read of a half (the FFN half's norm and inject came with the mixer's write)
 bool Prefill::ChunkRun::hc_read(int half, int64_t t0) {
     const int64_t P = std::min(SUB, T - t0);
     uint16_t* mixed_h = b.mixed_h + t0 * N;
     const core::HcWeights& w = L.hc[half];
-    const core::WeightRef *wn = w.norm, *wd = w.down, *wu = w.up, *wi = w.inject;
-    float* inj = half == 0 ? b.inj_a : b.inj_f + t0 * HC;
+    const core::WeightRef *wn = w.norm, *wd = w.down, *wu = w.up;
     if (half == 0 && pending) {
         mark(kPsCombine);
-        if (!ffn_write(t0, P, (const float*) wn->data)) return false;
+        if (!ffn_write(t0, P, read_row(0, t0))) return false;
         mark(kPsHcRead);
     } else if (half == 0) {
-        gr_norm_rs(b.R + t0 * D, (const float*) wn->data, EPS, b.rs, b.xn16, P, m.cs, shape);
+        gr_norm_rs(b.R + t0 * D, read_row(0, t0), P, m.cs, shape);
     }
     if (!bf16_proj(m.gemm, wd, b.xn16, b.lo, P, L.name(w.down), err, 0, hc16[half][0])) return false;
     gr_silu(b.lo, b.lo16, P, m.cs, shape);
-    if (!bf16_proj(m.gemm, wi, b.xn16, inj, P, L.name(w.inject), err)) return false;
     const uint16_t* wu16 = hc16[half][1] ? hc16[half][1] : (const uint16_t*) wu->data;
     if (P >= UPMIX_MIN && wu->kind == core::WeightKind::Bf16 && wu16 != nullptr) {
         gr_upmix(b.lo16, wu16, b.R + t0 * D, b.rs, (const float*) wn->data, nullptr, b.mixed_bf, P, m.cs, mixed_h,
@@ -1106,6 +1126,19 @@ bool Prefill::ChunkRun::router(int64_t t0) {
     return true;
 }
 
+// ---- whether the layer's FFN input goes to the other GPUs rounded to q8_1, as their experts read it: in a chunk of
+// one sub-chunk, whose experts there wait for it over this GPU's link (a longer chunk's trips run beside its dense
+// steps).  LAMINA_PREFILL_Q8_INPUT=0 (an A/B): in FP16
+bool Prefill::ChunkRun::rounds_input(int64_t l) const {
+    static const bool on = [] {
+        const char* v = std::getenv("LAMINA_PREFILL_Q8_INPUT");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (!on || b.mixed_q8 == nullptr || !m.local.rounds_input(l)) return false;
+    if (m.offload && !m.offload->rounds_input(l)) return false;
+    return std::all_of(m.helpers.begin(), m.helpers.end(), [&](const ExpertRunner* h) { return h->rounds_input(l); });
+}
+
 // ---- the runners on other GPUs: each one's input and sums by peer copies where its GPU and this one have peer access
 // (core::PeerLinks: one buffer straight into the other, made by the card whose context has the other's memory; for
 // the sums no new wait - the copy of a layer's piece into this GPU's buffer follows the rows of that layer the pass
@@ -1123,12 +1156,12 @@ void Prefill::ChunkRun::peer_runners() {
     m.host_in = false;
     if (m.offload) {
         const bool p = direct(m.offload);
-        m.offload->set_peer(p ? b.mixed_h : nullptr, p ? b.sums : nullptr);
+        m.offload->set_peer(p ? b.mixed_h : nullptr, p ? b.sums : nullptr, b.mixed_q8);
         m.host_in = m.host_in || !p;
     }
     for (size_t h = 0; h < m.helpers.size(); ++h) {
         const bool p = direct(m.helpers[h]);
-        m.helpers[h]->set_peer(p ? b.mixed_h : nullptr, p ? b.hsums[h] : nullptr);
+        m.helpers[h]->set_peer(p ? b.mixed_h : nullptr, p ? b.hsums[h] : nullptr, b.mixed_q8);
         m.host_in = m.host_in || !p;
     }
 }
@@ -1175,8 +1208,8 @@ void Prefill::ChunkRun::stage_inputs() {
             return;
         }
         const int64_t rows = std::min(SUB, T - k_in * SUB);
-        if (m.offload) m.offload->stage_input(k_in * SUB, rows, m.ev_in[(size_t) k_in]);
-        for (ExpertRunner* h : m.helpers) h->stage_input(k_in * SUB, rows, m.ev_in[(size_t) k_in]);
+        if (m.offload) m.offload->stage_input(k_in * SUB, rows, m.ev_in[(size_t) k_in], q8_in);
+        for (ExpertRunner* h : m.helpers) h->stage_input(k_in * SUB, rows, m.ev_in[(size_t) k_in], q8_in);
         ++k_in;
     }
 }
@@ -1346,7 +1379,7 @@ bool Prefill::ChunkRun::chunk_end() {
     if (m.out != nullptr && !pull && (host_out = m.out->out_begin(err)) == nullptr) return false;
     for (int64_t t0 = 0; t0 < T; t0 += SUB) {
         const int64_t P = std::min(SUB, T - t0);
-        if (!ffn_write(t0, P, nullptr)) return false;
+        if (!ffn_write(t0, P, {})) return false;
         if (m.out == nullptr) continue;
         const size_t k = (size_t) (t0 / SUB);
         cudaEventRecord(m.ev_written[k], m.cs);

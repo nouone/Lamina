@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace lamina::core {
 
@@ -12,6 +13,16 @@ namespace lamina::core {
 /// counted) less `headroom`, where that is more than cudaMemGetInfo's `cuda_free` (MemFree alone)
 inline size_t uma_free(size_t cuda_free, uint64_t avail, uint64_t headroom) {
     return avail > headroom && avail - headroom > cuda_free ? (size_t) (avail - headroom) : cuda_free;
+}
+
+/// LAMINA_VRAM_CAP_MIB's bytes (tests: every card as one of that many MiB, a smaller card's stand-in, for the
+/// engine's plans and lamina check's), 0 where it is not set
+inline uint64_t vram_cap_bytes() {
+    static const uint64_t cap = [] {
+        const char* v = std::getenv("LAMINA_VRAM_CAP_MIB");
+        return v != nullptr ? (uint64_t) std::strtoull(v, nullptr, 10) << 20 : 0;
+    }();
+    return cap;
 }
 
 /// cudaMemGetInfo of the current device, its free figure as the engine counts it.  On a GPU that shares the system's

@@ -1154,7 +1154,6 @@ bool Verifier::WindowRecorder::post(int64_t l, int grp) {
         r.hc = HC;
         r.bo = ver.bo_ + tb * N;
         r.inj = ver.inj2_ + tb * HC;
-        r.inj_ld = HC;
         cvec_apply(r, cv, cs);
     } else if (l == g.n_layers - 1) {
         gr_write(Rt(tb), ver.bo_ + tb * N, ver.inj2_ + tb * HC, hc_shape, Rt(tb), cs, te - tb);
@@ -1371,9 +1370,8 @@ bool Verifier::WindowRun::run(const int32_t* tokens, PoolMultiFn pool, void* use
     VDBG("staging\n");
     stage(tokens);
     VDBG("staged; launching\n");
-    const cudaError_t le = cudaGraphLaunch(v.exec_[T], v.cs_);
-    if (le != cudaSuccess || cudaEventRecord(v.done_, v.cs_) != cudaSuccess) {
-        err = std::string("verify: launch: ") + cudaGetErrorString(cudaGetLastError());
+    if (const cudaError_t le = cudaGraphLaunch(v.exec_[T], v.cs_); le != cudaSuccess) {
+        err = std::string("verify: launch: ") + cudaGetErrorString(le);
         return false;
     }
     (void) cudaStreamQuery(v.cs_);
@@ -1395,7 +1393,15 @@ bool Verifier::WindowRun::run(const int32_t* tokens, PoolMultiFn pool, void* use
                 late.start(t, v.sink_.tier_flag[t], want);
                 ++v.late2[t];
             }
-        if (v.tail_ != nullptr && k + 1 == rings) v.tail_(v.tail_user_);
+        if (v.tail_ != nullptr && k + 1 == rings) {
+            // recorded only now, every flag of this thread's raised: under WDDM a record can block for as long as the
+            // graph spins (a card out of VRAM), and before that only this thread ends the spin
+            if (const cudaError_t re = cudaEventRecord(v.done_, v.cs_); re != cudaSuccess) {
+                err = std::string("verify: the window's end event: ") + cudaGetErrorString(re);
+                return release();
+            }
+            v.tail_(v.tail_user_);
+        }
         if (v.predicts(l, tg.n)) take_prediction(l);
         // a guarded tier's pump never runs while a GPU tier is behind: its enqueue can block on a GPU that is spinning
         // on the tier's flag, and this thread is what launches that tier's next graph (deadlock)

@@ -149,7 +149,10 @@ int main() {
         check(write_model(dir.path / "geometry.gguf", Dims{}, g).empty() && g.n_layers == 3 && g.n_mtp == 1 &&
                   g.dense(0) && g.attn(1) && g.moe(1) && !g.attn(2) && g.moe(2) && g.attn(3),
               "the geometry: a dense layer, an attention and a DeltaProduct layer with experts, the MTP block");
-        check(nc::cell_bytes(g) == (2 * 256 + 128) * 2, "a cell: K and V of one head and the indexer's key in FP16");
+        check(nc::cell_bytes(g, false) == (2 * 256 + 128) * 2,
+              "a cell: K and V of one head and the indexer's key in FP16");
+        check(nc::cell_bytes(g, true) == 2 * (256 + 256 / 32 * 2) + 128 * 2,
+              "q8_0: K and V in rows of int8 values and a block's FP16 scale, the indexer's key in FP16");
         const uint64_t channels = 2 * 128 + nc::kHouseholder * (2 * 128 + 2 * 64);
         check(nc::layer_state_bytes(g) == (2 * 128 * 64 + 3 * channels) * 4,
               "a DeltaProduct layer's state: its recurrence and three rows of conv channels in FP32");
@@ -162,8 +165,8 @@ int main() {
                   w.b - w.a == rows * g.ssm_heads &&
                   w.b + rows * steps * g.ssm_heads == storage.data() + storage.size(),
               "verification inputs fill one window without overlap");
-        check(nc::layer_context_bytes(g, 1, 1000) == 1000 * nc::cell_bytes(g) &&
-                  nc::layer_context_bytes(g, 2, 1000) == nc::layer_state_bytes(g),
+        check(nc::layer_context_bytes(g, 1, 1000, false) == 1000 * nc::cell_bytes(g, false) &&
+                  nc::layer_context_bytes(g, 2, 1000, false) == nc::layer_state_bytes(g),
               "a layer's context bytes: an attention layer's cells, a DeltaProduct layer's state");
         check(nc::held_score_rows(8) == 8 && nc::held_score_rows(1024) == nc::kScoreRowsMax &&
                   nc::card_cell_bytes(1024) == (uint64_t) nc::kScoreRowsMax * 4,

@@ -1,9 +1,10 @@
 // include/lamina/core/prompt_marks.hpp - where a prompt's read keeps checkpoints besides its periodic ones and its
-// end, the rules the four paths' reads share: the turn (the start of the prompt's last message, the paths of Qwen's
+// end, the rules every path's read shares: the turn (the start of the prompt's last message, the paths of Qwen's
 // template), the fork (where the prompt leaves the request before), a few cells before the end of a last message that
-// grows between requests, that message's start; the 16-cell rule every path's read applies, and the filter the qwen35
-// path and Inkling 2 put their marks through.  Each path passes its messages' grammar and keeps its own grid
-// (Flash-Next's scan, Hy4-flash's indexer pool) and its pictures' rule.  CPU only.
+// grows between requests, that message's start; the 16-cell rule, and the filter the qwen35 path, Inkling 2 and the
+// split paths (Gemma 4, Mistral 5 Nano: read_marks over a ChatGrammar) put their marks through.  Each path passes its
+// messages' grammar and keeps its own grid (Flash-Next's scan, Hy4-flash's indexer pool) and its pictures' rule.  CPU
+// only.
 #pragma once
 
 #include <algorithm>
@@ -108,6 +109,80 @@ std::vector<int64_t> fit_marks(std::vector<int64_t> want, int64_t last_msg, Fits
         marks.insert(std::upper_bound(marks.begin(), marks.end(), last_msg), last_msg);
         optional = last_msg;
     }
+    return marks;
+}
+
+/// A chat's message tokens as a model's vocabulary has them (-1s: none): a message opens with one of `starts` right
+/// after one of `ends` (or a cell later: a newline between them), after the prompt's BOS or at its first cell (such a
+/// token inside a message's text, which the server's tokenizer reads as the token, opens none); its text starts `head`
+/// cells after its first (its role and a newline)
+struct ChatGrammar {
+    std::vector<int32_t> starts, ends;
+    int32_t bos = -1;
+    int64_t head = 1;
+    /// A prompt ends with a generation prompt (the model's turn opened), which the history renders otherwise (Gemma
+    /// 4's empty thought channel): the turn's start is a checkpoint (turn_mark).  false: a prompt ends where a turn
+    /// ends, and its end stays in the cache's chain (SequenceCache::keep_ends) for a request that edits the next
+    /// message.
+    bool gen_prompt = false;
+    static bool among(const std::vector<int32_t>& set, int32_t t) {
+        return t >= 0 && std::find(set.begin(), set.end(), t) != set.end();
+    }
+    bool ends_at(const std::vector<int32_t>& ids, int64_t i) const { return among(ends, ids[(size_t) i]); }
+    bool opens(const std::vector<int32_t>& ids, int64_t i) const {
+        return among(starts, ids[(size_t) i]) && (i == 0 || (bos >= 0 && ids[(size_t) i - 1] == bos) ||
+                                                  ends_at(ids, i - 1) || (i >= 2 && ends_at(ids, i - 2)));
+    }
+    bool on() const { return !starts.empty() && !ends.empty(); }
+};
+
+/// The marks of a read of `ids` from `reuse` on besides its periodic ones and its end (which stays in the chain where a
+/// prompt ends where a turn does, so a request that edits the next message continues from there), ascending, each in
+/// (reuse, n) with two cells or more to its neighbours and the ends: where this prompt leaves the one before (`d`: the
+/// cells the two share; agents send one long start again with another tail, and the next such request continues from
+/// there), a few cells before the end of a last message that grows between requests, before the last message
+/// (`optional`: a client that sends that message again after each new turn leaves the prompt there, a sibling with
+/// another first message after one system prompt too), and `pic` (behind the prompt's last picture, 0: none).  A fork
+/// up to kNearStart cells into the last message is taken at that message's start, which serves both.
+inline std::vector<int64_t> chat_marks(const ChatGrammar& g, const std::vector<int32_t>& ids, int64_t reuse, int64_t d,
+                                       int64_t pic, int64_t& optional) {
+    const int64_t n = (int64_t) ids.size();
+    int64_t fork = fork_mark(d, reuse, n, 0);
+    const LastMessage lm = last_message(
+        n, reuse, [&](int64_t i) { return g.ends_at(ids, i); },
+        [&](int64_t i) {
+            int64_t start = i;   // the message's first token
+            while (start > 0 && !g.opens(ids, start)) --start;
+            return std::pair<int64_t, int64_t>(start, start + g.head);
+        });
+    const MessageMarks mm = message_marks(lm, d, reuse, fork, true);
+    int64_t last_msg = mm.last_msg;
+    near_start(fork, last_msg);
+    const auto fits = [&](int64_t p) { return p >= reuse + 2 && p <= n - 2; };
+    return fit_marks({fork, mm.msg_end, pic}, last_msg, fits, optional);
+}
+
+/// chat_marks of a prompt whose pictures' cells are negative (program/serve_io.hpp's image_cells): the cells it shares
+/// with `prev`, the request before's prompt (this one's after the call), and the mark behind its last picture's block
+/// (past the token that ends it); with a generation prompt (g.gen_prompt) the turn's start too, however near the
+/// read's start (a follow-up continues from it)
+inline std::vector<int64_t> read_marks(const ChatGrammar& g, std::vector<int32_t>& prev,
+                                       const std::vector<int32_t>& ids, int64_t reuse, int64_t& optional) {
+    const int64_t n = (int64_t) ids.size();
+    const int64_t lim = std::min<int64_t>((int64_t) prev.size(), n - 1);
+    int64_t d = 0;
+    while (d < lim && prev[(size_t) d] == ids[(size_t) d]) ++d;
+    int64_t pic = 0;
+    for (int64_t i = n - 1; i > reuse; --i)
+        if (ids[(size_t) i] < 0) {
+            pic = i + 2;
+            break;
+        }
+    std::vector<int64_t> marks = chat_marks(g, ids, reuse, d, pic, optional);
+    prev = ids;
+    const int64_t q = g.gen_prompt ? turn_mark(ids, reuse, [&](int64_t i) { return g.opens(ids, i); }, -1) : 0;
+    if (q > 0 && std::none_of(marks.begin(), marks.end(), [&](int64_t p) { return std::abs(p - q) < 2; }))
+        marks.insert(std::upper_bound(marks.begin(), marks.end(), q), q);
     return marks;
 }
 

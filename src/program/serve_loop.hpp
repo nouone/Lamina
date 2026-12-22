@@ -113,11 +113,14 @@ private:
     void save_profile(const char* why);
     void print_cache();     ///< the CACHE line (the server's Conversation cache card): at READY, then before each DONE
     void print_experts();   ///< the EXPERTS line (the Monitor's experts column): at READY, then before each DONE
-    void replan();          ///< --arena-place: the swaps for the residency the tiers left, planned after a request
+    /// The lent slots' refill the last answer did not finish, a batch at a time while no request waits.
+    void finish_refill();
+    void replan();   ///< --arena-place: the swaps for the residency the tiers left, planned once its refill is in
     bool next_line(std::string& out);   ///< the next request's line, the arena's swaps and the profile's save first
     void pp_line(int64_t done);
     void tr(const char* what, long long a = -1, long long b = -1);
-    /// Every tier's queued moves sent, landed and admitted: no copy may still land in a slot the prompt path borrows
+    /// Every tier's queued moves given up or, their residents gone, sent, landed and admitted: no copy may still land
+    /// in a slot the prompt path borrows
     void land_moves();
     void lead_tick(double all);   ///< `all`: the share of the part read
     TierCounters tier_counters();
@@ -191,7 +194,7 @@ private:
     std::optional<ServeInput> in;
     /// --arena-place: after a request, the arena's swaps for the residency the tiers left, a slice at a time while
     /// no request waits (the GPUs' copies from the arena are done first: nothing reads it meanwhile)
-    bool replace = false;
+    bool replace = false, replan_due = false;
     size_t replace_left = 0, replace_planned = 0;
     Clock::time_point replace_t0{};
     /// PP <done> <total> <ms> <tok/s>: the prompt's progress, one line per chunk (the server's progress and

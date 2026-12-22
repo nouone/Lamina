@@ -54,6 +54,10 @@ const std::vector<OptionHelp>& engine_options() {
          "CARD+CARD=MODE rules override individual pairs. lamina check shows the selected modes"},
 
         {"", "", 0, "The tiers and the CPU"},
+        {"--warm-ms", "N", S,
+         "Hy4-flash, and Gemma 4 and Mistral 5 Nano over two or more GPUs: a request after a pause of a second or "
+         "more runs a low-priority kernel on each GPU whose clocks are not locked for N ms, so that their clocks are "
+         "up (default 500; 0: off)"},
         {"--clocks-hold", "TIME", S,
          "Flash-Next, Inkling 2, Gemma 4 and Mistral 5 Nano: keep card clock locks this long after a request "
          "(defaults: 5s; the others 1s)"},
@@ -131,8 +135,8 @@ const std::vector<OptionHelp>& engine_options() {
          "Flash-Next: verify windows of up to T tokens, the last one and T-1 drafts (2-8, default 4; 6 with a DFlash2 "
          "drafter): every further token routes its own experts"},
         {"--spec-min-p", "P", S,
-         "stop drafting when the drafts' joint probability falls below P, on Flash-Next's path a draft's own (default "
-         "0.5; engines with built-in MTP: 0)"},
+         "stop drafting when the drafts' joint probability falls below P, on Flash-Next's path a draft's own, on "
+         "Mistral 5 Nano's a sampled request's alone (default 0.5; Qwen3.6, Qwen3.8-27B and Hy4-flash: 0; not Gemma 4)"},
         {"--spec-lookup", "N", S,
          "where the text's last N tokens or more occurred before, up to 7 of the tokens that followed there are the "
          "window's drafts (prompt lookup; default 16; 0: off)"},
@@ -240,9 +244,6 @@ const std::vector<OptionHelp>& engine_options() {
         {"--prefill-lend", "N", S,
          "an answer that has run N tokens lends the prompt path's buffers on the main GPU to its expert "
          "slots until the next prompt part (default 0: off)"},
-        {"--warm-ms", "N", S,
-         "a request after a pause of a second or more runs a low-priority kernel on each GPU for N ms, so "
-         "that their clocks are up (default 500; 0: off)"},
         {"--tier-doorbell", "", S,
          "queue tier work behind host-signaled doorbells (off by default; intended for measurements)"},
 

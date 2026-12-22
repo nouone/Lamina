@@ -8,6 +8,7 @@
 #include "lamina/kernels/expert_groups.cuh"
 #include "lamina/kernels/f16_bits.hpp"
 #include "lamina/kernels/fa_frag.cuh"
+#include "lamina/kernels/fa_q8.cuh"
 #include "lamina/kernels/fa_tile64.cuh"
 #include "lamina/kernels/fast_math.cuh"
 #include "lamina/kernels/iq_kernels.hpp"
@@ -31,7 +32,7 @@ using g4k::kThreads;
 
 unsigned grid1(int64_t n, int b = kThreads) { return (unsigned) ((n + b - 1) / b); }
 
-g4k::Cells cells_of(const LayerCells& c) { return {c.k, c.v, c.cap, c.ring}; }
+g4k::Cells cells_of(const LayerCells& c) { return {c.k, c.v, c.cap, c.ring, c.q8}; }
 
 /// f(std::integral_constant<int, HD>) at a layer's head width HD (kernel_limits refuses others)
 template <class F> void at_width(int hd, F&& f) {
@@ -58,16 +59,17 @@ template <int HD> int attn_pairs() {
 
 constexpr int kMTileRows = 16;   // an m-tile's rows (the tensor cores' m16n8k16)
 
-/// A decode attention on the tensor cores (gemma4_fa.cuh's k_fa_dec), MT m-tiles a block: its dynamic shared memory
-/// allowed on the first launch
-template <int HD, int MT>
+/// A decode attention on the tensor cores (gemma4_fa.cuh's k_fa_dec), MT m-tiles a block, Q8: the cells in q8_0 rows:
+/// its dynamic shared memory allowed on the first launch
+template <int HD, int MT, bool Q8>
 void dec_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T, int H, int HKV, int window, int chunk,
                 int n_chunk, float* pacc, float* pm, float* pl, cudaStream_t st) {
     static K::SmemOnce smem;
-    smem(g4fa::k_fa_dec<HD, MT>, (int) sizeof(g4fa::DecSmem<HD, MT>), "Gemma 4's decode attention");
+    constexpr size_t bytes = g4fa::dec_smem_bytes<HD, MT, Q8>();
+    smem(g4fa::k_fa_dec<HD, MT, Q8>, (int) bytes, "Gemma 4's decode attention");
     const int rows = T * (H / HKV);
     const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((rows + kMTileRows * MT - 1) / (kMTileRows * MT)));
-    g4fa::k_fa_dec<HD, MT><<<grid, g4fa::dec_threads<HD, MT>(), sizeof(g4fa::DecSmem<HD, MT>), st>>>(
+    g4fa::k_fa_dec<HD, MT, Q8><<<grid, g4fa::dec_threads<HD, MT>(), bytes, st>>>(
         q, g4fa::Src{c.k, c.v, c.cap, c.ring}, pos0, T, H, window, chunk, n_chunk, pacc, pm, pl);
 }
 
@@ -85,11 +87,17 @@ void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T
                  int n_chunk, float* pacc, float* pm, float* pl, float* out, cudaStream_t st) {
     const int G = H / HKV, chunk = window > 0 ? kSwaChunkCells : kChunkCells;
     if constexpr (HD == sizes::kHeadWide) {
-        if (T * G <= kMTileRows) dec_launch<HD, 1>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
-        else if (T * G <= 2 * kMTileRows)
-            dec_launch<HD, 2>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
-        else dec_launch<HD, 4>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
-    } else {
+        const auto by_rows = [&](auto q8) {
+            constexpr bool Q8 = decltype(q8)::value;
+            if (T * G <= kMTileRows)
+                dec_launch<HD, 1, Q8>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
+            else if (T * G <= 2 * kMTileRows)
+                dec_launch<HD, 2, Q8>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
+            else dec_launch<HD, 4, Q8>(q, c, pos0, T, H, HKV, window, chunk, n_chunk, pacc, pm, pl, st);
+        };
+        if (c.q8) by_rows(std::true_type{});
+        else by_rows(std::false_type{});
+    } else {   // (a window layer's ring: FP16)
         const int np = std::min(T * G, attn_pairs<HD>());
         const dim3 grid((unsigned) n_chunk, (unsigned) HKV, (unsigned) ((T * G + np - 1) / np));
         g4k::k_attn_dec<HD><<<grid, 32 * std::max(np, g4k::kDecWarps), g4k::attn_smem<HD>(np), st>>>(
@@ -98,24 +106,31 @@ void attn_launch(const float* q, const g4k::Cells& c, const int32_t* pos0, int T
     g4k::k_attn_merge<<<T * H, HD, 0, st>>>(pacc, pm, pl, pos0, H, window, chunk, n_chunk, out);
 }
 
-/// A prompt chunk's attention of a layer (gemma4_fa.cuh), `see` its pictures' rows' reach (null: none): the kernel's
-/// dynamic shared memory allowed on its first launch
-template <int HD, bool PICTURES>
+/// A prompt chunk's attention of a layer (gemma4_fa.cuh), `see` its pictures' rows' reach (null: none), Q8: the cells
+/// in q8_0 rows: the kernel's dynamic shared memory allowed on its first launch
+template <int HD, bool PICTURES, bool Q8>
 void fa_launch(const float* q, const g4fa::Src& src, float* out, int T, int H, int HKV, int p0, int window,
                const int32_t* see, cudaStream_t st) {
     static K::SmemOnce smem;
-    smem(g4fa::k_fa<HD, PICTURES>, (int) sizeof(g4fa::Smem<HD>), "Gemma 4's prompt attention");
+    constexpr size_t bytes = g4fa::smem_bytes<HD, Q8>();
+    smem(g4fa::k_fa<HD, PICTURES, Q8>, (int) bytes, "Gemma 4's prompt attention");
     const int tt = g4fa::rows<HD>() / (H / HKV);
-    g4fa::k_fa<HD, PICTURES>
-        <<<dim3((unsigned) ((T + tt - 1) / tt), (unsigned) HKV), g4fa::kThreads, sizeof(g4fa::Smem<HD>), st>>>(
-            q, src, out, T, H, p0, window, see);
+    g4fa::k_fa<HD, PICTURES, Q8><<<dim3((unsigned) ((T + tt - 1) / tt), (unsigned) HKV), g4fa::kThreads, bytes, st>>>(
+        q, src, out, T, H, p0, window, see);
 }
 
+/// q8: a full layer's q8_0 cells, which no picture's rows see past (`see` null)
 template <int HD>
-void fa_launch(const float* q, const g4fa::Src& src, float* out, int T, int H, int HKV, int p0, int window,
+void fa_launch(const float* q, const g4fa::Src& src, bool q8, float* out, int T, int H, int HKV, int p0, int window,
                const int32_t* see, cudaStream_t st) {
-    if (see != nullptr) fa_launch<HD, true>(q, src, out, T, H, HKV, p0, window, see, st);
-    else fa_launch<HD, false>(q, src, out, T, H, HKV, p0, window, see, st);
+    if constexpr (HD == sizes::kHeadWide) {
+        if (q8) {
+            fa_launch<HD, false, true>(q, src, out, T, H, HKV, p0, window, nullptr, st);
+            return;
+        }
+    }
+    if (see != nullptr) fa_launch<HD, true, false>(q, src, out, T, H, HKV, p0, window, see, st);
+    else fa_launch<HD, false, false>(q, src, out, T, H, HKV, p0, window, see, st);
 }
 
 }   // namespace
@@ -146,7 +161,7 @@ void Engine::attention(const Layer& L, int li, int T) {
         const g4fa::Src src{c.k, c.v, c.cap, c.ring, apart ? sk : nullptr, apart ? sv : nullptr};
         const int32_t* see = map_on && !L.full && g.pictures_see_ahead() ? d_map + tmax : nullptr;
         at_width(L.hd, [&](auto hd) {
-            fa_launch<decltype(hd)::value>(qr, src, att, T, L.n_head, L.n_kv, (int) pos, window, see, st);
+            fa_launch<decltype(hd)::value>(qr, src, c.q8, att, T, L.n_head, L.n_kv, (int) pos, window, see, st);
         });
         if (apart && L.last_on_cells) {   // the chunk's last rows into the ring
             const int n = std::min(T, c.ring);
@@ -191,15 +206,21 @@ void Engine::experts_rows(const Layer& L, int r0, int T) {
     } else {
         K::group_rank<false><<<1, K::kGroupRankEntries, 0, st>>>(ids, n_ent, Kp, nullptr, L.experts, L.stride, grp_ptr,
                                                                  grp_start, n_groups, ent_dst, ent_tok);
+        const unsigned long long* blobs = grp_ptr;
+        if (L.in_ram) {   // (the routed blobs into VRAM first, by the whole card)
+            K::stage_blobs<<<K::kStageBlobBlocks, K::kStageBlobThreads, 0, st>>>(
+                grp_ptr, n_groups, (uint32_t) (L.stride / sizeof(int4)), reinterpret_cast<int4*>(ram_stage), staged);
+            blobs = staged;
+        }
         quant(h2 + at, N, T);
-        K::native_expert_grouped(L.gl, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
+        K::native_expert_grouped(L.gl, blobs, grp_start, n_groups, ent_dst, ent_tok,
                                  std::min<int64_t>(n_ent, g.n_expert), n_ent, pr.xq,
                                  (int64_t) (N / 32) * lamina::kQ8_1Bytes, escr, erows, st);
     }
     g4k::k_combine<<<T, kRowThreads, 0, st>>>(erows, ewts, nullptr, Kp, moe + at, N);
 }
 
-void Engine::route_sorted(const Layer& L, int T) {
+void Engine::route_sorted(const Layer& L, int T, bool to_host) {
     const Geometry& g = m->g;
     const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, n_ent = T * Kp;
     // the router's logits as one product, each row's picks
@@ -212,8 +233,8 @@ void Engine::route_sorted(const Layer& L, int T) {
     r.K = N;
     K::gemm32(r, pr.gscr, st);
     g4k::k_route_rows<<<T, 32, 0, st>>>(lg_r, L.down_scale, E, Kp, ids, ewts);
-    // the entries sorted by expert; the most rows one has and the bounds on the host (MMQ's tiles)
     CK(K::sort_entries(ids, n_ent, Kp, E, rcnt, rcur, rbounds, rmax, ent_dst, ent_tok, rinv, st));
+    if (!to_host) return;
     CK(cudaMemcpyAsync(hroute, rmax, 4, cudaMemcpyDeviceToHost, st));
     CK(cudaMemcpyAsync(hroute + 1, rbounds, ((size_t) E + 1) * 4, cudaMemcpyDeviceToHost, st));
     CK(cudaStreamSynchronize(st));
@@ -222,7 +243,10 @@ void Engine::route_sorted(const Layer& L, int T) {
 void Engine::experts_mmq(const Layer& L, int T) {
     const Geometry& g = m->g;
     const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, FE = (int) g.n_ff_exp, n_ent = T * Kp;
-    route_sorted(L, T);
+    // on one card MMQ's tiles come from the bounds on the host, none empty; a split lays them out on the device, so
+    // that the host waits for no layer and the cards run a prompt's chunks at once
+    const bool one = cards.empty();
+    route_sorted(L, T, one);
     // gate+up of each expert's rows, GEGLU, down into the sorted rows; the combine reads them through rinv
     MMQ::quantize(h2, ent_tok, pr.mq_x, L.gl.gu_type, N, N, n_ent, st);
     MMQ::Product gu;
@@ -234,11 +258,12 @@ void Engine::experts_mmq(const Layer& L, int T) {
     gu.n = E;
     gu.xq = pr.mq_x;
     gu.bounds = rbounds;
-    gu.bounds_h = hroute + 1;
+    gu.bounds_h = one ? hroute + 1 : nullptr;
     gu.ids = ident;
     gu.ids_rows = ident_rows;
     gu.total_rows = n_ent;
-    gu.max_rows = hroute[0];
+    gu.max_rows = one ? hroute[0] : T;             // (a token picks an expert once)
+    gu.opt_rows = one ? 0 : (n_ent + E - 1) / E;   // the tile width for an expert's mean rows, as llama.cpp's launches
     gu.dst = mq_gu;
     gu.ld_dst = 2 * FE;
     pr.mctx->run(gu, st);
@@ -250,7 +275,7 @@ void Engine::experts_mmq(const Layer& L, int T) {
 void Engine::experts_gemm(const Layer& L, int T) {
     const Geometry& g = m->g;
     const int N = (int) g.n_embd, E = (int) g.n_expert, Kp = (int) g.top_k, FE = (int) g.n_ff_exp, n_ent = T * Kp;
-    route_sorted(L, T);
+    route_sorted(L, T, true);
     // a product per expert over its sorted rows: X its rows (BF16), W its matrix, the rows of Y at its bound
     auto each = [&](const uint16_t* rows, int n_in, size_t off, float* y, int n_out) {
         for (int e = 0; e < E; ++e) {
@@ -365,6 +390,37 @@ void Engine::forward_part(int T, int heads) {
         return;
     }
     part_body(T, heads);
+}
+
+void Engine::embed_ahead(const int32_t* toks, int T) {
+    SplitEmbedding& e = split_embd;
+    const int64_t N = m->g.n_embd;
+    use_card(n_cards() - 1);
+    e.stage.put(e.tok_pos, pos, toks, T, e.st);
+    K::iq_embed_rows(m->embd.type, m->embd.d, m->embd_row, m->g.n_vocab, e.tok_pos + 1, T, N, e.x, e.st);
+    hand_off(0, cards[0].x, e.x, (size_t) (T * N) * sizeof(float), e.st, e.ev);
+}
+
+void Engine::chunk(const int32_t* toks, int T, int heads, int next) {
+    if (cards.empty()) {
+        put_tokens(toks, T);
+        forward_part(T, heads);
+        CK(cudaStreamSynchronize(st));   // (feed's progress counts chunks read; nothing else to run meanwhile)
+        return;
+    }
+    // Every copy is queued in the order the cards come to it: a copy behind a wait holds up those queued after it on
+    // its GPU's copy engine.  So a card's tokens go out with its layers, not with the first card's, and the next
+    // chunk's embedding before this one's rows go to the last card.
+    const int last = n_cards() - 1;
+    if (!split_embd.ahead) embed_ahead(toks, T);
+    for (int s = 0; s <= last; ++s) {
+        use_card(s);
+        tok_stage.put(pos0, pos, toks, T, st);
+        forward_part(T, heads);
+        if (s < last) hand(s + 1, T);
+        if (s == 0 && next > 0) embed_ahead(toks + T, next);
+    }
+    split_embd.ahead = next > 0;
 }
 
 void Engine::forward(int T, int heads) {

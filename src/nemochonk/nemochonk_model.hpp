@@ -8,6 +8,7 @@
 #include "lamina/core/cuda_owners.hpp"
 #include "lamina/core/gguf_loader.hpp"
 #include "lamina/core/layer_split.hpp"
+#include "lamina/core/prompt_marks.hpp"
 #include "lamina/core/weight_arena.hpp"
 #include "lamina/kernels/iq_kernels.hpp"
 #include "lamina/nemochonk/geometry.hpp"
@@ -97,7 +98,9 @@ struct Model {
     std::vector<int32_t> end_ids;      // the tokens an answer ends with
     double gib = 0;                    // the weights' GiB on the GPUs
     int32_t image_pad = -1;            // [IMG]: a picture's cells in a prompt (the server writes one a row)
-    bool float_mats = false;           // F16 or BF16 matrices on the products (a chunk's input rounded to them)
+    lamina::core::ChatGrammar chat;    // the chat's messages, where a read takes the prompt cache's checkpoints
+    bool kv_q8 = false;        // --kv q8_0 (set before load): the attention blocks' K and V in q8_0 rows, else FP16
+    bool float_mats = false;   // F16 or BF16 matrices on the products (a chunk's input rounded to them)
     // the layer split: the last stage holds the head and the final norm
     lamina::core::Stages stages;
 };

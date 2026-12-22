@@ -179,6 +179,7 @@ int main() {
     // a request's levels as Qwen's: high is high (Qwen4's own), off and none are no thinking
     CHECK(lamina::effort_kwargs("off") == json({{"enable_thinking", false}}));
     CHECK(lamina::effort_kwargs("none") == json({{"enable_thinking", false}}));
+    CHECK(lamina::effort_kwargs("no_think") == json({{"enable_thinking", false}}));   // (Hy4-flash's template's word)
     CHECK(lamina::effort_kwargs("medium") == json({{"reasoning_effort", "medium"}}));
     CHECK(lamina::effort_kwargs("high") == json({{"reasoning_effort", "high"}}));
     CHECK(lamina::effort_kwargs("xhigh") == json({{"reasoning_effort", "xhigh"}}));

@@ -6,6 +6,7 @@
 #include "lamina/core/layer_split.hpp"
 #include "lamina/gemma4/geometry.hpp"
 #include "lamina/gemma4/kernel_sizes.hpp"
+#include "lamina/kernels/q8_rows.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -22,13 +23,37 @@ inline bool one_card(const Geometry& g) { return g.n_ple > 0 || g.n_kv_layers < 
 /// A window layer's cells: its window and a decode or verify forward's rows past it
 inline int64_t ring_cells(const Geometry& g) { return g.n_swa + sizes::kMaxT; }
 
-/// A cell's K (or V) of layer l in FP16: its KV heads' values
-inline uint64_t kv_cell_bytes(const Geometry& g, int64_t l) { return (uint64_t) g.kv_width(l) * sizeof(uint16_t); }
+/// Whether layer l keeps its cells in q8_0 rows with `q8` (--kv q8_0): a full layer whose heads are the 512-wide ones
+/// the attention kernels read q8_0 rows for (every Gemma 4 size's); the window layers' rings stay FP16
+inline bool q8_cells(const Geometry& g, int64_t l, bool q8) {
+    return q8 && g.full(l) && g.head_dim(l) == sizes::kHeadWide;
+}
+
+/// A cell's K (or V) of layer l: its KV heads' values in FP16, or in q8_0 rows (q8_cells)
+inline uint64_t kv_cell_bytes(const Geometry& g, int64_t l, bool q8) {
+    return q8_cells(g, l, q8) ? (uint64_t) (g.kv_heads(l) * lamina::kernels::q8_rows::row_bytes(g.head_dim(l)))
+                              : (uint64_t) g.kv_width(l) * sizeof(uint16_t);
+}
 
 /// Layer l's own K and V: a cell's (a full layer's) or its ring's (a window layer's); none where it reads another
 /// layer's cells
-inline uint64_t cell_bytes(const Geometry& g, int64_t l) {
-    return l < g.n_kv_layers ? 2 * kv_cell_bytes(g, l) * (uint64_t) (g.full(l) ? 1 : ring_cells(g)) : 0;
+inline uint64_t cell_bytes(const Geometry& g, int64_t l, bool q8) {
+    return l < g.n_kv_layers ? 2 * kv_cell_bytes(g, l, q8) * (uint64_t) (g.full(l) ? 1 : ring_cells(g)) : 0;
+}
+
+/// The routed blobs a decode or verify window reads at most (its rows' picks)
+inline int64_t window_blobs(const Geometry& g) {
+    return std::min<int64_t>((int64_t) sizes::kMaxT * g.top_k, g.n_expert);
+}
+
+/// The window's stage of a card whose layers keep their experts in RAM: a window's routed blobs at most, of a layer
+/// whose blobs take `blob` bytes each
+inline uint64_t ram_stage_bytes(const Geometry& g, uint64_t blob) { return (uint64_t) window_blobs(g) * blob; }
+
+/// What the last card of a split takes for the first beside its own rows: a prompt chunk's embedding (`rows` of
+/// n_embd floats), its position and tokens
+inline uint64_t split_embed_bytes(const Geometry& g, int rows) {
+    return (uint64_t) rows * g.n_embd * sizeof(float) + ((uint64_t) rows + 1) * sizeof(int32_t);
 }
 
 /// The first layer the last card takes: from the last window and full layers on with a drafter (it reads their
@@ -41,6 +66,7 @@ using lamina::core::context_cells;
 using lamina::core::counted_stages;
 using lamina::core::fill_stages;
 using lamina::core::grown_rows;
+using lamina::core::RamSplit;
 using lamina::core::split_stages;
 
 }   // namespace lamina::gemma4

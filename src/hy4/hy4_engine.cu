@@ -486,52 +486,6 @@ void Engine::door_launch(int n_seg, int T) {
     }
 }
 
-void Engine::warm_streams() {
-    if (warm_ms <= 0) return;
-    warm_st.assign(gpus.size(), nullptr);
-    warm_flag_d.assign(gpus.size(), nullptr);
-    for (size_t gi = 0; gi < gpus.size(); ++gi) {
-        lamina::core::OnDevice ds(gpus[gi].dev, gi > 0);
-        int lo = 0, hi = 0;
-        CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
-        warm_st[gi] = stream_new(cudaStreamNonBlocking, lo);
-        if (gi == 0) warm_flag = hmapped<int>(1, &warm_flag_d[0]);
-        else CK(cudaHostGetDevicePointer((void**) &warm_flag_d[gi], warm_flag, 0));
-        hy4k::k_keep<<<1, 32, 0, warm_st[gi]>>>(1000ull, warm_flag_d[gi]);   // its first launch's setup now too
-    }
-}
-
-void Engine::warm_up() {
-    if (warm_st.empty() || warm_st.size() < gpus.size()) return;
-    if (served && ms_since(last_end) < 1000.0) return;   // back to back: at speed already
-    warm_until = Clock::now() + std::chrono::milliseconds(warm_ms);
-    warm_launch();
-}
-
-void Engine::warm_launch() {
-    const double ns = std::chrono::duration<double, std::nano>(warm_until - Clock::now()).count();
-    if (ns <= 0) return;
-    *static_cast<volatile int*>(warm_flag) = 0;
-    for (size_t gi = 0; gi < warm_st.size(); ++gi) {
-        lamina::core::OnDevice ds(gpus[gi].dev, gi > 0);
-        hy4k::k_keep<<<1, 32, 0, warm_st[gi]>>>((unsigned long long) ns, warm_flag_d[gi]);
-    }
-}
-
-Engine::WarmPause::WarmPause(Engine& en) : e(en) {
-    if (e.warm_flag != nullptr && e.warm_paused++ == 0) *static_cast<volatile int*>(e.warm_flag) = 1;
-}
-
-Engine::WarmPause::~WarmPause() {
-    if (e.warm_flag == nullptr || --e.warm_paused > 0 || std::uncaught_exceptions() > 0) return;
-    if (Clock::now() >= e.warm_until) return;
-    for (size_t gi = 0; gi < e.warm_st.size(); ++gi) {   // the stopped kernels through first
-        lamina::core::OnDevice ds(e.gpus[gi].dev, gi > 0);
-        (void) cudaStreamSynchronize(e.warm_st[gi]);
-    }
-    e.warm_launch();
-}
-
 void Prompt::attention_smem() {
     CK(cudaFuncSetAttribute(hy4p::k_attn_prompt<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                             (int) sizeof(hy4p::AttnSmem)));
