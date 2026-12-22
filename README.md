@@ -5,6 +5,8 @@
 
 Lamina is an inference engine, meticulously optimized to run on several consumer cards, 5070 Ti + two 3090s in my case. Single card setups benefit from some optimizations as well.
 
+![The Monitor page with a conversation cache across VRAM, RAM and disk, and recent requests](docs/images/monitor.png)
+
 Supported models:
 - [Qwen4-35B-A3B](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (unsloth)
 - [Qwen3.8-Flash-Next](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) (unsloth UD-IQ1_M through Q8_0, ISTA-DASLab's GSQ-RCO IQ3_S, Gyro-L)
@@ -55,16 +57,15 @@ Everything upstream had on 2026-12-21, and:
 **The Monitor page**
 
 - **A conversation cache card** shows what VRAM, RAM and disk hold, and lists the chats by name where the model's engine
-  reports them. Rename a chat there, or evict it on Flash-Next, Qwen4 and Mistral 5 Nano.
+  reports them. A chat's Rename and Evict buttons show under the pointer; Evict works on Flash-Next, Qwen4 and
+  Mistral 5 Nano.
 - **Recent requests** show new and reused tokens, mark cache misses, and highlight the chat a request belongs to.
 - **A hardware card** has each GPU's memory, load, temperature, power and PCIe link beside the CPU, RAM and disk.
-  On Flash-Next, Qwen4 and Mistral 5 Nano it also counts the model's experts on each GPU and those left to the CPU,
-  which then has a row of its own.
+  On Flash-Next, Qwen4 and Mistral 5 Nano it also counts the model's experts on each GPU and those in RAM, which the
+  CPU's row shows as "<5%" when only a few wait there for a card.
 - **A summary on top** shows the model, its quant, context and K/V format, average speeds and how much the cache saved.
 - **While a model loads**, the cards blur behind a bar that fills against that model's usual load time, kept from its
   last loads and the previous model's unloads. A model's first load shows a moving bar instead. A failed load says why.
-
-![The Monitor page with a conversation cache across VRAM, RAM and disk, and recent requests](docs/images/monitor.png)
 
 ![The Monitor page while a model loads: the cards blur behind a progress bar](docs/images/monitor-loading.png)
 
