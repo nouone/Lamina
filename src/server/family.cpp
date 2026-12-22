@@ -122,6 +122,15 @@ const FamilyFacts& family_facts(ModelFamily family) {
                                        .lends_main_only = "NemoChonk's engine lends on its main GPU alone",
                                        .drafts = DraftSource::kMtpBlock,
                                        .expert_tiers = true};
+    static const json glimmer_card = {{"temperature", 1.0}, {"top_p", 0.95}, {"top_k", 64}};
+    static const FamilyFacts glimmer{.served_name = "muse-glimmer-1.5-30b",
+                                     .preset = "",
+                                     .sampling_thinking = glimmer_card,
+                                     .sampling_plain = glimmer_card,
+                                     .lends_main_only = "",
+                                     .drafts = DraftSource::kDFlash,
+                                     .expert_tiers = false,
+                                     .lends_none = "Muse Glimmer's engine lends no VRAM"};
     static const FamilyFacts unknown{.served_name = "qwen3.8-flash-next",
                                      .preset = "",
                                      .sampling_thinking = none,
@@ -137,6 +146,7 @@ const FamilyFacts& family_facts(ModelFamily family) {
         case ModelFamily::Inkling2: return inkling2;
         case ModelFamily::Gemma4: return gemma4;
         case ModelFamily::NemoChonk: return nemochonk;
+        case ModelFamily::MuseGlimmer: return glimmer;
         case ModelFamily::Unknown: break;
     }
     return unknown;

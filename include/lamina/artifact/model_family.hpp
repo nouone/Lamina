@@ -4,8 +4,8 @@
 // cousin (same tokenizer, the same Gated-DeltaNet + gated-attention 3:1 layer pattern, the same head dims), so the
 // reader, the geometry and the layout tables know both.  Hy4-flash (`hy_v4_flash`) shares no layer with them: its
 // geometry and layout are lamina/hy4/geometry.hpp's; nor does Inkling 2 (`inkling2`, `inkling2_loop`:
-// lamina/inkling2/geometry.hpp), Gemma 4 (`gemma4`) or NemoChonk (`nemochonk`).  Each family runs on an engine path
-// of its own, which `lamina-engine` switches to by the file's family (src/program/family_switch.cpp; every CUDA build
+// lamina/inkling2/geometry.hpp), Gemma 4 (`gemma4`) or NemoChonk (`nemochonk`).  Muse Glimmer (`muse-glimmer`) runs in an engine
+// DLL behind the engine socket (lamina/socket/engine.hpp).  Each family runs on an engine path of its own, which `lamina-engine` switches to by the file's family (src/program/family_switch.cpp; every CUDA build
 // holds each path).
 //
 // No dependencies: the GGUF reader (the architecture guard) and the core geometry both include this.
@@ -28,6 +28,7 @@ enum class ModelFamily {
                  ///< the 26B's experts beside its MLP, E2B's and E4B's per-layer inputs (unsloth's GGUFs)
     NemoChonk,   ///< Mistral 5 Nano Preview (NemoChonk-Nano-95B-A7B): gated DeltaProduct and indexed multi-query
                  ///< attention layers, static hyper-connections, latent experts
+    MuseGlimmer, ///< Meta's Muse Glimmer 1.5 30B: glimmer-turbo's engine behind the engine socket (engines/)
 };
 
 inline ModelFamily model_family_from_arch(const std::string& arch) {
@@ -39,6 +40,7 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
     if (arch == "inkling2" || arch == "inkling2_loop") return ModelFamily::Inkling2;
     if (arch == "gemma4") return ModelFamily::Gemma4;
     if (arch == "nemochonk") return ModelFamily::NemoChonk;
+    if (arch == "muse-glimmer") return ModelFamily::MuseGlimmer;
     return ModelFamily::Unknown;
 }
 
@@ -52,6 +54,7 @@ inline const char* model_family_title(ModelFamily f) {
         case ModelFamily::Inkling2: return "Inkling 2 Mini";
         case ModelFamily::Gemma4: return "Gemma 4";
         case ModelFamily::NemoChonk: return "Mistral 5 Nano";
+        case ModelFamily::MuseGlimmer: return "Muse Glimmer 1.5";
         default: return "an unknown model";
     }
 }

@@ -1,6 +1,6 @@
 // src/program/family_switch.cpp - lamina-engine's family switch: the command line read for its model file's family
 // (the GGUF header read once), and a file of Qwen3.6-35B-A3B or Qwen3.8-27B (src/qwen35), Hy4-flash (src/hy4),
-// Inkling 2 (src/inkling2), Gemma 4 (src/gemma4) or NemoChonk (src/nemochonk) handed to that path, the --gpu cards
+// Inkling 2 (src/inkling2), Gemma 4 (src/gemma4), NemoChonk (src/nemochonk) or a model of an engine DLL (src/socket) handed to that path, the --gpu cards
 // written as the path's own flags; Qwen3.8-Flash-Next's file, or one not readable here (its own parse says why), stays
 // with generate.cpp's engine.
 #include "family_switch.hpp"
@@ -23,6 +23,9 @@
 #endif
 #if defined(LAMINA_HAVE_NEMOCHONK)
 #include "lamina/nemochonk/engine.hpp"
+#endif
+#if defined(LAMINA_HAVE_SOCKET)
+#include "lamina/socket/engine.hpp"
 #endif
 
 #include <cuda_runtime.h>
@@ -72,7 +75,9 @@ struct SwitchLine {
     bool inkling2() const { return family == lamina::ModelFamily::Inkling2; }
     bool gemma4() const { return family == lamina::ModelFamily::Gemma4; }
     bool nemochonk() const { return family == lamina::ModelFamily::NemoChonk; }
-    bool own_path() const { return qwen35() || hy4() || inkling2() || gemma4() || nemochonk(); }
+    /// the engine DLL's name of a family that runs behind the engine socket ("": it has a path of its own)
+    const char* socket() const { return family == lamina::ModelFamily::MuseGlimmer ? "glimmer-turbo" : ""; }
+    bool own_path() const { return qwen35() || hy4() || inkling2() || gemma4() || nemochonk() || *socket(); }
 };
 SwitchLine switch_line(int argc, char** argv) {
     SwitchLine q;
@@ -300,6 +305,21 @@ int nemochonk_switch(SwitchLine& q) {
 }
 #endif
 
+#if defined(LAMINA_HAVE_SOCKET)
+/// The switch of a model whose engine is a DLL behind the engine socket: run on --main-gpu alone
+int socket_switch(SwitchLine& q) {
+    const std::vector<lamina::core::GpuInfo> gpus = lamina::core::list_gpus();
+    const int dev = switch_main_gpu(q.main_gpu, gpus);
+    if (dev < 0) return 2;
+    if (!other_cards(q, gpus, dev).empty())
+        std::fprintf(stderr, "lamina: this model's engine runs on one GPU: the other --gpu cards are left out\n");
+    cudaSetDevice(dev);
+    std::fprintf(stderr, "lamina: %s (%s) on GPU %d, %s; engine %s\n", lamina::model_family_title(q.family),
+                 q.arch.c_str(), dev, gpus[(size_t) dev].name.c_str(), q.socket());
+    return lamina::socket::run((int) q.rest.size(), q.rest.data(), q.socket(), lamina::model_family_title(q.family));
+}
+#endif
+
 #if defined(LAMINA_HAVE_INKLING2)
 /// Inkling 2's switch: the exit code of src/inkling2's path, run on --main-gpu (the
 /// first --gpu card's), made current before its first CUDA call; the other cards hold the cells the main one has no
@@ -438,6 +458,9 @@ int lamina::program::family_switch(int argc, char** argv) {
 #if defined(LAMINA_HAVE_NEMOCHONK)
     if (q.nemochonk()) return nemochonk_switch(q);
 #endif
+#if defined(LAMINA_HAVE_SOCKET)
+    if (*q.socket()) return socket_switch(q);
+#endif
     if (q.qwen35()) return qwen35_switch(q);
 #else
     (void) argc, (void) argv;
@@ -464,6 +487,9 @@ int lamina::program::family_check(int argc, char** argv) {
 #endif
 #if defined(LAMINA_HAVE_NEMOCHONK)
     if (q.nemochonk()) return lamina::nemochonk::check_args((int) q.rest.size(), q.rest.data());
+#endif
+#if defined(LAMINA_HAVE_SOCKET)
+    if (*q.socket()) return lamina::socket::check_args((int) q.rest.size(), q.rest.data());
 #endif
     if (q.qwen35()) return lamina::qwen35::check_args((int) q.rest.size(), q.rest.data());
 #else

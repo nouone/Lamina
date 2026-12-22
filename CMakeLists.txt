@@ -1234,6 +1234,12 @@ if(LAMINA_ENABLE_CUDA)
   if(MSVC)   # nemo_attn.cu includes cub, whose headers need cl's standard preprocessor
     set_property(SOURCE src/nemochonk/nemo_attn.cu APPEND PROPERTY COMPILE_OPTIONS "-Xcompiler=/Zc:preprocessor")
   endif()
+
+  # The engine socket (include/lamina/engine_socket.h): a model whose engine is a DLL of its own, in engines/<name>
+  # beside the binaries (Muse Glimmer: engines/glimmer-turbo, built apart). lamina-socket runs any such DLL.
+  lamina_engine_path(SOCKET lamina_socket lamina-socket src/socket/socket_main.cpp
+                     SOURCES src/socket/socket_serve.cpp src/socket/library.cpp
+                     LIBS lamina_core lamina_engine lamina_serve_io lamina_spec ${CMAKE_DL_LIBS})
 endif()
 
 if(LAMINA_BUILD_TESTS)
@@ -1312,6 +1318,10 @@ if(TARGET cpp-httplib AND TARGET ggml-base)
   add_executable(mistral_form_test tests/server/mistral_form_test.cpp)
   target_link_libraries(mistral_form_test PRIVATE lamina_text)
   add_test(NAME mistral_form_test COMMAND mistral_form_test)
+
+  add_executable(muse_form_test tests/server/muse_form_test.cpp)
+  target_link_libraries(muse_form_test PRIVATE lamina_text)
+  add_test(NAME muse_form_test COMMAND muse_form_test)
   # the output parser fed in pieces against the reply whole, both chat forms (CPU only)
   add_executable(output_parser_test tests/server/output_parser_test.cpp)
   target_link_libraries(output_parser_test PRIVATE lamina_text)
@@ -1498,7 +1508,7 @@ if(LAMINA_BUILD_TESTS)
   add_test(NAME track_wiring_check COMMAND node "${CMAKE_CURRENT_SOURCE_DIR}/tools/track_wiring_check.mjs")
   set_tests_properties(track_wiring_check PROPERTIES LABELS cpu)
   foreach(_t suffix_drafter_test accept_drafts_test gpu_cards_test bf16_bits_test prompt_plan_test tool_args_test block_form_test
- qwen_form_test effort_position_end_test chat_template_effort_test gemma4_form_test mistral_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
+ qwen_form_test effort_position_end_test chat_template_effort_test gemma4_form_test mistral_form_test muse_form_test output_parser_test jsonschema_suite pool_test pool_stress pool_placement iq_avx2_parity q8k_quant_parity draft_pass_test
              adaptive_policy_test adaptive_guard_test transfer_policy_test split_stages_test gemma4_split_test gemma4_pictures_test gemm_plan_test expert_profile_save_test expert_placement_test prompt_cache_spread_test prompt_cache_poison_test prompt_cache_ahead_test conversation_cache_test conversation_persistence_test saved_conversations_test disk_tier_test
              sequence_cache_spill_test conversation_titles_test conversation_titles_restart_test
              layout_test gguf_loader_test gpu_select_test boot_cache_test native_dense_test

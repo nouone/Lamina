@@ -21,6 +21,10 @@ std::string canonical_conversation_id(std::string_view source);
 /// SAME identity however its history grows.  A client's own id (session_id, lamina_conversation_id) or a Codex
 /// thread's outranks it and is untouched.  Nothing when no user turn names the prompt.
 void ensure_conversation_id(json& request, const json& messages);
+/// The day (YYYY-MM-DD, local) the conversation started here, kept in conversation-dates.json: a template that writes
+/// the date into its system message gets the same one for the whole conversation, whose cached start a new date would
+/// throw away.  `starts`: this request is the conversation's first turn, so its day is today.  Today for "".
+std::string conversation_date(const std::string& hash, bool starts);
 /// the title path's diagnostics: one line per step, appended to %TEMP%\lamina-title-diag.log (a build aid while the
 /// generation's failure is being run down; the server's console lines go to log_line as well)
 void title_diag(const std::string& line);

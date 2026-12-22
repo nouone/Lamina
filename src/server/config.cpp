@@ -309,6 +309,30 @@ std::filesystem::path find_dfly(const std::filesystem::path& model_dir) {
     return {};
 }
 
+/// Muse Glimmer's drafter beside the model: the first DFlash2 GGUF in its folder, by name, made for the model's width
+/// (dflash-*.gguf); empty where none is
+std::filesystem::path find_dflash(const std::filesystem::path& model_dir, const std::string& model) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto width = [](const GgufFile& f) {
+        const MetaValue* a = f.get("general.architecture");
+        const MetaValue* n = a != nullptr ? f.get(a->s + ".embedding_length") : nullptr;
+        return n != nullptr && n->is_int() ? (int64_t) n->u : (int64_t) -1;
+    };
+    std::vector<fs::path> files;
+    for (const fs::directory_entry& e : fs::directory_iterator(model_dir, ec))
+        if (e.is_regular_file(ec) && e.path().extension() == ".gguf") files.push_back(e.path());
+    std::sort(files.begin(), files.end());
+    for (const fs::path& p : files) {
+        if (drafter_kind(u8_str(p)) != DrafterKind::DFlash2) continue;
+        try {
+            if (width(GgufFile(u8_str(p))) == width(GgufFile(model))) return p;
+        } catch (const std::exception&) {   // not readable: no drafter
+        }
+    }
+    return {};
+}
+
 /// Gemma 4's drafter beside the model: the smallest gemma4-assistant GGUF in its folder made for the model's width
 /// (embedding_length_out: unsloth's mtp-*.gguf); empty where none is
 std::filesystem::path find_assistant(const std::filesystem::path& model_dir, const std::string& model) {
@@ -488,6 +512,7 @@ std::filesystem::path drafter_beside(DraftSource source, const std::filesystem::
         case DraftSource::kDSpark: return find_dspark(model_dir);
         case DraftSource::kDFly2: return find_dfly(model_dir);
         case DraftSource::kAssistant: return find_assistant(model_dir, model);
+        case DraftSource::kDFlash: return find_dflash(model_dir, model);
         case DraftSource::kMtpHead:
             return own_mtp_block(model, arch) ? std::filesystem::path() : find_mtp_head(model_dir, model, arch);
         default: return {};
@@ -499,7 +524,7 @@ std::string resolve_drafter(json& cfg, const std::string& arch) {
     const lamina::DraftSource source = lamina::family_facts(arch).drafts;
     const bool dfly = source == lamina::DraftSource::kDFly2;
     if ((source != lamina::DraftSource::kDSpark && !dfly && source != lamina::DraftSource::kAssistant &&
-         source != lamina::DraftSource::kMtpHead) ||
+         source != lamina::DraftSource::kMtpHead && source != lamina::DraftSource::kDFlash) ||
         !jget(cfg, "args").is_array())
         return "";
     namespace fs = std::filesystem;

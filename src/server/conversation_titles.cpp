@@ -394,6 +394,42 @@ void ensure_conversation_id(json& request, const json& messages) {
     request["session_id"] = id8("opening:" + opening);
 }
 
+std::string conversation_date(const std::string& hash, bool starts) {
+    constexpr size_t kKeep = 4096;   // the conversations whose day is kept, the newest
+    static Metadata dates;           // conversation-dates.json: hash -> YYYY-MM-DD
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+#ifdef _WIN32
+    localtime_s(&local, &now);
+#else
+    localtime_r(&now, &local);
+#endif
+    char today[16];
+    std::strftime(today, sizeof today, "%Y-%m-%d", &local);
+    if (hash.empty()) return today;
+    const std::lock_guard<std::mutex> lock(id_mutex);
+    refresh(dates, "conversation-dates.json", true);
+    if (const std::string held = jstr(dates.values, hash); held == today || (!held.empty() && !starts)) return held;
+    dates.values[hash] = today;
+    while (dates.values.size() > kKeep) {
+        auto oldest = dates.values.begin();
+        for (auto it = dates.values.begin(); it != dates.values.end(); ++it)
+            if (it.value() < oldest.value()) oldest = it;
+        dates.values.erase(oldest);
+    }
+    std::error_code ec;
+    fs::create_directories(metadata_dir(), ec);
+    const auto temp = metadata_dir() / "conversation-dates.tmp";
+    std::ofstream output(temp, std::ios::binary | std::ios::trunc);
+    output << py_dumps(dates.values, false, false, 2) << '\n';
+    output.close();
+    if (output) {
+        fs::rename(temp, metadata_dir() / "conversation-dates.json", ec);
+        dates.modified = fs::file_time_type::min();
+    }
+    return today;
+}
+
 void remember_title_prompt(const json& request, const json& messages) {
     const std::string hash = conversation_hash(request);
     if (hash.empty()) return;

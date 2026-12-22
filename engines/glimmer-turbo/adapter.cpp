@@ -162,6 +162,75 @@ void set_env(const std::string& pair, bool replace) {
 #endif
 }
 
+/// Lamina's settings as turbo's options
+struct Settings {
+    std::vector<std::string> args;
+    std::string drafter;
+    std::vector<std::pair<std::string, float>> loras;
+};
+
+std::string read_settings(const lamina_engine_config& c, Settings& s) {
+    bool draft = true, lora_off = false;
+    for (int i = 0; i < c.argc; ++i) {
+        const std::string a = c.argv[i];
+        for (const char* r : kRefusedArgs)
+            if (a == r) return "the option " + a + " cannot be used for this engine in Lamina";
+        const auto takes = [&](std::string& v) {
+            if (i + 1 >= c.argc) return false;
+            v = c.argv[++i];
+            return true;
+        };
+        std::string v;
+        const std::string no_value = a + " needs a value";
+        if (a == "--no-mtp" || a == "--no-drafter") {
+            draft = false;
+        } else if (a == "--lora-init-without-apply") {
+            lora_off = true;
+        } else if (a == "--native") {
+            if (!takes(v)) return no_value;
+            s.args.insert(s.args.end(), {"-m", v});
+        } else if (a == "--max-context" || a == "--ctx") {
+            if (!takes(v)) return no_value;
+            s.args.insert(s.args.end(), {"-c", v});
+        } else if (a == "--drafter" || a == "--model-draft" || a == "-md" || a == "--spec-draft-model") {
+            if (!takes(s.drafter)) return no_value;
+        } else if (a == "--drafts-per-step") {
+            if (!takes(v)) return no_value;
+            if (std::atoi(v.c_str()) <= 0) draft = false;
+            else s.args.insert(s.args.end(), {"--spec-draft-n-max", v});
+        } else if (a == "--kv") {
+            if (!takes(v)) return no_value;
+            if (v == "fp16") v = "f16";
+            if (v != "f16" && v != "q8_0") return "--kv is fp16 or q8_0 for this engine, not " + v;
+            for (const char* o : {"-ctk", "-ctv", "--cache-type-k-swa", "--cache-type-v-swa"})
+                s.args.insert(s.args.end(), {o, v});
+        } else if (a == "--lora" || a == "--lora-scaled") {   // FILE[,FILE...], FILE:SCALE[,FILE:SCALE...]
+            if (!takes(v)) return no_value;
+            for (size_t at = 0; at <= v.size();) {
+                const size_t comma = std::min(v.find(',', at), v.size());
+                std::string file = v.substr(at, comma - at);
+                at = comma + 1;
+                float scale = 1.f;
+                if (a == "--lora-scaled") {
+                    const size_t colon = file.rfind(':');
+                    char* end = nullptr;
+                    if (colon != std::string::npos) scale = std::strtof(file.c_str() + colon + 1, &end);
+                    if (colon == std::string::npos || end == file.c_str() + colon + 1 || *end)
+                        return "--lora-scaled takes FILE:SCALE, not " + file;
+                    file.resize(colon);
+                }
+                s.loras.emplace_back(file, scale);
+            }
+        } else {
+            s.args.push_back(a);
+        }
+    }
+    if (!draft) s.drafter.clear();
+    if (lora_off)
+        for (auto& l : s.loras) l.second = 0.f;
+    return "";
+}
+
 struct Engine {
     std::unique_ptr<server_context> ctx;
     common_params params;
@@ -203,23 +272,21 @@ std::string load_model(Engine& e, const lamina_engine_config& c) {
     std::vector<std::string> args{"glimmer-turbo"};
     args.insert(args.end(), std::begin(kDefaultArgs), std::end(kDefaultArgs));
     args.insert(args.end(), {"--device", dev, "--mmproj-device", dev});
-    bool draft = false;
-    for (int i = 0; i < c.argc; ++i) {
-        const std::string a = c.argv[i];
-        for (const char* r : kRefusedArgs)
-            if (a == r) return "the option " + a + " cannot be used for this engine in Lamina";
-        draft = draft || a == "--model-draft" || a == "-md" || a == "--spec-draft-model";
-    }
-    if (draft) {
+    Settings s;
+    if (std::string why = read_settings(c, s); !why.empty()) return why;
+    if (!s.drafter.empty()) {
         args.insert(args.end(), std::begin(kDraftArgs), std::end(kDraftArgs));
         args.insert(args.end(), {"--spec-draft-device", dev});
     }
-    for (int i = 0; i < c.argc; ++i) args.push_back(c.argv[i]);
+    args.insert(args.end(), s.args.begin(), s.args.end());
+    if (!s.drafter.empty()) args.insert(args.end(), {"--model-draft", s.drafter});
     std::vector<char*> argv;
     for (auto& a : args) argv.push_back(a.data());
     if (!common_params_parse(int(argv.size()), argv.data(), e.params, LLAMA_EXAMPLE_SERVER))
         return "turbo refused its options (its words are in the log)";
     e.params.load_progress_callback = loading_progress;
+    // (not as turbo's option: FILE:SCALE splits there at a drive's colon)
+    for (const auto& [file, scale] : s.loras) e.params.lora_adapters.push_back({file, scale, "", "", nullptr});
 
     {
         std::lock_guard<std::mutex> lk(g_host_mu);
@@ -372,7 +439,8 @@ int32_t api_generate(lamina_engine* h, const lamina_engine_request* r, lamina_en
 void api_cancel(lamina_engine* h) { of(h)->cancelled = true; }
 
 /// a task on turbo's one slot, `chat` handed to it through the hooks: "" or why it failed
-std::string slot_task(Engine& e, server_task_type type, lamina_server_hooks::chat_memory* chat) try {
+std::string slot_task(Engine& e, server_task_type type, lamina_server_hooks::chat_memory* chat,
+                      int64_t* tokens = nullptr) try {
     if (g_faulted) return "the engine had a GPU fault; restart Lamina";
     server_task task(type);
     auto reader = e.ctx->get_response_reader();
@@ -383,15 +451,17 @@ std::string slot_task(Engine& e, server_task_type type, lamina_server_hooks::cha
     server_task_result_ptr x = reader.next([] { return g_faulted.load(); });
     g_lamina_hooks.chat = nullptr;
     if (!x) return "the engine had a GPU fault; restart Lamina";
-    return x->is_error() ? static_cast<server_task_result_error*>(x.get())->err_msg : std::string();
+    if (x->is_error()) return static_cast<server_task_result_error*>(x.get())->err_msg;
+    if (auto* r = dynamic_cast<server_task_result_slot_save_load*>(x.get()); r && tokens) *tokens = int64_t(r->n_tokens);
+    return "";
 } catch (const std::exception& x) {
     g_lamina_hooks.chat = nullptr;
     return x.what();
 }
 
-int32_t api_kv_size(lamina_engine* h, uint64_t* bytes, char* err, size_t err_size) {
+int32_t api_kv_size(lamina_engine* h, uint64_t* bytes, int64_t* tokens, char* err, size_t err_size) {
     lamina_server_hooks::chat_memory m;
-    const std::string why = slot_task(*of(h), SERVER_TASK_TYPE_SLOT_SAVE, &m);
+    const std::string why = slot_task(*of(h), SERVER_TASK_TYPE_SLOT_SAVE, &m, tokens);
     *bytes = m.size;
     return why.empty() ? 0 : fail(err, err_size, why);
 }

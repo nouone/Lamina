@@ -46,7 +46,8 @@ typedef struct {
 
 typedef struct {
     uint32_t size;
-    int32_t argc;               /* the model's settings, as the engine spells its own options */
+    int32_t argc;               /* the model's settings in Lamina's spelling (--native FILE, --max-context N, --drafter
+                                 * FILE, --lora FILE, --lora-scaled FILE:SCALE, --kv q8_0...), then the engine's own */
     const char* const* argv;
     int32_t envc;               /* NAME=value pairs the engine reads as its environment, set before it starts */
     const char* const* envv;
@@ -147,11 +148,11 @@ typedef struct {
     /* The conversation the engine holds, between requests: its token ids, the K/V cache, the points it can go back to
      * and the drafter's own state, as one block of bytes only this engine reads. Lamina keeps the blocks, in RAM and on
      * disk. NULL for an engine that cannot give its state.
-     * kv_size: the bytes kv_get needs now (0: it holds nothing)
+     * kv_size: the bytes kv_get needs now, and the tokens the engine holds (`tokens`, which may be NULL)
      * kv_get: a copy into `data`, which has room for `size`; `written`: its bytes. The engine keeps its own
      * kv_set: a block from kv_get replaces what the engine holds; a failure leaves it empty
      * kv_clear: the engine holds nothing */
-    int32_t (*kv_size)(lamina_engine* e, uint64_t* bytes, char* err, size_t err_size);
+    int32_t (*kv_size)(lamina_engine* e, uint64_t* bytes, int64_t* tokens, char* err, size_t err_size);
     int32_t (*kv_get)(lamina_engine* e, void* data, uint64_t size, uint64_t* written, char* err, size_t err_size);
     int32_t (*kv_set)(lamina_engine* e, const void* data, uint64_t size, char* err, size_t err_size);
     void (*kv_clear)(lamina_engine* e);

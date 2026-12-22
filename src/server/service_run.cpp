@@ -250,13 +250,18 @@ std::vector<std::shared_ptr<VideoJob>> Service::plan_videos(json& messages, Canc
     return out;
 }
 
-Prepared Service::prepare(json& messages, const json& tools, const json& kwargs, std::optional<int64_t> max_new0,
+Prepared Service::prepare(json& messages, const json& tools, const json& kwargs0, std::optional<int64_t> max_new0,
                           const std::optional<std::string>& force, json* req, Cancel* cancel) {
     if (req != nullptr) {
         ensure_conversation_id(*req, messages);
         remember_title_prompt(*req, messages);
     }
     const std::string conversation = req != nullptr ? conversation_hash(*req) : std::string();
+    json kwargs = kwargs0;
+    if (tok.form.muse() && !kwargs.contains("current_date"))   // (its template writes the date first of all)
+        kwargs["current_date"] = conversation_date(
+            conversation, std::none_of(messages.begin(), messages.end(),
+                                       [](const json& m) { return jstr(m, "role") == "assistant"; }));
     // -> (ids, thinking, max_new); an unset or non-positive max_new means the rest of the context. `force`: without
     // thinking the reply starts with the forced call's opening, so it ends the prompt
     std::map<std::string, Medium> fetched;
@@ -279,6 +284,11 @@ Prepared Service::prepare(json& messages, const json& tools, const json& kwargs,
         if (const std::optional<bool> thinks = tok.form.thinks_after(tok.token_bytes(ids.back())))
             thinking_off = !*thinks;
     if (force && thinking_off) {
+        if (tok.form.muse()) {   // the prompt opened the answer: the call's message takes its place
+            const int32_t start = tok.literal_id("<|start|>");
+            while (!ids.empty() && ids.back() != start) ids.pop_back();
+            if (!ids.empty()) ids.pop_back();
+        }
         const std::vector<int32_t> f = tok.encode(tok.form.to_model(*force, false), true);
         ids.insert(ids.end(), f.begin(), f.end());
     }

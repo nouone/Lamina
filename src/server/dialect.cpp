@@ -920,6 +920,230 @@ json mistral_kwargs(const json& kwargs) {
     return out;
 }
 
+// ---- Muse's form
+namespace {
+constexpr std::string_view kMuStart = "<|start|>", kMuMessage = "<|message|>", kMuEom = "<|eom|>", kMuEot = "<|eot|>",
+                           kMuBos = "<|begin_of_text|>", kMuPatch = "<|patch|>";
+constexpr std::string_view kMuCalls = "<atem:function_calls>", kMuInvoke = "<atem:invoke name=\"",
+                           kMuInvokeEnd = "</atem:invoke>", kMuParam = "<atem:parameter name=\"",
+                           kMuParamEnd = "</atem:parameter>";
+const std::string kMuAssistant = std::string(kMuStart) + "assistant";
+const std::string kMuAnswer = " to=user" + std::string(kMuMessage);   // the answer's opening after kMuAssistant
+constexpr std::pair<std::string_view, std::string_view> kMuEscapes[] = {
+    {"&", "&amp;"}, {"\"", "&quot;"}, {"'", "&#39;"}, {"<", "&lt;"}, {">", "&gt;"}};
+
+std::string muse_attr(std::string_view s) {
+    std::string out;
+    for (const char c : s) {
+        const auto* e = std::find_if(std::begin(kMuEscapes), std::end(kMuEscapes),
+                                     [&](const auto& x) { return x.first[0] == c; });
+        if (e == std::end(kMuEscapes)) out += c;
+        else out += e->second;
+    }
+    return out;
+}
+std::string muse_unattr(std::string_view s) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        const auto* e = std::find_if(std::begin(kMuEscapes), std::end(kMuEscapes),
+                                     [&](const auto& x) { return s.compare(i, x.second.size(), x.second) == 0; });
+        if (e == std::end(kMuEscapes)) {
+            out += s[i++];
+        } else {
+            out += e->first;
+            i += e->second.size();
+        }
+    }
+    return out;
+}
+/// how much of `s`'s end may be the start of `tag`
+size_t held_prefix(std::string_view s, std::string_view tag) {
+    for (size_t n = std::min(s.size(), tag.size() - 1); n > 0; --n)
+        if (s.compare(s.size() - n, n, tag, 0, n) == 0) return n;
+    return 0;
+}
+}   // namespace
+
+/// one thing read from buf_; false: more text is needed
+bool MuseCall::step(std::string& out) {
+    if (st_ == St::kValue) {
+        const size_t at = buf_.find(kMuParamEnd);
+        if (at == std::string::npos) {   // the value's text, but for what may be its close
+            const size_t keep = held_prefix(buf_, kMuParamEnd);
+            out.append(buf_, 0, buf_.size() - keep);
+            buf_.erase(0, buf_.size() - keep);
+            return false;
+        }
+        // the close, where another parameter or the call's end follows; else the value's own text
+        const std::string_view after = lstrip(std::string_view(buf_).substr(at + kMuParamEnd.size()));
+        bool closes = false, may = after.empty();
+        for (const std::string_view next : {kMuParam, kMuInvokeEnd}) {
+            closes = closes || starts_with(after, next);
+            may = may || starts_with(next, after);
+        }
+        if (!closes && may) {
+            out.append(buf_, 0, at);
+            buf_.erase(0, at);
+            return false;
+        }
+        out.append(buf_, 0, closes ? at : at + kMuParamEnd.size());
+        buf_.erase(0, at + kMuParamEnd.size());
+        if (closes) {
+            out += kQwenParamClose;
+            st_ = St::kCall;
+        }
+        return true;
+    }
+    // outside a value: the next tag, the text around the tags dropped
+    const size_t open = buf_.find('<');
+    if (open == std::string::npos) {
+        buf_.clear();
+        return false;
+    }
+    buf_.erase(0, open);
+    const std::string_view name_tag = st_ == St::kOutside ? kMuInvoke : kMuParam;
+    if (starts_with(buf_, name_tag)) {
+        const size_t end = buf_.find("\">", name_tag.size());
+        if (end == std::string::npos) return false;
+        const std::string name = muse_unattr(std::string_view(buf_).substr(name_tag.size(), end - name_tag.size()));
+        buf_.erase(0, end + 2);
+        if (st_ == St::kOutside) {
+            out += kQwenCallOpen + name + ">\n";
+            any_ = true;
+            st_ = St::kCall;
+        } else {
+            out += std::string(kParamStart) + name + ">\n";
+            st_ = St::kValue;
+        }
+        return true;
+    }
+    if (st_ == St::kCall && starts_with(buf_, kMuInvokeEnd)) {
+        out += kQwenCallClose;
+        buf_.erase(0, kMuInvokeEnd.size());
+        st_ = St::kOutside;
+        return true;
+    }
+    if (starts_with(name_tag, buf_) || (st_ == St::kCall && starts_with(kMuInvokeEnd, buf_))) return false;
+    buf_.erase(0, 1);   // another tag
+    return true;
+}
+
+std::string MuseCall::text(std::string_view s) {
+    std::string out;
+    buf_ += s;
+    while (step(out)) {}
+    return out;
+}
+
+std::string MuseCall::end() {
+    std::string out;
+    if (st_ == St::kValue) {
+        std::string_view rest = buf_;
+        if (const size_t at = rest.find(kMuParamEnd); at != std::string_view::npos) rest = rest.substr(0, at);
+        out += std::string(rest) + kQwenParamClose;
+    }
+    if (st_ != St::kOutside) out += kQwenCallClose;
+    st_ = St::kOutside;
+    buf_.clear();
+    return out;
+}
+
+std::string muse_to_qwen(std::string_view s) {
+    std::string out;
+    for (size_t at = 0; at < s.size();) {
+        const size_t start = s.find(kMuStart, at);
+        out += s.substr(at, std::min(start, s.size()) - at);
+        if (start == std::string_view::npos) break;
+        const size_t msg = s.find(kMuMessage, start);
+        if (msg == std::string_view::npos) {
+            out += s.substr(start);
+            break;
+        }
+        const std::string_view head = s.substr(start + kMuStart.size(), msg - start - kMuStart.size());
+        const size_t body = msg + kMuMessage.size();
+        const size_t end = std::min({s.find(kMuEom, body), s.find(kMuEot, body), s.size()});
+        const std::string_view text = s.substr(body, end - body);
+        const bool ours = starts_with(head, "assistant");
+        if (ours && head.find(" to=self") != std::string_view::npos) {
+            out += std::string(kThinkStart) + "\n" + std::string(text) + "\n" + kQwenThinkClose;
+        } else if (ours && text.find(kMuCalls) != std::string_view::npos) {
+            MuseCall call;
+            out += call.text(text);
+            out += call.end();
+        } else {
+            out += text;
+        }
+        at = end;
+    }
+    return out;
+}
+
+std::string qwen_to_muse(std::string_view s, bool in_block) {
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        if (s.compare(i, kThinkEnd.size(), kThinkEnd) == 0) {
+            drop_trailing_newlines(out);
+            if (in_block) out += kMuEom;
+            in_block = false;
+            i += kThinkEnd.size();
+            while (i < s.size() && s[i] == '\n') ++i;
+            continue;
+        }
+        if (const std::optional<CallOpening> call = call_opening_at(s, i)) {
+            drop_trailing_newlines(out);
+            if (in_block) out += kMuEom;
+            out += kMuAssistant + " to=" + call->name + std::string(kMuMessage) + std::string(kMuCalls) + "\n" +
+                   std::string(kMuInvoke) + muse_attr(call->name) + "\">\n";
+            in_block = true;
+            i = call->end;
+            continue;
+        }
+        out += s[i++];
+    }
+    if (!in_block) drop_trailing_newlines(out);   // text outside a message is no part of the form
+    return out;
+}
+
+std::string muse_control(std::string_view s) {
+    constexpr std::pair<std::string_view, char> tags[] = {
+        {kMuStart, kBlkModel}, {kMuMessage, kBlkText}, {kMuEom, kBlkEnd}, {kMuEot, kBlkEnd}};
+    std::string out;
+    for (size_t i = 0; i < s.size();) {
+        const auto* t = std::find_if(std::begin(tags), std::end(tags), [&](const auto& x) {
+            return s.compare(i, x.first.size(), x.first) == 0;
+        });
+        if (t != std::end(tags)) {
+            out += t->second;
+            i += t->first.size();
+        } else {
+            if (!is_block_control(s[i])) out += s[i];
+            ++i;
+        }
+    }
+    return out;
+}
+
+namespace {
+/// a request's template kwargs as Muse's reasoning_effort (Qwen's levels are its own); thinking off: the lowest, which
+/// ChatForm::prompt takes out again
+json muse_kwargs(const json& kwargs) {
+    json out = kwargs.is_object() ? kwargs : json::object();
+    if (thinking_off(kwargs)) out["reasoning_effort"] = kQwenEfforts[0];
+    return out;
+}
+}   // namespace
+
+std::string ChatForm::prompt(std::string text, const json& kwargs) const {
+    if (kind_ != Kind::kMuse || !thinking_off(kwargs) || !ends_with(text, kMuAssistant)) return text;
+    // no thinking: no reasoning strength in the system message (the template's own line, its last but the
+    // recipients'), and the reply starts in its answer
+    const size_t sys_end = text.find(kMuEot);
+    const std::string_view line = "Reasoning strength: 8.\n\n", next = "Use the appropriate recipient";
+    if (const size_t at = text.rfind(std::string(line) + std::string(next), sys_end); at != std::string::npos)
+        text.erase(at, line.size());
+    return text + kMuAnswer;
+}
+
 // ---- the template's form
 namespace {
 /// a Gemma 4 template: it writes a call's opening
@@ -928,6 +1152,11 @@ bool is_gemma4_template(std::string_view source) { return source.find(kG4CallHea
 bool is_mistral_template(std::string_view source) {
     return source.find(nemochonk::kInst) != std::string_view::npos &&
            source.find(nemochonk::kInstEnd) != std::string_view::npos;
+}
+
+/// a Muse template: it writes calls in its tags and opens the assistant's message
+bool is_muse_template(std::string_view source) {
+    return source.find(kMuCalls) != std::string_view::npos && source.find(kMuAssistant) != std::string_view::npos;
 }
 
 /// Qwen's form's text in its compact flavor: the close of thinking "\n</think>\n\n" as "</think>" alone
@@ -973,6 +1202,8 @@ ChatForm ChatForm::of_template(std::string_view source) {
         f.kind_ = Kind::kGemma4;
     } else if (is_mistral_template(source)) {
         f.kind_ = Kind::kMistral;
+    } else if (is_muse_template(source)) {
+        f.kind_ = Kind::kMuse;
     } else {   // Qwen's: its flavor and the effort levels its template refuses, by renders of it
         const std::optional<std::string> off = probe_generation_prompt(source, {{"enable_thinking", false}});
         f.compact_ = off && ends_with(*off, std::string(kThinkStart) + std::string(kThinkEnd));
@@ -989,6 +1220,7 @@ std::string ChatForm::to_model(std::string_view text, bool in_block) const {
         case Kind::kBlocks: return qwen_to_blocks(text, blocks_, in_block);
         case Kind::kGemma4: return qwen_to_gemma4(text);
         case Kind::kMistral: return qwen_to_mistral(text);
+        case Kind::kMuse: return qwen_to_muse(text, in_block);
         case Kind::kQwen: break;
     }
     return compact_ ? compact_think_close(text) : std::string(text);
@@ -997,6 +1229,7 @@ std::string ChatForm::to_model(std::string_view text, bool in_block) const {
 std::string ChatForm::to_parser(std::string_view text) const {
     // Hy4's, Gemma 4's and Mistral's replies reach the parser in Qwen's form already (Pieces)
     if (kind_ == Kind::kBlocks) return blocks_control(qwen_to_blocks(text, blocks_, false), blocks_);
+    if (kind_ == Kind::kMuse) return muse_control(qwen_to_muse(text, false));
     return std::string(text);
 }
 
@@ -1005,6 +1238,7 @@ std::string ChatForm::qwen_text(std::string_view text) const {
         case Kind::kHy4: return TagTranslator(hy4_).text(text);
         case Kind::kGemma4: return Gemma4Translator().text(text);
         case Kind::kMistral: return MistralTranslator().text(text);
+        case Kind::kMuse: return muse_to_qwen(text);
         case Kind::kBlocks:
         case Kind::kQwen: break;
     }
@@ -1014,6 +1248,7 @@ std::string ChatForm::qwen_text(std::string_view text) const {
 json ChatForm::template_tokens() const {
     if (kind_ == Kind::kGemma4) return {{"bos_token", std::string(g4::kBos)}};
     if (kind_ == Kind::kMistral) return {{"bos_token", std::string(kMsBos)}, {"eos_token", std::string(kMsEos)}};
+    if (kind_ == Kind::kMuse) return {{"bos_token", std::string(kMuBos)}};
     return json::object();
 }
 
@@ -1021,6 +1256,7 @@ std::vector<std::string_view> ChatForm::stop_texts() const {
     if (kind_ == Kind::kGemma4)
         return std::vector<std::string_view>(std::begin(g4::kReplyEnds), std::end(g4::kReplyEnds));
     if (kind_ == Kind::kMistral) return {};   // (its end of text the GGUF's eos)
+    if (kind_ == Kind::kMuse) return {kMuEot};
     return {kImEnd, kEndOfText};
 }
 
@@ -1030,6 +1266,7 @@ json ChatForm::kwargs(const json& kwargs) const {
         case Kind::kBlocks: return block_kwargs(kwargs);
         case Kind::kGemma4: return gemma4_kwargs(kwargs);
         case Kind::kMistral: return mistral_kwargs(kwargs);
+        case Kind::kMuse: return muse_kwargs(kwargs);
         case Kind::kQwen: break;
     }
     return qwen_kwargs(kwargs, refused_);
@@ -1044,6 +1281,7 @@ ChatForm::MediaTags ChatForm::media_tags() const {
             return {std::string(g4::kImageStart), std::string(g4::kImagePad), "", std::string(g4::kImageEnd)};
         // a picture's pads (its rows, the encoder's row breaks among them), then its end; no start, no video
         case Kind::kMistral: return {"", std::string(nemochonk::kImagePad), "", std::string(nemochonk::kImageEnd)};
+        case Kind::kMuse: return {"", std::string(kMuPatch), "", ""};
         case Kind::kQwen: break;
     }
     return {kQwenVisionStart, kQwenImagePad, kQwenVideoPad, ""};
@@ -1077,6 +1315,7 @@ std::optional<bool> ChatForm::thinks_after(std::string_view last_piece) const {
             if (last_piece == g4::kChannelClose || last_piece == g4::kResponseClose) return false;
             break;
         case Kind::kMistral: return last_piece != kMsThinkEnd;   // (every effort level thinks)
+        case Kind::kMuse: return last_piece != kMuMessage;   // (its answer opened)
         case Kind::kBlocks:
         case Kind::kQwen: break;
     }
@@ -1096,6 +1335,7 @@ std::string ChatForm::Pieces::piece(std::string_view s) {
         case Kind::kBlocks: return block_piece(s, *blocks_);
         case Kind::kGemma4: return gemma4_->text(s);
         case Kind::kMistral: return mistral_ ? mistral_->text(s) : std::string(s);
+        case Kind::kMuse: return muse_control(s);
         case Kind::kQwen: break;
     }
     return std::string(s);

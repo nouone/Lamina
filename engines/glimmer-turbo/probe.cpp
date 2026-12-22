@@ -108,7 +108,7 @@ int main(int argc, char** argv) {
         } else if (s == "cancel") {
             gen(ids, 400, 20);
         } else if (s == "save") {
-            if (api->kv_size(e, &bytes, err, sizeof err)) std::printf("size failed: %s\n", err);
+            if (api->kv_size(e, &bytes, nullptr, err, sizeof err)) std::printf("size failed: %s\n", err);
             block.resize(bytes);
             const double sized = ms(t);
             if (api->kv_get(e, block.data(), block.size(), &bytes, err, sizeof err))

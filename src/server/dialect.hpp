@@ -189,12 +189,43 @@ std::string qwen_to_mistral(std::string_view s);
 /// high), max (xhigh); its own values pass
 json mistral_kwargs(const json& kwargs);
 
+/// Muse's chat form (a template writing "<atem:function_calls>" and "<|start|>assistant": Muse Glimmer's): a reply is
+/// messages, each to a recipient: "<|start|>assistant to=self<|message|>" reasoning, "to=user" or "to=commentary" text,
+/// "to=NAME" a call, each ended by <|eom|>, the reply by <|eot|>. The prompt ends after "<|start|>assistant" (the
+/// reply's first recipient is the model's), without thinking after its "to=user<|message|>". Reasoning, text and calls
+/// come in any order, so a parser of its own reads them (make_output_parser of a form), its tags the block form's
+/// control characters: kBlkModel a message's start, kBlkText its text's, kBlkEnd its end.
+/// A call's text (<atem:invoke name="NAME"> and its <atem:parameter name="KEY">VALUE</atem:parameter>s, a value as it
+/// is, unescaped) becomes Qwen's by MuseCall, a piece at a time.
+class MuseCall {
+public:
+    /// the text so far as Qwen's form
+    std::string text(std::string_view s);
+    /// the message's end: what is held or open, closed
+    std::string end();
+    bool any() const { return any_; }   ///< an invoke has opened
+
+private:
+    enum class St { kOutside, kCall, kValue };
+    bool step(std::string& out);
+    St st_ = St::kOutside;
+    bool any_ = false;
+    std::string buf_;
+};
+/// a rendered Muse text with its reasoning and calls as Qwen's forms
+std::string muse_to_qwen(std::string_view s);
+/// the server's Qwen-form text for a prompt (the close of thinking, a forced call's opening) in Muse's form;
+/// `in_block`: a message is open, which that text ends first
+std::string qwen_to_muse(std::string_view s, bool in_block);
+/// `s` with Muse's tags as the control characters its parser reads
+std::string muse_control(std::string_view s);
+
 /// The chat form a template's tags make: Qwen's (the server's own form, its tags as text), Hy4-flash's (Hy4Tags,
 /// translated to Qwen's and back), Gemma 4's (Gemma4Translator's), Mistral's (MistralTranslator's) or a block form
 /// (BlockTags, BlockParser's). Whatever the server writes into a prompt or reads from a reply in the model's form goes
 /// through it. Read once with the template (Tokenizer); a Qwen form's flavor and effort levels by renders of it.
 class ChatForm {
-    enum class Kind { kQwen, kHy4, kBlocks, kGemma4, kMistral };
+    enum class Kind { kQwen, kHy4, kBlocks, kGemma4, kMistral, kMuse };
 
 public:
     /// a template's form: Hy4-flash's tags, else a block form's, else Gemma 4's, else Qwen's (its flavor, the levels
@@ -203,6 +234,10 @@ public:
     const BlockTags* blocks() const { return kind_ == Kind::kBlocks ? &blocks_ : nullptr; }
     bool gemma4() const { return kind_ == Kind::kGemma4; }
     bool mistral() const { return kind_ == Kind::kMistral; }
+    bool muse() const { return kind_ == Kind::kMuse; }
+    /// a rendered prompt as this form's model takes it with these kwargs: Muse's without thinking opens the answer
+    /// (its own template has no such mode), any other as it is
+    std::string prompt(std::string text, const json& kwargs) const;
     /// the special tokens' texts llama.cpp gives every template that this form's template writes (Gemma 4's
     /// bos_token, Mistral's bos_token and eos_token), as template variables; a form's template that writes them reads
     /// its tools in OpenAI's shape too, as llama.cpp gives them

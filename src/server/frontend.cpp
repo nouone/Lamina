@@ -153,6 +153,28 @@ json function_tools(const json& tools) {
     return out;
 }
 
+/// `messages` with a name on each tool result that has neither one nor the id of a call: the call's at its place among
+/// the assistant's before it (Muse's template refuses a result it cannot name)
+json named_results(const json& messages) {
+    json out = messages;
+    const json* calls = nullptr;
+    size_t k = 0;
+    for (json& m : out) {
+        if (jstr(m, "role") != "tool") {
+            calls = jstr(m, "role") == "assistant" && jget(m, "tool_calls").is_array() ? &m["tool_calls"] : nullptr;
+            k = 0;
+            continue;
+        }
+        const size_t at = k++;
+        if (!jstr(m, "name").empty() || calls == nullptr) continue;
+        const std::string id = jstr(m, "tool_call_id");
+        const bool known = !id.empty() && std::any_of(calls->begin(), calls->end(),
+                                                      [&](const json& c) { return jstr(c, "id") == id; });
+        if (!known && at < calls->size()) m["name"] = jget(jget((*calls)[at], "function"), "name");
+    }
+    return out;
+}
+
 /// A template run as llama.cpp runs it (Gemma 4's, Mistral's: ChatForm::template_tokens): it reads each tool's
 /// "function" and the special tokens llama.cpp gives every template; Gemma 4's render that ends a turn with a
 /// generation prompt asked gets the model's turn (llama.cpp's gemma4 parser's fix-up)
@@ -163,7 +185,9 @@ std::string run_llama_template(const jinja::program& prog, const std::string& so
     const json tokens = form.template_tokens();
     for (auto it = tokens.begin(); it != tokens.end(); ++it)
         if (!kw.contains(it.key())) kw[it.key()] = it.value();
-    std::string out = run_template(prog, source, messages, function_tools(tools), add_generation_prompt, kw);
+    std::string out = run_template(prog, source, form.muse() ? named_results(messages) : messages,
+                                   function_tools(tools), add_generation_prompt, kw);
+    if (add_generation_prompt) out = form.prompt(std::move(out), kw);
     if (form.gemma4() && add_generation_prompt && ends_with(out, std::string(gemma4::kTurnClose) + "\n"))
         out += std::string(gemma4::kTurnOpen) + "model\n";
     return out;
@@ -228,16 +252,19 @@ json ChatTemplate::detect_caps() const {
     auto calls_supported = [&](int count) {
         json calls = json::array(), tool_calls = json::array();
         for (int i = 0; i < count; ++i) {
+            const std::string id = "lamina_caps_id_" + std::to_string(i);
             json call = {{"name", "lamina_caps_call_" + std::to_string(i)},
                          {"arguments", {{"arg", "lamina_caps_arg_" + std::to_string(i)}}}};
             calls.push_back(call);
             tool_calls.push_back({{"function", call}});
+            if (form_.muse()) tool_calls.back()["id"] = "lamina_caps_id_" + std::to_string(i);   // (its template names a result by its call's id)
         }
         json messages = json::array({user, {{"role", "assistant"}, {"content", ""}, {"tool_calls", tool_calls}}});
         std::vector<std::string> replies;
         for (int i = 0; i < count; ++i) {
             replies.push_back("lamina_caps_result_" + std::to_string(i));
             messages.push_back({{"role", "tool"}, {"content", replies.back()}});
+            if (form_.muse()) messages.back()["tool_call_id"] = "lamina_caps_id_" + std::to_string(i);
         }
         messages.push_back(user);
         const std::string prompt = render_probe(messages, tools);
@@ -300,7 +327,8 @@ json ChatTemplate::detect_caps() const {
          {{"role", "assistant"}, {"content", "lamina_caps_answer"}, {"reasoning_content", "lamina_caps_reasoning"}},
          user});
     auto has = [&](const std::string& s, std::string_view x) { return s.find(x) != std::string::npos; };
-    const bool calls_unseen = form_.blocks() != nullptr || form_.gemma4() || form_.mistral();   // (in their prompt)
+    const bool calls_unseen = form_.blocks() != nullptr || form_.gemma4() || form_.mistral() ||
+                              form_.muse();   // (in their prompt)
     return {{"supports_tools", has(tool_prompt, "lamina_caps_call_0") && has(tool_prompt, "lamina_caps_description") &&
                                    (calls_unseen || (has(tool_prompt, kCallStart) && has(tool_prompt, kFuncStart)))},
             {"supports_tool_calls", calls_supported(1)},
@@ -1299,9 +1327,136 @@ private:
 };
 }   // namespace
 
+namespace {
+/// A reply in Muse's form (dialect.hpp): its messages by their recipients, a call's text read by Qwen's parser
+class MuseParser final : public OutputParser {
+public:
+    MuseParser(bool thinking, const json& tools, bool stream_tools, bool recover)
+        : OutputParser(thinking, tools, stream_tools, recover),
+          at_(thinking ? At::kHeader : At::kText),
+          texts_(false),
+          calls_(false, tools, stream_tools, recover) {}
+
+    std::vector<Event> feed(std::string_view delta) override {
+        std::vector<Event> out;
+        std::string text;
+        for (const char c : delta) {
+            if (!is_block_control(c)) {
+                text += c;
+                continue;
+            }
+            take(text, out);
+            if (c == kBlkModel) {   // a message starts; one left open ends there
+                close(out);
+                at_ = At::kHeader;
+            } else if (c == kBlkText) {
+                if (at_ == At::kHeader) open(out);
+            } else {
+                close(out);
+            }
+        }
+        take(text, out);
+        return out;
+    }
+
+    std::vector<Event> finish(std::string_view reason) override {
+        std::vector<Event> out;
+        if (at_ == At::kCall) {
+            if (reason.empty() || reason == "stop") close(out);   // (the reply's end is the message's)
+            else append(out, calls_.finish(reason));
+        }
+        at_ = At::kNone;
+        return out;
+    }
+
+    /// (a header is no place to end the thinking or to open a call)
+    std::string_view buf() const override {
+        return at_ == At::kHeader ? std::string_view("<|start|>") : at_ == At::kCall ? calls_.buf() : "";
+    }
+    bool in_block() const override { return at_ == At::kThink || at_ == At::kText || at_ == At::kCall; }
+
+private:
+    enum class At { kNone, kHeader, kThink, kText, kCall };
+
+    static void append(std::vector<Event>& out, std::vector<Event> more) {
+        for (Event& e : more) out.push_back(std::move(e));
+    }
+
+    /// the header read: whom the message is to
+    void open(std::vector<Event>&) {
+        std::string_view to;
+        if (const size_t i = header_.find("to="); i != std::string::npos) {
+            to = std::string_view(header_).substr(i + 3);
+            to = to.substr(0, to.find_first_of(" \n<"));
+        }
+        if (to == "self") {
+            at_ = At::kThink;
+            state_ = ParseState::kReasoning;
+            sep_ = thinks_;
+        } else if (to.empty() || to == "user" || to == "commentary" || schemas_.empty()) {
+            at_ = At::kText;   // (a request that declares no tools gets the model's text)
+            state_ = ParseState::kContent;
+            sep_ = texts_;
+        } else {
+            at_ = At::kCall;
+            state_ = ParseState::kCall;
+            call_ = MuseCall{};
+            raw_.clear();
+        }
+        header_.clear();
+    }
+
+    void close(std::vector<Event>& out) {
+        if (at_ == At::kCall) {
+            if (call_.any()) {
+                append(out, calls_.feed(call_.end()));
+            } else if (!strip(raw_).empty()) {
+                if (!recover_) throw ToolCallError("the model wrote a tool call that does not parse (no invoke)");
+                out.push_back({EventKind::kContent, raw_, nullptr});
+            }
+        }
+        if (at_ != At::kNone) state_ = ParseState::kContent;
+        at_ = At::kNone;
+        header_.clear();
+    }
+
+    void take(std::string& text, std::vector<Event>& out) {
+        if (text.empty()) return;
+        switch (at_) {
+            case At::kHeader: header_ += text; break;
+            case At::kCall:
+                if (!call_.any()) raw_ += text;
+                append(out, calls_.feed(call_.text(text)));
+                break;
+            case At::kThink: say(EventKind::kReasoning, thinks_, text, out); break;
+            case At::kNone:   // between messages: nothing but text the model wrote outside its form
+                if (strip(text).empty()) break;
+                [[fallthrough]];
+            case At::kText: say(EventKind::kContent, texts_, text, out); break;
+        }
+        text.clear();
+    }
+
+    /// a message's text, a paragraph apart from the one before of its kind
+    void say(EventKind kind, bool& any, const std::string& text, std::vector<Event>& out) {
+        if (sep_) out.push_back({kind, "\n\n", nullptr});
+        sep_ = false;
+        any = true;
+        out.push_back({kind, text, nullptr});
+    }
+
+    At at_;
+    bool texts_, thinks_ = false, sep_ = false;
+    std::string header_, raw_;   // a message's header; a call's text while no invoke has opened
+    MuseCall call_;
+    QwenParser calls_;
+};
+}   // namespace
+
 std::unique_ptr<OutputParser> make_output_parser(const ChatForm& form, bool thinking, const json& tools,
                                                  bool stream_tools, bool recover) {
     if (form.mistral()) return std::make_unique<NemoParser>(thinking, tools, stream_tools, recover);
+    if (form.muse()) return std::make_unique<MuseParser>(thinking, tools, stream_tools, recover);
     return make_output_parser(form.blocks() != nullptr, thinking, tools, stream_tools, recover, form.compact_think());
 }
 

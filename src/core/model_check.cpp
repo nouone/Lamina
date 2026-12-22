@@ -878,6 +878,7 @@ std::string model_file_problem(const std::string& path, const FileCheckOptions& 
             case ModelFamily::Gemma4: return gemma4_file_problem(GgufModel(shards));
             case ModelFamily::NemoChonk:
                 return {};   // (its loader checks the file; nemochonk_file_problem is upstream's engine's)
+            case ModelFamily::MuseGlimmer: return {};   // (its engine DLL checks the file)
             default: return flash_file_problem(shards, o);
         }
     } catch (const std::exception& e) {

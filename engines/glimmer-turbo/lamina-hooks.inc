@@ -64,7 +64,9 @@
         lamina_writer w{ mem.data, mem.size };
         w.put(&LAMINA_CHAT_MAGIC, sizeof LAMINA_CHAT_MAGIC);
         w.put_buf(slot.prompt.tokens.serialize());
+        const size_t at_kv = w.n;
         w.put_state(ctx_tgt, slot.id);
+        const size_t at_checkpoints = w.n;
         const uint32_t count = (uint32_t) slot.prompt.checkpoints.size();
         w.put(&count, sizeof count);
         for (const auto & c : slot.prompt.checkpoints) {
@@ -75,6 +77,7 @@
             w.put_buf(c->data_dft);
             w.put_buf(c->data_spec);
         }
+        const size_t at_drafter = w.n;
         w.put_state(slot_can_use_draft_ctx(slot) ? ctx_dft : nullptr, slot.id);
         std::vector<uint8_t> state;
         common_speculative_get_state(spec.get(), slot.id, state);
@@ -83,6 +86,8 @@
             throw std::runtime_error("the memory for the chat is too small");
         }
         mem.size = w.n;
+        SRV_INF("chat of %zu tokens: K/V %zu bytes, %u checkpoints %zu, drafter %zu\n", slot.prompt.tokens.size(),
+                at_checkpoints - at_kv, count, at_drafter - at_checkpoints, w.n - at_drafter);
     }
 
     void lamina_chat_load(server_slot & slot, const lamina_server_hooks::chat_memory & mem) {
