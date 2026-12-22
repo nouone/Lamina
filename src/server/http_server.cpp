@@ -42,6 +42,22 @@ constexpr int kIoTimeoutS = 60;                         // a connection's read a
 constexpr const char* kAssetMaxAge = "max-age=86400";   // the web app's fonts and the generated images, a day
 const std::string kImageMaxAge = std::string("private, ") + kAssetMaxAge;   // (an image's URL is its access)
 
+/// the built-in web app's version: a hash of its files, sent as X-Lamina-Web on every GET, so a page left open
+/// across a restart with a newer build sees it is out of date and reloads (app.js checkWeb)
+const std::string& web_stamp() {
+    static const std::string stamp = [] {
+        uint64_t h = 1469598103934665603ULL;   // FNV-1a
+        for (const char* name : {"index.html", "app.js", "app.css", "components.css", "tokens.css", "monitor.html",
+                                 "monitor.js", "sprite.svg"})
+            if (const EmbeddedFile* f = web_asset(name))
+                for (const char c : f->data) h = (h ^ (unsigned char) c) * 1099511628211ULL;
+        char b[17];
+        std::snprintf(b, sizeof b, "%016llx", (unsigned long long) h);
+        return std::string(b);
+    }();
+    return stamp;
+}
+
 constexpr size_t kChunkedBodyMax = 256u << 20;   // a million-token conversation with room to spare
 
 // Anthropic clients add /v1/messages to their base URL: a base that already ends in /v1 posts /v1/v1/messages
@@ -845,6 +861,7 @@ void cache_delete(Exchange& x, Service& svc) {
 }   // namespace
 
 void do_get(Service* sp, HttpServer& server, const httplib::Request& req, httplib::Response& res) {
+    res.set_header("X-Lamina-Web", web_stamp());
     if (server.router() != nullptr) {   // a routed server: the model list is the router's, whatever is loaded
         Exchange x(sp, server, req, res);
         if (x.path == "/v1/models" || x.path == "/models") {

@@ -112,10 +112,25 @@ function headers(json = false) {
 $("api-key").value = store.get("apikey", "");
 $("api-key").onchange = () => { store.set("apikey", $("api-key").value.trim()); toast("success", "API key saved", "Kept in this browser only."); };
 
+// a page left open while the server restarted with a newer build: the server's X-Lamina-Web (a hash of the web
+// app's files) changes. It reloads by itself when nothing would be lost, else says so once.
+let webStamp = "", webStale = false;
+function checkWeb(r) {
+  const s = r.headers.get("X-Lamina-Web");
+  if (!s || webStale) return;
+  if (!webStamp) { webStamp = s; return; }
+  if (s === webStamp) return;
+  webStale = true;
+  if (!busy && !$("input").value.trim() && !$("img-prompt").value.trim()) location.reload();
+  else toast("info", "Lamina was updated", "Reload the page for the new version.", 10000, {label: "Reload", run: () => location.reload()});
+}
+
 let health = {model: "lamina", images: false, videos: false, max_context: 0};
 async function loadHealth() {
   try {
-    health = await (await fetch("health")).json();
+    const hr = await fetch("health");
+    checkWeb(hr);
+    health = await hr.json();
     $("attach-btn").title = health.videos ? "Attach a text file, a picture or a video (or drop it, or a link to one, here)"
                           : health.images ? "Attach a text file or a picture (or drop it, or a link to one, here)"
                                           : "Attach a text file (or drop it here)";
@@ -344,6 +359,7 @@ const cacheMiss = (r, i, list) => rereadMost(r) && !belowCacheMin(r, i, list);
 async function poll() {
   try {
     const r = await fetch(reqShowAll ? "metrics?requests=all" : "metrics", {headers: headers()});
+    checkWeb(r);
     if (r.status === 401) {
       setPill("error", "API key needed");
       if (!keyWarned) { keyWarned = true; toast("warn", "API key needed", "This server needs a key: add it under About > Settings.", 6000); }
