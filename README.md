@@ -68,7 +68,7 @@ Everything upstream had on 2026-12-21, and:
 
 ![The Monitor page while a model loads: the cards blur behind a progress bar](docs/images/monitor-loading.png)
 
-*The screenshots show sample data: the chats, requests and figures are made up.*
+![The Monitor page in dark mode, in a narrower window](docs/images/monitor-dark.png)
 
 **Tools**
 

@@ -358,6 +358,10 @@ body[data-tab="monitor"][data-switching] .model-pick[data-loading]::before { dis
 .cache-hashes [data-location="gpu"] .st-icon:not(.cache-pill-badge) { color: var(--st-cache-gpu); }
 .monitor-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .monitor-heading .muted { font-size: var(--st-fs-sm); font-weight: var(--st-fw-regular); }
+/* a narrow cache card keeps its lines whole by dropping a word: "· Hybrid" and "VRAM · active" */
+#cache-card { container: cache / inline-size; }
+#cache-card .monitor-heading { flex-wrap: nowrap; white-space: nowrap; }
+@container cache (max-width: 300px) { .cache-wide { display: none; } }
 .cache-metric { display: flex; align-items: center; gap: 10px; margin-top: var(--st-s-2); }
 .cache-metric .small { margin-top: .25rem; }
 .cache-gauge { position: relative; flex: 0 0 56px; width: 56px; height: 56px; display: grid; place-items: center; font-size: var(--st-fs-xs); font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -389,7 +393,9 @@ body[data-tab="monitor"][data-switching] .model-pick[data-loading]::before { dis
 [data-theme="dark"] .req-total:nth-child(3) dd { color: var(--st-cache-gpu); }
 .req-total dt { font-size: var(--st-fs-sm); color: var(--st-ink-muted); white-space: nowrap; }
 .req-total dd { margin: 0; line-height: 1.15; font-size: clamp(.95rem, 2vw, 1.5rem); font-weight: var(--st-fw-semibold); white-space: nowrap; }
-.req-total small { display: block; margin-top: 3px; font-size: var(--st-fs-xs); font-weight: var(--st-fw-regular); overflow: hidden; text-overflow: ellipsis; }
+/* a narrow window wraps the caption to a second line rather than cutting it off */
+.req-total small { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; margin-top: 3px; overflow: hidden;
+  font-size: var(--st-fs-xs); font-weight: var(--st-fw-regular); white-space: normal; }
 @media (max-width: 830px) {
   .model-summary { grid-template-columns: minmax(0, 1fr); }
   .req-total:first-child { border-inline-start: 0; }

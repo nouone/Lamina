@@ -640,7 +640,7 @@ function renderMonitor(live, hw, st, eng, last, requests, totals, kept, now) {
   if (live.cache || ctx) {
     const ram = c.parked_budget > 0, disk = c.disk_budget > 0 || c.spill_cap > 0;   // either disk tier
     const mode = ram && disk ? "Hybrid" : disk ? "NVMe-only" : ram ? "RAM only" : "Live only";
-    $("cache-mode").textContent = `· ${mode}${ram && disk ? " mode" : ""}`;
+    $("cache-mode").innerHTML = `· ${mode}${ram && disk ? '<span class="cache-wide"> mode</span>' : ""}`;
     // while a request runs the engine's CACHE line (sent only between requests) lags: the live figures lead
     const working = live.state === "reading" || live.state === "generating";
     const running = live.state === "reading" ? (live.prompt_read || 0) : (live.prompt_tokens || 0) + (live.generated || 0);
