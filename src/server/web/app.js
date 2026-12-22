@@ -138,7 +138,7 @@ let switchingTo = "";   // the model a pick is loading: the bar shows its dot un
 let switchShown = "", switchStopped = "", switchName = "", switchFade = 0;
 function renderSwitch(loadingId, failed) {
   const title = (id) => { const m = routedModels.find((x) => x.id === id); return modelTitle((m && (m.name || m.id)) || id).title; };
-  const dead = "The server stopped. Start it again to load a model.";
+  const dead = " ";   // a dead server: the bar stops, no words needed (the header pill says it is unreachable)
   if (metricsFailures >= 3) {   // killed or crashed: a pick's request may still be waiting, the note stops anyway
     if (switchShown || loadingId) { switchShown = switchShown || loadingId; switchStopped = switchStopped || dead; }
   } else if (loadingId && !(switchStopped && loadingId === switchingTo)) { switchShown = loadingId; switchStopped = ""; }
@@ -161,7 +161,8 @@ function renderSwitch(loadingId, failed) {
   switchName = title(switchShown);
   $("switch-note-head").innerHTML = switchStopped
     ? `Could not load <b>${esc(switchName)}</b>` : `Loading <b>${esc(switchName)}</b>`;
-  $("switch-note-sub").textContent = switchStopped || "The figures come back when it has loaded.";
+  $("switch-note-sub").textContent = switchStopped.trim() || (switchStopped ? "" : "The figures come back when it has loaded.");
+  $("switch-note-sub").hidden = switchStopped !== "" && !switchStopped.trim();
   if (!switchStopped) setPill("switching", `Loading · ${switchName}`);
 }
 function kt(n) { return n >= 1048576 ? `${+(n / 1048576).toFixed(1)}M` : n >= 1024 ? `${Math.round(n / 1024)}k` : String(n); }
@@ -235,7 +236,7 @@ async function pickModel(id) {
     await loadModels(true);
   } catch (e) {
     // the note keeps the cards blurred and stops its bar: a dead server (no answer at all) or the load's own error
-    if (switchShown) switchStopped = e instanceof TypeError ? "The server stopped. Start it again to load a model." : String(e.message || e);
+    if (switchShown) switchStopped = e instanceof TypeError ? " " : String(e.message || e);
     toast("error", "Could not switch the model", String(e.message || e), 6000);
     loadModels(true);
   } finally {
@@ -314,6 +315,11 @@ async function poll() {
       lastMetrics = await r.json();
       metricsFailures = 0;
       render(lastMetrics);
+    } else if (r.status === 503 && health.routed) {
+      // a routed server between models (a swap, or none loaded yet) answers 503: it is alive, not unreachable
+      metricsFailures = 0;
+      if (switchShown && !switchStopped) setPill("switching", `Loading · ${switchName}`);
+      else if (!switchShown) setPill("idle", "No model loaded");
     } else {
       throw new Error(`HTTP ${r.status}`);
     }
