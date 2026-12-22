@@ -1,0 +1,433 @@
+// engines/glimmer-turbo/adapter.cpp - glimmer-turbo behind Lamina's engine socket (include/lamina/engine_socket.h).
+//
+// It drives turbo's server core (server_context: its slot, sampler, tree drafting and checkpoints) with token ids and
+// without its HTTP server. All of turbo's work runs on one thread that lives as long as the DLL: turbo keeps some GPU
+// buffers per thread and frees them with nothing but the process, so a new thread for each load would leak them.
+#include "lamina/engine_socket.h"
+
+#include "arg.h"
+#include "common.h"
+#include "ggml-backend.h"
+#include "lamina-hooks.h"
+#include "llama.h"
+#include "log.h"
+#include "server-context.h"
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <functional>
+#include <future>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#ifdef _WIN32
+#define ADAPTER_EXPORT extern "C" __declspec(dllexport)
+#else
+#define ADAPTER_EXPORT extern "C" __attribute__((visibility("default")))
+#endif
+
+#ifndef TURBO_VERSION
+#define TURBO_VERSION "unknown"
+#endif
+
+namespace {
+
+// ---- the thread turbo runs on
+
+class Worker {
+public:
+    std::future<void> post(std::function<void()> f) {
+        std::packaged_task<void()> t(std::move(f));
+        auto done = t.get_future();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!started_) {
+                std::thread([this] { run(); }).detach();   // for the process's life
+                started_ = true;
+            }
+            tasks_.push_back(std::move(t));
+        }
+        cv_.notify_one();
+        return done;
+    }
+
+private:
+    void run() {
+        for (;;) {
+            std::packaged_task<void()> t;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [this] { return !tasks_.empty(); });
+                t = std::move(tasks_.front());
+                tasks_.pop_front();
+            }
+            t();
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::packaged_task<void()>> tasks_;
+    bool started_ = false;
+};
+
+Worker& worker() {
+    static Worker* w = new Worker;   // never destroyed: its thread may still wait on it when the process ends
+    return *w;
+}
+
+// ---- what Lamina gave, for turbo's callbacks, which carry no pointer of ours
+
+std::mutex g_host_mu;
+lamina_engine_host g_host{};
+bool g_has_host = false;
+std::atomic<bool> g_faulted{false};
+std::string g_last_error;   // llama.cpp's last error line: why a load failed
+
+void host_log(int level, const std::string& text) {
+    lamina_engine_host h;
+    {
+        std::lock_guard<std::mutex> lk(g_host_mu);
+        if (!g_has_host) return;
+        h = g_host;
+    }
+    if (h.log) h.log(h.user, level, text.c_str());
+}
+
+/// ggml calls this right before abort(), which would end Lamina: the thread stays here for ever instead
+void on_abort(const char* message) {
+    if (!g_faulted.exchange(true)) {
+        lamina_engine_host h{};
+        {
+            std::lock_guard<std::mutex> lk(g_host_mu);
+            if (g_has_host) h = g_host;
+        }
+        if (h.fault) h.fault(h.user, message ? message : "unknown error");
+    }
+    for (;;) std::this_thread::sleep_for(std::chrono::hours(1));
+}
+
+void on_llama_log(ggml_log_level level, const char* text, void* user) {
+    if (level == GGML_LOG_LEVEL_ERROR && text) {
+        std::lock_guard<std::mutex> lk(g_host_mu);
+        g_last_error = text;
+        while (!g_last_error.empty() && (g_last_error.back() == '\n' || g_last_error.back() == ' '))
+            g_last_error.pop_back();
+    }
+    common_log_default_callback(level, text, user);   // turbo's own log: stderr, Lamina's log file for this model
+}
+
+int32_t fail(char* err, size_t size, const std::string& why) {
+    if (err && size) std::snprintf(err, size, "%s", why.c_str());
+    return 1;
+}
+
+/// turbo's start script's settings for one conversation at a time (its 512k mode), which the config's own come after.
+/// Its prompt cache is off: Lamina keeps the conversations
+const char* const kDefaultArgs[] = {
+    "-ngl", "999", "-fa", "on", "-np", "1", "-b", "2048", "-ub", "2048", "-ctk", "q8_0", "-ctv", "q8_0",
+    "--cache-type-k-swa", "q8_0", "--cache-type-v-swa", "q8_0", "--cache-ram", "0", "-t", "4", "--poll", "0",
+    "--image-max-tokens", "4096", "--no-ui"};
+const char* const kDraftArgs[] = {"-ngld", "999", "--spec-type", "draft-dflash", "--spec-draft-n-max", "15"};
+const char* const kDefaultEnv[] = {
+    "GLIMMER_Q8_ATTN=1", "GLIMMER_Q8_SWA_PREFILL=1", "GLIMMER_MASK_FREE=1", "GLIMMER_MASKFREE_SKIP=auto",
+    "GLIMMER_TREE_MASK_FREE=1", "GLIMMER_U4_S8=1", "GLIMMER_U4_P2=0", "GLIMMER_S1_ATTN=1", "GLIMMER_CASCADE_ATTN=1",
+    "GLIMMER_W16_DBUF=0", "GLIMMER_W16_TARGET82=1", "GLIMMER_PREFILL_W8A8_MIN_M=768",
+    "GLIMMER_PREFILL_W8A8_BUDGET_MB=384", "GLIMMER_W8A8_PAIR_DEQUANT=1", "GLIMMER_W8A8_FUSE_DOWN=1",
+    "GLIMMER_PREFILL_PARTS_MB=96", "GLIMMER_HIDRAFT=1", "GLIMMER_HIDRAFT_HOST_MB=2048", "GLIMMER_PINNED_CACHE_MB=2048",
+    "SPEC_TREE_N=32", "SPEC_TREE_GROW=0.01,0.5,0.8", "SPEC_TREE_SFX=1"};
+
+/// turbo's parser ends the process on these, or they start what the socket has no use for
+const char* const kRefusedArgs[] = {"-h", "--help", "--usage", "--version", "--license", "--list-devices",
+                                    "--completion-bash", "-cl", "--cache-list", "-hf", "-hfr", "--hf-repo", "-mu",
+                                    "--model-url", "-dr", "--docker-repo", "--device", "-dev", "--spec-draft-device",
+                                    "-devd", "--device-draft", "-mmdev", "--mmproj-device", "-np", "--parallel"};
+
+void set_env(const std::string& pair, bool replace) {
+    const size_t eq = pair.find('=');
+    if (eq == std::string::npos || eq == 0) return;
+    const std::string name = pair.substr(0, eq), value = pair.substr(eq + 1);
+    if (!replace && std::getenv(name.c_str())) return;
+#ifdef _WIN32
+    _putenv_s(name.c_str(), value.c_str());
+#else
+    setenv(name.c_str(), value.c_str(), 1);
+#endif
+}
+
+struct Engine {
+    std::unique_ptr<server_context> ctx;
+    common_params params;
+    std::future<void> loop;
+    std::vector<int32_t> stops;
+    lamina_engine_info info{};
+    std::atomic<bool> cancelled{false};
+};
+
+Engine* of(lamina_engine* e) { return reinterpret_cast<Engine*>(e); }
+
+bool loading_progress(float p, void*) {
+    lamina_engine_host h;
+    {
+        std::lock_guard<std::mutex> lk(g_host_mu);
+        h = g_host;
+    }
+    return !h.loading || h.loading(h.user, p) != 0;
+}
+
+/// on turbo's thread
+std::string load_model(Engine& e, const lamina_engine_config& c) {
+    for (int i = 0; i < c.envc; ++i) set_env(c.envv[i], true);
+    for (const char* d : kDefaultEnv) set_env(d, false);
+
+    static bool once = [] {
+        common_init();
+        llama_backend_init();
+        return true;
+    }();
+    (void) once;
+    llama_log_set(on_llama_log, nullptr);
+    ggml_set_abort_callback(on_abort);
+    g_lamina_hooks.every_token = true;
+
+    const std::string dev = "CUDA" + std::to_string(c.gpu);
+    if (!ggml_backend_dev_by_name(dev.c_str())) return "GPU " + std::to_string(c.gpu) + " is not one turbo can see";
+
+    std::vector<std::string> args{"glimmer-turbo"};
+    args.insert(args.end(), std::begin(kDefaultArgs), std::end(kDefaultArgs));
+    args.insert(args.end(), {"--device", dev, "--mmproj-device", dev});
+    bool draft = false;
+    for (int i = 0; i < c.argc; ++i) {
+        const std::string a = c.argv[i];
+        for (const char* r : kRefusedArgs)
+            if (a == r) return "the option " + a + " cannot be used for this engine in Lamina";
+        draft = draft || a == "--model-draft" || a == "-md" || a == "--spec-draft-model";
+    }
+    if (draft) {
+        args.insert(args.end(), std::begin(kDraftArgs), std::end(kDraftArgs));
+        args.insert(args.end(), {"--spec-draft-device", dev});
+    }
+    for (int i = 0; i < c.argc; ++i) args.push_back(c.argv[i]);
+    std::vector<char*> argv;
+    for (auto& a : args) argv.push_back(a.data());
+    if (!common_params_parse(int(argv.size()), argv.data(), e.params, LLAMA_EXAMPLE_SERVER))
+        return "turbo refused its options (its words are in the log)";
+    e.params.load_progress_callback = loading_progress;
+
+    {
+        std::lock_guard<std::mutex> lk(g_host_mu);
+        g_last_error.clear();
+    }
+    e.ctx = std::make_unique<server_context>();
+    if (!e.ctx->load_model(e.params)) {
+        e.ctx.reset();
+        std::lock_guard<std::mutex> lk(g_host_mu);
+        return g_last_error.empty() ? "turbo could not load the model (its words are in the log)" : g_last_error;
+    }
+    const llama_vocab* vocab = llama_model_get_vocab(llama_get_model(e.ctx->get_llama_context()));
+    const auto meta = e.ctx->get_meta();
+    for (int32_t id = 0; id < meta.model_vocab_n_tokens; ++id)
+        if (llama_vocab_is_eog(vocab, id)) e.stops.push_back(id);
+    e.info.context = meta.slot_n_ctx;
+    e.info.vocab = meta.model_vocab_n_tokens;
+    e.info.stop_ids = e.stops.data();
+    e.info.n_stop_ids = int32_t(e.stops.size());
+    e.info.pictures = 0;   // not yet
+    return "";
+}
+
+int32_t api_load(const lamina_engine_host* host, const lamina_engine_config* c, lamina_engine** out, char* err,
+                 size_t err_size) {
+    if (g_faulted) return fail(err, err_size, "the engine had a GPU fault; restart Lamina");
+    {
+        std::lock_guard<std::mutex> lk(g_host_mu);
+        g_host = *host;
+        g_has_host = true;
+    }
+    auto e = std::make_unique<Engine>();
+    std::string why;
+    try {
+        worker().post([&] { why = load_model(*e, *c); }).get();
+    } catch (const std::exception& x) {
+        why = x.what();
+    }
+    if (!why.empty()) {
+        worker().post([&] { e->ctx.reset(); }).get();
+        return fail(err, err_size, why);
+    }
+    Engine* p = e.release();
+    p->loop = worker().post([p] { p->ctx->start_loop(); });
+    *out = reinterpret_cast<lamina_engine*>(p);
+    return 0;
+}
+
+void api_unload(lamina_engine* h) {
+    Engine* e = of(h);
+    if (!e || g_faulted) return;   // a faulted engine's thread never comes back: its memory goes with the process
+    e->ctx->terminate();
+    try {
+        e->loop.get();
+    } catch (const std::exception& x) {
+        host_log(LAMINA_LOG_WARN, x.what());
+    }
+    worker().post([e] { e->ctx.reset(); }).get();
+    delete e;
+    common_log_flush(common_log_main());
+}
+
+int32_t api_info(lamina_engine* h, lamina_engine_info* out) {
+    const uint32_t size = out->size;
+    lamina_engine_info i = of(h)->info;
+    i.size = size;
+    std::memcpy(out, &i, std::min<size_t>(size, sizeof i));
+    return 0;
+}
+
+int32_t api_generate(lamina_engine* h, const lamina_engine_request* r, lamina_engine_result* out, char* err,
+                     size_t err_size) try {
+    Engine& e = *of(h);
+    if (g_faulted) return fail(err, err_size, "the engine had a GPU fault; restart Lamina");
+    e.cancelled = false;
+    if (r->n_pictures) return fail(err, err_size, "this engine takes no pictures yet");
+
+    server_task task(SERVER_TASK_TYPE_COMPLETION);
+    auto reader = e.ctx->get_response_reader();
+    task.id = reader.get_new_id();
+    task.tokens = server_tokens(llama_tokens(r->ids, r->ids + r->n_ids), false);
+    task_params& p = task.params;
+    p.sampling = e.params.sampling;
+    p.speculative = e.params.speculative;
+    p.stream = true;
+    p.return_progress = true;
+    p.timings_per_token = true;
+    p.cache_prompt = true;
+    p.n_predict = int32_t(std::min<int64_t>(r->max_new, INT32_MAX));
+    p.sampling.temp = r->temperature;
+    p.sampling.top_p = r->top_p;
+    p.sampling.min_p = r->min_p;
+    p.sampling.top_k = r->top_k;
+    p.sampling.penalty_repeat = r->repeat_penalty;
+    p.sampling.penalty_present = r->presence_penalty;
+    p.sampling.penalty_freq = r->frequency_penalty;
+    p.sampling.penalty_last_n = r->penalty_window;
+    p.sampling.seed = r->has_seed ? r->seed : LLAMA_DEFAULT_SEED;
+    for (int32_t i = 0; i < r->n_biases; ++i) p.sampling.logit_bias.push_back({r->biases[i].id, r->biases[i].bias});
+    for (size_t i = 0; i < e.params.lora_adapters.size(); ++i) p.lora[int(i)] = e.params.lora_adapters[i].scale;
+    for (int32_t i = 0; i < r->n_loras; ++i) p.lora[r->loras[i].adapter] = r->loras[i].scale;
+
+    lamina_engine_result res{};
+    res.size = out->size;
+    res.finish = LAMINA_FINISH_CANCEL;
+    res.prompt = r->n_ids;
+    const auto stop = [&] { return e.cancelled.load() || g_faulted.load(); };
+    const auto stats = [&](const server_slot_stats& s) {
+        if (!s.t_start) return;
+        res.reused = int64_t(s.n_prompt_cached);
+        res.prompt_ms = s.t_prompt_ms();
+        res.decode_ms = s.t_gen_us() / 1000.0;
+        res.drafts_offered = int64_t(s.n_draft_tokens);
+        res.drafts_accepted = int64_t(s.n_draft_accepted);
+    };
+    reader.post_task(std::move(task));
+    while (reader.has_next()) {
+        server_task_result_ptr x = reader.next(stop);
+        if (!x) break;
+        if (x->is_error()) {
+            auto* bad = static_cast<server_task_result_error*>(x.get());
+            return fail(err, err_size, bad->err_msg);
+        }
+        if (auto* part = dynamic_cast<server_task_result_cmpl_partial*>(x.get())) {
+            if (part->is_begin) continue;
+            if (part->is_progress) {
+                if (r->on_prompt)
+                    r->on_prompt(r->user, part->progress.cache, part->progress.processed, part->progress.total,
+                                 double(part->progress.time_ms));
+                continue;
+            }
+            stats(part->stats);
+            for (const llama_token t : part->tokens) {
+                ++res.generated;
+                if (!r->on_token(r->user, t)) e.cancelled = true;
+            }
+        } else if (auto* end = dynamic_cast<server_task_result_cmpl_final*>(x.get())) {
+            stats(end->stats);
+            res.finish = end->stop == STOP_TYPE_EOS ? LAMINA_FINISH_STOP : LAMINA_FINISH_LENGTH;
+        }
+        if (stop()) break;
+    }
+    if (g_faulted) return fail(err, err_size, "the engine had a GPU fault; restart Lamina");
+    std::memcpy(out, &res, std::min<size_t>(out->size, sizeof res));
+    return 0;   // the reader's end cancels what still runs
+} catch (const std::exception& x) {
+    return fail(err, err_size, x.what());
+}
+
+void api_cancel(lamina_engine* h) { of(h)->cancelled = true; }
+
+/// a task on turbo's one slot, `chat` handed to it through the hooks: "" or why it failed
+std::string slot_task(Engine& e, server_task_type type, lamina_server_hooks::chat_memory* chat) try {
+    if (g_faulted) return "the engine had a GPU fault; restart Lamina";
+    server_task task(type);
+    auto reader = e.ctx->get_response_reader();
+    task.id = reader.get_new_id();
+    task.slot_action.id_slot = 0;
+    g_lamina_hooks.chat = chat;   // read by turbo's thread once the task is posted, and done with before its result
+    reader.post_task(std::move(task));
+    server_task_result_ptr x = reader.next([] { return g_faulted.load(); });
+    g_lamina_hooks.chat = nullptr;
+    if (!x) return "the engine had a GPU fault; restart Lamina";
+    return x->is_error() ? static_cast<server_task_result_error*>(x.get())->err_msg : std::string();
+} catch (const std::exception& x) {
+    g_lamina_hooks.chat = nullptr;
+    return x.what();
+}
+
+int32_t api_kv_size(lamina_engine* h, uint64_t* bytes, char* err, size_t err_size) {
+    lamina_server_hooks::chat_memory m;
+    const std::string why = slot_task(*of(h), SERVER_TASK_TYPE_SLOT_SAVE, &m);
+    *bytes = m.size;
+    return why.empty() ? 0 : fail(err, err_size, why);
+}
+
+int32_t api_kv_get(lamina_engine* h, void* data, uint64_t size, uint64_t* written, char* err, size_t err_size) {
+    lamina_server_hooks::chat_memory m{static_cast<uint8_t*>(data), size_t(size)};
+    const std::string why = slot_task(*of(h), SERVER_TASK_TYPE_SLOT_SAVE, &m);
+    if (written) *written = why.empty() ? m.size : 0;
+    return why.empty() ? 0 : fail(err, err_size, why);
+}
+
+int32_t api_kv_set(lamina_engine* h, const void* data, uint64_t size, char* err, size_t err_size) {
+    // (a restore only reads it)
+    lamina_server_hooks::chat_memory m{static_cast<uint8_t*>(const_cast<void*>(data)), size_t(size)};
+    const std::string why = slot_task(*of(h), SERVER_TASK_TYPE_SLOT_RESTORE, &m);
+    return why.empty() ? 0 : fail(err, err_size, why);
+}
+
+void api_kv_clear(lamina_engine* h) { slot_task(*of(h), SERVER_TASK_TYPE_SLOT_ERASE, nullptr); }
+
+const lamina_engine_api kApi = {sizeof(lamina_engine_api),
+                                LAMINA_ENGINE_ABI,
+                                "glimmer-turbo",
+                                TURBO_VERSION,
+                                api_load,
+                                api_unload,
+                                api_info,
+                                api_generate,
+                                api_cancel,
+                                api_kv_size,
+                                api_kv_get,
+                                api_kv_set,
+                                api_kv_clear};
+
+}   // namespace
+
+ADAPTER_EXPORT const lamina_engine_api* lamina_engine_entry(uint32_t abi) {
+    return abi == LAMINA_ENGINE_ABI ? &kApi : nullptr;
+}

@@ -1,0 +1,47 @@
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 9c5be6a..7d16431 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -13,6 +13,9 @@
+ #include "server-schema.h"
+ #include "server-slot-sched.h"
+ #include "server-stream.h"
++#ifdef LAMINA_HOOKS
++#include "lamina-hooks.h"
++#endif
+ 
+ #include "build-info.h"
+ #include "common.h"
+@@ -2697,6 +2700,9 @@ private:
+ 
+         if (incomplete) {
+             slot.has_next_token = true;
++#ifdef LAMINA_HOOKS
++            lamina_held_token(slot, result);
++#endif
+         }
+ 
+         // if context shifting is disabled, make sure that we don't run out of context
+@@ -3525,6 +3531,10 @@ private:
+         return n_read;
+     }
+ 
++#ifdef LAMINA_HOOKS
++#include "lamina-hooks.inc"
++#endif
++
+     // returns false to decline the task, it is offered again after the decode is done
+     bool process_single_task(server_task && task, bool is_yielding) {
+         // while yielding, an encode / decode is running and only reading the server state is safe
+@@ -3533,6 +3543,11 @@ private:
+             return false;
+         }
+ 
++#ifdef LAMINA_HOOKS
++        if (lamina_chat_task(task)) {
++            return true;
++        }
++#endif
+         switch (task.type) {
+             case SERVER_TASK_TYPE_COMPLETION:
+             case SERVER_TASK_TYPE_INFILL:
