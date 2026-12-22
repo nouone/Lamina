@@ -175,8 +175,3 @@ Compare two builds, or one switch on and off, with nothing else running:
 - Keep builds and other programs off the PC. A compile in the background cost runs here more than half their speed.
 
 `lamina bench --config FILE` measures one setup ([SETUP.md](SETUP.md)).
-
-## Known failures
-
-These tests failed before the merge of upstream too, and are open: `sequence_cache_spill_test`,
-`conversation_titles_test` (and its restart test) and `nemo_prompt_parity` (its FP8 attention case).

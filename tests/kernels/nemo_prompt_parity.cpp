@@ -185,37 +185,53 @@ void compare_pool() {
 
 // Four queries stay on the warp indexer and single-block selector. Compare
 // those results with the tiled prompt path and the parallel decode selector.
+// All paths work in FP32 and agree bitwise, but one: from 32 queries on, the
+// FP8 cache is read by flash_mqa_fp8_kernel, on FP16 tensor cores. The queries
+// here are exact in FP16, as FP8 keys and values are, so what that kernel may
+// differ by is the rounding of the softmax weights to FP16: 2^-11 of a weight,
+// or 2^-25 of the largest one where that is more. An output is a weighted mean
+// of values up to `peak`, so it moves by no more than (2^-11 + top * 2^-25) *
+// peak. Weights round up and down alike, so with many keys the errors cancel:
+// the RMS over all outputs is held to 2^-11 * peak / sqrt(keys), which shows a
+// key left out or a wrong scale where the bound for one output may not.
 void compare_attention(cudaStream_t stream, bool fp8) {
     using namespace lamina::nemochonk;
-    constexpr int cap = 262144, batch = 32;
+    constexpr int cap = 262144, batch = 32, top = 2048;
     constexpr size_t bytes = batch * 4096 * sizeof(float);
-    lamina::core::DeviceBuffer cache, scratch, work, pos, input, out, zero;
+    lamina::core::DeviceBuffer cache, scratch, work, pos, input, flat, out, zero;
     std::vector<int> positions(cap);
     for (int i = 0; i < cap; ++i) positions[i] = i;
     std::mt19937 rng(573);
     std::vector<float> data(4096 * 512);
-    for (auto& f : data) f = float(int(rng() % 20000) - 10000) / 5000.f;
+    for (auto& f : data) f = float(int(rng() % 4096) - 2048) / 1024.f;
     if (!cache.alloc(size_t(cap) * (fp8 ? kFp8RowBytes : 1280)) || !scratch.alloc(attention_scratch_bytes(cap)) ||
-        !work.alloc(sizeof(Work)) || !input.alloc(data.size() * sizeof(float)) ||
+        !work.alloc(sizeof(Work)) || !input.alloc(data.size() * sizeof(float)) || !flat.alloc(bytes) ||
         !pos.alloc(positions.size() * sizeof(int)) || !out.alloc(bytes) || !zero.alloc(batch * 4 * sizeof(float)))
         std::exit(1);
     check(cudaMemcpyAsync(input.get(), data.data(), data.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
     check(cudaMemcpyAsync(pos.get(), positions.data(), positions.size() * sizeof(int), cudaMemcpyHostToDevice, stream));
     check(cudaMemsetAsync(zero.get(), 0, batch * 4 * sizeof(float), stream));
+    // Queries 1/16 as large weigh all keys nearly alike; the others mostly pick one.
+    std::vector<float> small(data.begin(), data.begin() + batch * 4096);
+    for (float& f : small) f /= 16.f;
+    check(cudaMemcpyAsync(flat.get(), small.data(), bytes, cudaMemcpyHostToDevice, stream));
     auto x = input.as<float>();
     for (int i = 0; i < cap; i += 2048)
         attention_store(pos.as<int>() + i, x + i, x + 524288 + i, x + 1048576 + i, cache.as<uint16_t>(), 2048, stream,
                         fp8);
     std::vector<float> ref(batch * 4096), got(ref.size());
-    for (int ctx : {2059, 32767, 32769, 65539, 149001, cap}) {
+    for (int ctx : {40, top, 2059, 32767, 32769, 65539, 149001, cap}) {
         const int bucket = ctx == 149001 ? cap : ctx;
-        for (bool ties : {false, true}) {
+        for (int mode = 0; mode < 4; ++mode) {
             // Zero head weights force equal scores, including the top-k boundary.
+            const bool ties = mode & 1;
             const float* weights = ties ? zero.as<float>() : x + 1500000;
+            const float* queries = mode & 2 ? flat.as<float>() : x;
             auto run = [&](int r, int count) {
-                attention(pos.as<int>() + ctx - batch + r, cap, bucket, x + r * 4096, x + 256 * r, x + 524288 + 256 * r,
-                          x + 1320000 + 512 * r, x + 1048576 + 128 * r, weights + r * 4, cache.as<uint16_t>(),
-                          scratch.get(), out.as<float>() + 4096 * r, stream, count, fp8, work.as<Work>());
+                attention(pos.as<int>() + ctx - batch + r, cap, bucket, queries + r * 4096, x + 256 * r,
+                          x + 524288 + 256 * r, x + 1320000 + 512 * r, x + 1048576 + 128 * r, weights + r * 4,
+                          cache.as<uint16_t>(), scratch.get(), out.as<float>() + 4096 * r, stream, count, fp8,
+                          work.as<Work>());
             };
             for (int r = 0; r < batch; r += 4) run(r, 4);
             check(cudaMemcpyAsync(ref.data(), out.get(), bytes, cudaMemcpyDeviceToHost, stream));
@@ -225,12 +241,26 @@ void compare_attention(cudaStream_t stream, bool fp8) {
                 run(first, n);
                 check(cudaMemcpyAsync(got.data(), out.get(), bytes, cudaMemcpyDeviceToHost, stream));
                 check(cudaStreamSynchronize(stream));
+                const bool half = fp8 && n >= 32;
+                constexpr float peak = 2.f * 17 / 16;   // the data's largest value, rounded to FP8
+                const float bound = half ? (0x1p-11f + top * 0x1p-25f) * peak : 0.f;
+                double sum = 0;
                 for (size_t i = first * 4096; i < got.size(); ++i) {
-                    if (!std::isfinite(got[i]) || std::memcmp(&got[i], &ref[i], sizeof(float))) {
-                        std::fprintf(stderr, "Attention fp8=%d ctx=%d ties=%d rows=%d i=%zu expected %a got %a\n", fp8,
-                                     ctx, ties, n, i, ref[i], got[i]);
+                    const float off = std::fabs(got[i] - ref[i]);
+                    if (!std::isfinite(got[i]) ||
+                        (half ? !(off <= bound) : std::memcmp(&got[i], &ref[i], sizeof(float)) != 0)) {
+                        std::fprintf(stderr,
+                                     "Attention fp8=%d ctx=%d ties=%d flat=%d rows=%d i=%zu expected %a got %a\n", fp8,
+                                     ctx, ties, mode >> 1, n, i, ref[i], got[i]);
                         std::exit(1);
                     }
+                    sum += double(off) * off;
+                }
+                const double rms = std::sqrt(sum / (n * 4096.)), most = 0x1p-11 * peak / std::sqrt(std::min(ctx, top));
+                if (half && rms > most) {
+                    std::fprintf(stderr, "Attention fp8=1 ctx=%d ties=%d flat=%d rows=%d RMS %g above %g\n", ctx, ties,
+                                 mode >> 1, n, rms, most);
+                    std::exit(1);
                 }
             }
         }

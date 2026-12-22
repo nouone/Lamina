@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
@@ -31,7 +32,7 @@ namespace {
 namespace fs = std::filesystem;
 
 struct Metadata {
-    fs::file_time_type modified = fs::file_time_type::min();
+    fs::file_time_type modified = fs::file_time_type::min();   // min(): read again at the next refresh()
     json values = json::object();
 };
 
@@ -96,6 +97,9 @@ std::unordered_set<std::string> reported_titles;   // a failure said once per co
 Metadata generated, names, parents;
 Metadata manual;   // conversation-titles-manual.json: the titles /api/prompt-title sets, ahead of any generated one
 
+/// `file` as `name` holds it now, read again only where its write time says it changed.  Two writes inside one tick
+/// of the system's clock (up to 16 ms on Windows) carry the same time: a file written less than a second ago is read
+/// again at the next call too, so the second one is not missed.
 bool refresh(Metadata& file, const char* name, bool as_json) {
     std::error_code ec;
     const auto path = metadata_dir() / name;
@@ -124,7 +128,8 @@ bool refresh(Metadata& file, const char* name, bool as_json) {
         }
         if (input.bad()) return false;
     }
-    file = {modified, std::move(values)};
+    const bool settled = fs::file_time_type::clock::now() - modified > std::chrono::seconds(1);
+    file = {settled ? modified : fs::file_time_type::min(), std::move(values)};
     return true;
 }
 
@@ -347,7 +352,7 @@ std::string id8(std::string_view source) {
         output.close();
         if (output) {
             fs::rename(temp, path, ec);
-            ids_meta.modified = fs::last_write_time(path, ec);
+            ids_meta.modified = fs::file_time_type::min();
         }
     }
     return cand;
@@ -716,7 +721,8 @@ void forget_conversation_record(const std::string& hash) {
     std::lock_guard<std::mutex> lock(title_mutex);
     const std::vector<std::string> keys = key_set(hash);
     auto erase_from = [&keys](Metadata& file, const char* name, bool as_json) {
-        if (!file.values.is_object()) return;
+        // what the file holds now: a deletion just before this one, or another process, may have rewritten it
+        if (!refresh(file, name, as_json) || !file.values.is_object()) return;
         bool changed = false;
         for (const std::string& key : keys)
             if (file.values.erase(key) > 0) changed = true;
@@ -732,7 +738,7 @@ void forget_conversation_record(const std::string& hash) {
                 output << it.key() << ' ' << it.value().get<std::string>() << '\n';
         output.close();
         if (output) fs::rename(temp, dir / name);
-        file.values = json::object();
+        file.modified = fs::file_time_type::min();
     };
     pending.erase(hash);
     failed_titles.erase(hash);

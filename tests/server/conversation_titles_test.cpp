@@ -19,7 +19,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-std::string request_with(const std::string& id) { return json{{"session_id", id}}; }
+json request_with(const std::string& id) { return json{{"session_id", id}}; }
 
 json messages_with(const std::string& opening) { return json::array({json{{"role", "user"}, {"content", opening}}}); }
 
@@ -340,6 +340,21 @@ int main(int argc, char** argv) {
         conversation_title("disp0001", &cleared);
         const json shown2 = conversation_display_titles(cache_with({"disp0001"}));
         CHECK(jstr(shown2, "disp0001") == "Old Generated Title");
+    }
+
+    // ---- deletions one right after the other: each takes its own record, and the others keep their names
+    {
+        const json title = json{{"title", "Kept Or Not"}, {"source", "model"}, {"title_state", "done"}};
+        write_titles(dir, json{{"dele0001", title}, {"dele0002", title}, {"stay0001", title}});
+        forget_conversation_record("dele0001");
+        forget_conversation_record("dele0002");
+        const json shown = conversation_display_titles(cache_with({"dele0001", "dele0002", "stay0001"}));
+        CHECK(!shown.contains("dele0001"));
+        CHECK(!shown.contains("dele0002"));
+        CHECK(jstr(shown, "stay0001") == "Kept Or Not");
+        const json titles = read_titles(dir);
+        CHECK(!titles.contains("dele0001") && !titles.contains("dele0002"));
+        CHECK(titles.contains("stay0001"));
     }
 
     // ---- an injected standing prompt that a client delivers as a user turn names no conversation: the title and
