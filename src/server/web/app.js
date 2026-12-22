@@ -460,8 +460,15 @@ function memRows() {
     if (chats > 0) parts.push(["Chat cache", chats]);
     const rest = own - parts.reduce((t, p) => t + p[1], 0);
     if (rest >= 0.05 * 1073741824) parts.push([parts.length ? "The rest of the model and buffers" : "The model and its buffers", rest]);
-    html += row("Lamina", own, "mem-pop__row--lead") + parts.map(([l, b]) => row(l, b, "mem-pop__row--part")).join("") +
-      row("Other programs and Windows", Math.max(0, used - own), "mem-pop__row--lead");
+    html += row("Lamina", own, "mem-pop__row--lead") + parts.map(([l, b]) => row(l, b, "mem-pop__row--part")).join("");
+    // Windows' own share where it says it (its compressed store holds any program's pages, Lamina's too); the
+    // programs are what is left of the RAM in use
+    const comp = f.hw.ram_compressed, sys = f.hw.ram_windows;
+    if (Number.isFinite(comp) && Number.isFinite(sys)) {
+      html += row("Other programs", Math.max(0, used - own - comp - sys), "mem-pop__row--lead");
+      if (comp > 0) html += row("Compressed by Windows (any program)", comp, "mem-pop__row--lead");
+      html += row("Windows and drivers", sys, "mem-pop__row--lead");
+    } else html += row("Other programs and the system", Math.max(0, used - own), "mem-pop__row--lead");
   }
   return html;
 }

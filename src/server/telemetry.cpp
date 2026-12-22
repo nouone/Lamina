@@ -42,6 +42,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <pdh.h>
 #include <psapi.h>
 #include <winioctl.h>
 #else
@@ -722,6 +723,65 @@ std::optional<int64_t> own_ram() {
 #endif
 }
 
+/// What Windows itself holds of the RAM in use, beside the programs: the compressed store (the Memory Compression
+/// process's working set: any program's pages, Lamina's included) and the kernel's resident memory (the pools, the
+/// drivers, the kernel's code and the system file cache's working set), in bytes.  Windows' own counters (PDH, its
+/// English names), read at most every 5 s: the Process object walks every process.  nullopt off Windows or unread.
+struct WindowsRam {
+    int64_t compressed = 0, system = 0;
+};
+std::optional<WindowsRam> windows_ram() {
+#ifdef _WIN32
+    static std::mutex mu;
+    static PDH_HQUERY query = nullptr;
+    static PDH_HCOUNTER compressed = nullptr, system[5] = {};
+    static bool broken = false;
+    static std::optional<WindowsRam> last;
+    static std::chrono::steady_clock::time_point at{};
+    std::lock_guard<std::mutex> lk(mu);
+    if (broken) return std::nullopt;
+    const auto now = std::chrono::steady_clock::now();
+    if (last && now - at < std::chrono::seconds(5)) return last;
+    if (!query) {
+        static const wchar_t* const kSystem[5] = {
+            L"\\Memory\\Pool Nonpaged Bytes", L"\\Memory\\Pool Paged Resident Bytes",
+            L"\\Memory\\System Driver Resident Bytes", L"\\Memory\\System Code Resident Bytes",
+            L"\\Memory\\System Cache Resident Bytes"};
+        bool ok = PdhOpenQueryW(nullptr, 0, &query) == ERROR_SUCCESS &&
+                  PdhAddEnglishCounterW(query, L"\\Process(Memory Compression)\\Working Set", 0, &compressed) ==
+                      ERROR_SUCCESS;
+        for (int i = 0; ok && i < 5; ++i) ok = PdhAddEnglishCounterW(query, kSystem[i], 0, &system[i]) == ERROR_SUCCESS;
+        if (!ok) {
+            if (query) PdhCloseQuery(query);
+            query = nullptr;
+            broken = true;
+            return std::nullopt;
+        }
+    }
+    at = now;
+    if (PdhCollectQueryData(query) != ERROR_SUCCESS) return last;
+    const auto value = [](PDH_HCOUNTER c, int64_t& out) {
+        PDH_FMT_COUNTERVALUE v{};
+        if (PdhGetFormattedCounterValue(c, PDH_FMT_LARGE, nullptr, &v) != ERROR_SUCCESS || v.CStatus != ERROR_SUCCESS)
+            return false;
+        out = (int64_t) v.largeValue;
+        return true;
+    };
+    WindowsRam r;
+    // (no Memory Compression process: the store is off, nothing is compressed)
+    if (!value(compressed, r.compressed)) r.compressed = 0;
+    for (PDH_HCOUNTER c : system) {
+        int64_t one = 0;
+        if (!value(c, one)) return last;
+        r.system += one;
+    }
+    last = r;
+    return last;
+#else
+    return std::nullopt;
+#endif
+}
+
 std::optional<std::vector<DiskBytes>> os_disk_counters() {
 #ifdef _WIN32
     return win::disk_counters();
@@ -1017,7 +1077,13 @@ struct Telemetry::Impl {
         }
         json s = assemble(reads, names, load, ram, rd, wr, more);
         if (s.contains("ram_used"))   // the Monitor's split of the RAM: what this process holds of it
-            if (const auto own = own_ram()) s["ram_lamina"] = *own;
+            if (const auto own = own_ram()) {
+                s["ram_lamina"] = *own;
+                if (const auto w = windows_ram()) {
+                    s["ram_compressed"] = w->compressed;
+                    s["ram_windows"] = w->system;
+                }
+            }
         return s;
     }
 
