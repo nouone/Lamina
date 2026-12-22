@@ -89,6 +89,7 @@ function showTab(name) {
   for (const b of document.querySelectorAll(".st-tab")) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
   for (const v of ["chat", "images", "monitor", "about"]) $(`view-${v}`).hidden = v !== tab;
   $("monitor-header-state").hidden = tab !== "monitor";
+  document.body.dataset.tab = tab;   // (the CSS's: one loading dot on the Monitor, the pill's)
   syncHeader();
   if (tab === "images") $("img-prompt").focus();
   if (location.hash.slice(1) !== tab) history.replaceState(null, "", tab === "chat" ? location.pathname : `#${tab}`);

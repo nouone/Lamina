@@ -230,6 +230,8 @@ body[data-switching] #app-header .st-card, body[data-switching] #view-monitor .s
 /* the server died or the load failed: the bar stops where it is and turns red */
 body[data-switch-stopped] .switch-note__track .st-progress__bar { animation-play-state: paused; background: var(--st-danger); }
 .st-pill[data-state="switching"] .st-pill__dot { background: var(--st-accent); }
+/* one loading dot: on the Monitor the pill's says it, so the picker's steps back (it stays on the other pages) */
+body[data-tab="monitor"][data-switching] .model-pick[data-loading]::before { display: none; }
 @media (prefers-reduced-motion: reduce) {
   #state-progress .st-progress__bar { animation: none; }
   #state-progress[data-mode="flow"] .st-progress__bar { width: 100%; opacity: .45; }
