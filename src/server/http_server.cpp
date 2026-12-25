@@ -1412,7 +1412,8 @@ std::string unknown_model_text(const ModelRouter& r, const std::string& asked) {
 }
 
 /// a routed server's answer to a request naming no model it serves: a completion-shaped reply saying so, not an
-/// error - nothing was leased and the loaded model was not touched (the router's own message, as agreed)
+/// error - nothing was leased and the loaded model was not touched (the router's own message, as agreed).
+/// (json::object inside json::array: without it, a list of one object is read as the object's pairs, each an array)
 void unknown_model_reply(Exchange& x, const std::string& path, const std::string& asked, const std::string& text) {
     const std::string id = random_hex(24);
     if (path == "/v1/messages") {
@@ -1420,24 +1421,23 @@ void unknown_model_reply(Exchange& x, const std::string& path, const std::string
                       {"type", "message"},
                       {"role", "assistant"},
                       {"model", asked},
-                      {"content", json::array({{"type", "text"}, {"text", text}})},
+                      {"content", json::array({json::object({{"type", "text"}, {"text", text}})})},
                       {"stop_reason", "end_turn"},
                       {"stop_sequence", nullptr},
                       {"usage", {{"input_tokens", 0}, {"output_tokens", 0}}}});
         return;
     }
     if (path == "/v1/responses") {
+        const json part = {{"type", "output_text"}, {"text", text}, {"annotations", json::array()}};
         x.reply(200, {{"id", "resp_" + id},
                       {"object", "response"},
                       {"status", "completed"},
                       {"model", asked},
-                      {"output", json::array({{"id", "msg_" + id},
-                                              {"type", "message"},
-                                              {"role", "assistant"},
-                                              {"status", "completed"},
-                                              {"content", json::array({{"type", "output_text"},
-                                                                       {"text", text},
-                                                                       {"annotations", json::array()}})}})},
+                      {"output", json::array({json::object({{"id", "msg_" + id},
+                                                            {"type", "message"},
+                                                            {"role", "assistant"},
+                                                            {"status", "completed"},
+                                                            {"content", json::array({part})}})})},
                       {"usage", {{"input_tokens", 0}, {"output_tokens", 0}, {"total_tokens", 0}}}});
         return;
     }
@@ -1445,9 +1445,9 @@ void unknown_model_reply(Exchange& x, const std::string& path, const std::string
                   {"object", "chat.completion"},
                   {"created", (int64_t) now_s()},
                   {"model", asked},
-                  {"choices", json::array({{"index", 0},
-                                           {"message", {{"role", "assistant"}, {"content", text}}},
-                                           {"finish_reason", "stop"}})},
+                  {"choices", json::array({json::object({{"index", 0},
+                                                         {"message", {{"role", "assistant"}, {"content", text}}},
+                                                         {"finish_reason", "stop"}})})},
                   {"usage", {{"prompt_tokens", 0}, {"completion_tokens", 0}, {"total_tokens", 0}}}});
 }
 
