@@ -1,19 +1,5 @@
 # Lamina
 
-```mermaid
-flowchart TD
-  L["<b>Lamina</b><br/>chat page, model picker,<br/>Monitor, console, APIs,<br/>saved chats (RAM, disk)"]
-  L --> B["<b>Built-in engines</b><br/>Qwen, Hy4, Inkling,<br/>Gemma, Mistral 5 Nano"]
-  B --> G["Your GPUs, and RAM<br/>for what they do not hold"]
-  L <-->|"prompts, answers,<br/>chat state (KV) get and set"| S["<b>Engine socket</b><br/>one C interface"]
-  subgraph D["lamina-glimmer-turbo.dll"]
-    A["<b>Adapter</b><br/>adapter.cpp"] <--> T["<b>glimmer-turbo</b><br/>a llama.cpp,<br/>with a small patch"]
-  end
-  S <--> D
-  S -.- F["A future engine,<br/>with an adapter of its own"]
-  D --> R["One 24 GB GPU<br/>Muse Glimmer 1.5 and its drafter"]
-```
-
 One Lamina, with engines you can plug in. An engine made by another project joins as a DLL behind one interface, and
 you use it as you use the built-in ones: the same command, chat page, Monitor and saved chats. Such an engine stays its
 own project, so its updates come in without rewriting Lamina: [docs/GLIMMER.md](docs/GLIMMER.md).
