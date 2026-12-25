@@ -165,12 +165,6 @@ For Flash-Next, `--drafter` also takes unsloth's [MTP heads](https://huggingface
 
 Mistral 5 Nano drafts with its MTP block: lmstudio-community's MXFP4_MOE holds it; with unsloth's or ggml-org's files, put the repository's `mtp-*.gguf` beside the model (or name it with `--drafter`). (This fork's engine drafts with the model file's own block alone: [docs/NEMOCHONK.md](docs/NEMOCHONK.md).)
 
-### Video pi extension
-
-I have not found a suitable pi extension for native video support, so I made a new one [pi-watch-video](https://github.com/eddoursul/pi-watch-video).
-
-Install it to enable video-capable models to read video files directly.
-
 ## Run
 
 ```
