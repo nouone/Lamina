@@ -165,23 +165,69 @@ For Flash-Next, `--drafter` also takes unsloth's [MTP heads](https://huggingface
 
 Mistral 5 Nano drafts with its MTP block: lmstudio-community's MXFP4_MOE holds it; with unsloth's or ggml-org's files, put the repository's `mtp-*.gguf` beside the model (or name it with `--drafter`). (This fork's engine drafts with the model file's own block alone: [docs/NEMOCHONK.md](docs/NEMOCHONK.md).)
 
-## Run
+## Run the server
+
+`lamina serve` starts a server with a web app and OpenAI, Anthropic and Responses APIs.
+
+### One model
 
 ```
-lamina help
 lamina serve -m Qwen3.8-27B-UD-Q6_K_XL.gguf
 lamina serve -m Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf --drafter Lamina-Qwen3.8-Flash-Next-MTP.gguf
 ```
 
-Generate a configuration file:
+The server prints its address when it is ready. Open it in a browser to chat. Only your PC can reach it unless you
+[open it to the network](docs/USING.md#from-other-devices).
+
+### Config files
+
+A config file keeps a model's settings, so you don't type them each time. Let Lamina write one, then start with it:
+
 ```
-lamina write-config qwen27b.json -m Qwen3.8-27B-UD-Q6_K_XL.gguf <other parameters>
-; Run with the created config file
-lamina serve --config qwen27b.json
+lamina write-config qwen4.json -m Qwen4-35B-A3B-UD-Q4_K_XL.gguf <other options>
+lamina serve --config qwen4.json
 ```
 
-How to connect clients, images, image generation, MCP tools and serving on a network:
-[docs/USING.md](docs/USING.md); every option: [docs/PARAMETERS.md](docs/PARAMETERS.md).
+It is a text file you can edit: [its keys](docs/SETUP.md#the-config), [every option](docs/PARAMETERS.md).
+
+### Several models
+
+Write a config for each model, then list them in one more file, such as `lamina.config`:
+
+```json
+{
+  "host": "127.0.0.1",
+  "port": 8080,
+  "models": [
+    {"config": "flash-next.json", "name": "flash-next"},
+    {"config": "qwen4.json", "name": "qwen4"}
+  ]
+}
+```
+
+```
+lamina serve --config lamina.config
+```
+
+Paths start from the folder this file is in. The port is this file's, not the models' own.
+
+### Switching models
+
+One model is loaded at a time, the first in the list at the start. To switch:
+
+- **In the web app**, pick a model in the menu at the top.
+- **Over the API**, put its name in the request's `model`:
+
+  ```bash
+  curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
+    "model": "qwen4", "messages": [{"role": "user", "content": "Hello!"}]}'
+  ```
+
+The loaded model finishes its answers and unloads, then the new one loads. Your request waits for it.
+`GET /v1/models` lists the models and shows which one is loaded.
+
+More: [aliases and settings per model](docs/USING.md#several-models), [connecting clients, pictures and MCP tools](docs/USING.md),
+[example configs for an RTX 3090 with an RTX 5070 Ti](configs/3090-5070ti/README.md).
 
 ## A fixed chat template
 
